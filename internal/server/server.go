@@ -240,7 +240,7 @@ func buildArgs(model string, ctxSize int, temp float64, port int, template strin
 		"--cache-type-k", "q8_0",
 		"--cache-type-v", "q8_0",
 		"--spec-type", "draft-mtp",
-		"--spec-draft-n-max", "2",
+		"--spec-draft-n-max", "3",
 		"--top-k", fmt.Sprintf("%d", topk),
 		"--min-p", fmt.Sprintf("%.1f", minP),
 	}

@@ -1,0 +1,30 @@
+# OS generated files
+.DS_Store
+Thumbs.db
+
+# IDEs
+.vscode/
+.idea/
+*.swp
+
+# Environment variables (CRITICAL: Never commit these)
+.env
+.env.local
+.env.development.local
+.env.test.local
+.env.production.local
+
+# Distribution / Packaging
+dist/
+build/
+*.egg-info/
+
+# Artifacts
+*.exe
+*.csv
+
+# Databases (runtime data, never commit)
+*.db
+*.db-journal
+*.db-wal
+*.db-shm

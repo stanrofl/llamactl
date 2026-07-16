@@ -1,0 +1,183 @@
+package main
+
+import (
+	"fmt"
+	"os"
+
+	"llamactl/internal/server"
+)
+
+// version is set at build time via -ldflags -X main.version=<value>
+var version = "dev"
+
+func printUsage() {
+	fmt.Println(`Usage: llamactl <command> [options]
+
+Commands:
+  <type>    Start a model server (coding-dense, coding-moe, convo-moe, convo-dense)
+  stop      Terminate a running background server
+
+Options:
+  --template <path>    Path to custom Jinja chat template
+  --port <number>      Port to run the server on (default: 8888)
+  --ctx <number>       Context size to override the default
+  --temp <number>      Sampling temperature
+  --background         Launch server in the background
+  --help               Show this help message
+  --version            Show version information`)
+}
+
+func main() {
+	// Check for --help or --version anywhere in args
+	for _, arg := range os.Args[1:] {
+		if arg == "--help" {
+			printUsage()
+			os.Exit(0)
+		}
+		if arg == "--version" {
+			fmt.Printf("llamactl version %s\n", version)
+			os.Exit(0)
+		}
+	}
+
+	if len(os.Args) < 2 {
+		printUsage()
+		os.Exit(1)
+	}
+
+	modelType := os.Args[1]
+
+	// Handle stop command
+	if modelType == "stop" {
+		if err := server.Stop(); err != nil {
+			fmt.Fprintf(os.Stderr, "Error: %v\n", err)
+			os.Exit(1)
+		}
+		os.Exit(0)
+	}
+
+	var templatePath *string
+	port := 8888
+	var ctxSize *int
+	var temperature *float64
+	background := false
+
+	// Parse remaining arguments
+	for i := 2; i < len(os.Args); i++ {
+		switch os.Args[i] {
+		case "--template":
+			if i+1 < len(os.Args) {
+				val := os.Args[i+1]
+				templatePath = &val
+				i++
+			} else {
+				fmt.Fprintf(os.Stderr, "Error: --template requires a path argument\n")
+				os.Exit(1)
+			}
+		case "--port":
+			if i+1 < len(os.Args) {
+				var err error
+				port, err = parseInt(os.Args[i+1])
+				if err != nil {
+					fmt.Fprintf(os.Stderr, "Error: --port requires a valid integer: %v\n", err)
+					os.Exit(1)
+				}
+				i++
+			} else {
+				fmt.Fprintf(os.Stderr, "Error: --port requires a number argument\n")
+				os.Exit(1)
+			}
+		case "--ctx":
+			if i+1 < len(os.Args) {
+				var err error
+				val, err := parseInt(os.Args[i+1])
+				if err != nil {
+					fmt.Fprintf(os.Stderr, "Error: --ctx requires a valid integer: %v\n", err)
+					os.Exit(1)
+				}
+				ctxSize = &val
+				i++
+			} else {
+				fmt.Fprintf(os.Stderr, "Error: --ctx requires a number argument\n")
+				os.Exit(1)
+			}
+		case "--temp":
+			if i+1 < len(os.Args) {
+				var err error
+				val, err := parseFloat(os.Args[i+1])
+				if err != nil {
+					fmt.Fprintf(os.Stderr, "Error: --temp requires a valid number: %v\n", err)
+					os.Exit(1)
+				}
+				temperature = &val
+				i++
+			} else {
+				fmt.Fprintf(os.Stderr, "Error: --temp requires a number argument\n")
+				os.Exit(1)
+			}
+		case "--background":
+			background = true
+		default:
+			fmt.Fprintf(os.Stderr, "Error: unknown option '%s'\n", os.Args[i])
+			printUsage()
+			os.Exit(1)
+		}
+	}
+
+	// Check that llama-server is installed (first thing after arg parsing)
+	if _, err := server.CheckServerInstalled(); err != nil {
+		fmt.Fprintf(os.Stderr, "%v\n", err)
+		os.Exit(1)
+	}
+
+	// Validate model type
+	validTypes := map[string]bool{
+		"coding-dense": true,
+		"coding-moe":   true,
+		"convo-moe":    true,
+		"convo-dense":  true,
+	}
+	if !validTypes[modelType] {
+		fmt.Fprintf(os.Stderr, "Error: invalid model type '%s'. Must be one of: coding-dense, coding-moe, convo-moe, convo-dense\n", modelType)
+		os.Exit(1)
+	}
+
+	// Validate template path if provided
+	if templatePath != nil && !fileExists(*templatePath) {
+		fmt.Fprintf(os.Stderr, "Error: custom template path not found: %s\n", *templatePath)
+		os.Exit(1)
+	}
+
+	// Build CLI params
+	params := server.CLIParams{
+		Type:         modelType,
+		Port:         port,
+		ContextSize:  ctxSize,
+		Temperature:  temperature,
+		Background:   background,
+		TemplatePath: templatePath,
+	}
+
+	// Run server
+	if err := server.Run(params); err != nil {
+		fmt.Fprintf(os.Stderr, "Error: %v\n", err)
+		os.Exit(1)
+	}
+}
+
+func parseInt(s string) (int, error) {
+	var n int
+	_, err := fmt.Sscanf(s, "%d", &n)
+	return n, err
+}
+
+func parseFloat(s string) (float64, error) {
+	var f float64
+	_, err := fmt.Sscanf(s, "%f", &f)
+	return f, err
+}
+
+func fileExists(path string) bool {
+	_, err := os.Stat(path)
+	return err == nil
+}

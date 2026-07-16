@@ -109,28 +109,28 @@ func portInUse(port int) {
 
 // modelConfigs maps model type to configuration
 var modelConfigs = map[string]ModelConfig{
-	"coding-dense": {
+	"qdense": {
 		Model:       "unsloth/Qwen3.6-27B-MTP-GGUF:UD-Q3_K_XL",
 		ContextSize: 102400,
 		Temperature: 0.6,
 		TopK:        20,
 		MinP:        0.0,
 	},
-	"coding-moe": {
+	"qmoe": {
 		Model:       "unsloth/Qwen3.6-35B-A3B-MTP-GGUF:UD-IQ3_XXS",
 		ContextSize: 262144,
 		Temperature: 0.3,
 		TopK:        20,
 		MinP:        0.0,
 	},
-	"convo-moe": {
+	"gmoe": {
 		Model:       "unsloth/gemma-4-26B-A4B-it-qat-GGUF:UD-Q4_K_XL",
 		ContextSize: 262144,
 		Temperature: 0.7,
 		TopK:        64,
 		MinP:        0.05,
 	},
-	"convo-dense": {
+	"gdense": {
 		Model:       "unsloth/gemma-4-31B-it-qat-GGUF:UD-Q4_K_XL",
 		ContextSize: 16384,
 		Temperature: 1.0,

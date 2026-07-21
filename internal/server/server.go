@@ -111,8 +111,8 @@ func portInUse(port int) {
 var modelConfigs = map[string]ModelConfig{
 	"qdense": {
 		Model:       "unsloth/Qwen3.6-27B-MTP-GGUF:UD-Q3_K_XL",
-		ContextSize: 102400,
-		Temperature: 0.6,
+		ContextSize: 98304,
+		Temperature: 0.5,
 		TopK:        20,
 		MinP:        0.0,
 	},

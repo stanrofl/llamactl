@@ -228,7 +228,7 @@ func buildArgs(model string, ctxSize int, temp float64, port int, template strin
 		"-hf", model,
 		"--ctx-size", fmt.Sprintf("%d", ctxSize),
 		"--no-mmproj",
-		"--mlock",
+		"--load-mode", "mlock",
 		"--batch-size", "512",
 		"--ubatch-size", "512",
 		"--device", "VULKAN0",

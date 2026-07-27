@@ -38,12 +38,13 @@ type ModelConfig struct {
 
 // CLIParams holds the command-line parameters
 type CLIParams struct {
-	Type         string
-	Port         int
-	ContextSize  *int
-	Temperature  *float64
-	Background   bool
-	TemplatePath *string
+	Type             string
+	Port             int
+	ContextSize      *int
+	Temperature      *float64
+	Background       bool
+	TemplatePath     *string
+	DisableReasoning bool
 }
 
 // CheckServerInstalled verifies that llama-server is installed and returns its version.
@@ -174,7 +175,7 @@ func Run(params CLIParams) error {
 	checkAndUpdate()
 
 	// Build arguments
-	args := buildArgs(config.Model, ctxSize, temp, params.Port, template, config.TopK, config.MinP)
+	args := buildArgsWithReasoning(config.Model, ctxSize, temp, params.Port, template, config.TopK, config.MinP, params.DisableReasoning)
 
 	// Launch server
 	clienturl := fmt.Sprintf("http://localhost:%d", params.Port)
@@ -224,6 +225,10 @@ func checkAndUpdate() {
 
 // buildArgs constructs the argument slice for llama-server
 func buildArgs(model string, ctxSize int, temp float64, port int, template string, topk int, minP float64) []string {
+	return buildArgsWithReasoning(model, ctxSize, temp, port, template, topk, minP, false)
+}
+
+func buildArgsWithReasoning(model string, ctxSize int, temp float64, port int, template string, topk int, minP float64, disableReasoning bool) []string {
 	args := []string{
 		"-hf", model,
 		"--ctx-size", fmt.Sprintf("%d", ctxSize),
@@ -243,6 +248,10 @@ func buildArgs(model string, ctxSize int, temp float64, port int, template strin
 		"--spec-draft-n-max", "3",
 		"--top-k", fmt.Sprintf("%d", topk),
 		"--min-p", fmt.Sprintf("%.1f", minP),
+	}
+
+	if disableReasoning {
+		args = append(args, "--reasoning", "off")
 	}
 
 	if template != "" {

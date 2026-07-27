@@ -49,6 +49,7 @@ Options:
   --port <number>      Port to run the server on (default: 8888)
   --ctx <number>       Context size to override the default
   --temp <number>      Sampling temperature
+  --disable-reasoning  Disable model reasoning
   --background         Launch server in the background
   --help               Show this help message
   --version            Show version information
@@ -65,6 +66,9 @@ llamactl gmoe --port 9000
 
 # Start a model in the background with custom context size
 llamactl qdense --background --ctx 65536
+
+# Start a model with reasoning disabled
+llamactl qmoe --disable-reasoning
 
 # Stop a background server
 llamactl stop

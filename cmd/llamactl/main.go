@@ -22,6 +22,7 @@ Options:
   --port <number>      Port to run the server on (default: 8888)
   --ctx <number>       Context size to override the default
   --temp <number>      Sampling temperature
+  --disable-reasoning  Disable model reasoning
   --background         Launch server in the background
   --help               Show this help message
   --version            Show version information`)
@@ -61,6 +62,7 @@ func main() {
 	var ctxSize *int
 	var temperature *float64
 	background := false
+	disableReasoning := false
 
 	// Parse remaining arguments
 	for i := 2; i < len(os.Args); i++ {
@@ -117,6 +119,8 @@ func main() {
 			}
 		case "--background":
 			background = true
+		case "--disable-reasoning":
+			disableReasoning = true
 		default:
 			fmt.Fprintf(os.Stderr, "Error: unknown option '%s'\n", os.Args[i])
 			printUsage()
@@ -150,12 +154,13 @@ func main() {
 
 	// Build CLI params
 	params := server.CLIParams{
-		Type:         modelType,
-		Port:         port,
-		ContextSize:  ctxSize,
-		Temperature:  temperature,
-		Background:   background,
-		TemplatePath: templatePath,
+		Type:             modelType,
+		Port:             port,
+		ContextSize:      ctxSize,
+		Temperature:      temperature,
+		Background:       background,
+		TemplatePath:     templatePath,
+		DisableReasoning: disableReasoning,
 	}
 
 	// Run server

@@ -45,6 +45,7 @@ type CLIParams struct {
 	Background       bool
 	TemplatePath     *string
 	DisableReasoning bool
+	Update           bool
 }
 
 // CheckServerInstalled verifies that llama-server is installed and returns its version.
@@ -171,8 +172,10 @@ func Run(params CLIParams) error {
 	fmt.Printf("%sServing %s with context size %d, temperature %.1f, Top K value %d, Min P value %.2f.%s\n",
 		ColorBlue, config.Model, ctxSize, temp, config.TopK, config.MinP, ColorReset)
 
-	// Check for llama.cpp updates
-	checkAndUpdate()
+	// Updates are intentionally opt-in because they require network access and may replace the server binary.
+	if params.Update {
+		checkAndUpdate()
+	}
 
 	// Build arguments
 	args := buildArgsWithReasoning(config.Model, ctxSize, temp, params.Port, template, config.TopK, config.MinP, params.DisableReasoning)
@@ -285,7 +288,10 @@ func launchBackground(args []string, clienturl, model string, ctxSize, port int)
 	}
 
 	// Save PID to file for later termination
-	savePID(cmd.Process.Pid, port)
+	if err := savePID(cmd.Process.Pid, port); err != nil {
+		_ = cmd.Process.Kill()
+		return fmt.Errorf("failed to save background server state: %w", err)
+	}
 
 	fmt.Printf("%sllama-server launched in background (PID: %d).%s\n", ColorGreen, cmd.Process.Pid, ColorReset)
 
@@ -320,23 +326,27 @@ func launchForeground(args []string) error {
 // isProcessRunning checks whether a process with the given PID is still active.
 // On Windows it uses tasklist to verify the PID exists, since os.FindProcess
 // doesn't support Signal(0) on Windows.
-func isProcessRunning(pid int) bool {
+func isLlamaServerProcess(pid int) bool {
 	if runtime.GOOS == "windows" {
 		cmd := exec.Command("tasklist", "/FI", "PID eq "+strconv.Itoa(pid), "/FO", "CSV", "/NH")
 		output, err := cmd.Output()
 		if err != nil {
 			return false
 		}
-		// tasklist returns the process info if found; check that the PID matches
-		outputStr := strings.TrimSpace(string(output))
-		return strings.Contains(outputStr, strconv.Itoa(pid))
+		fields := strings.SplitN(strings.TrimSpace(string(output)), ",", 2)
+		if len(fields) == 0 {
+			return false
+		}
+		imageName := strings.Trim(strings.TrimSpace(fields[0]), "\"")
+		return strings.EqualFold(imageName, "llama-server.exe") || strings.EqualFold(imageName, "llama-server")
 	}
-	// On Unix, Signal(0) is safe and checks existence without killing
-	process, err := os.FindProcess(pid)
+
+	// /proc gives us the executable identity, avoiding PID reuse on supported Unix systems.
+	executable, err := os.Readlink(filepath.Join("/proc", strconv.Itoa(pid), "exe"))
 	if err != nil {
 		return false
 	}
-	return process.Signal(syscall.Signal(0)) == nil
+	return strings.EqualFold(filepath.Base(executable), "llama-server")
 }
 
 // pidDir returns the directory where PID files are stored
@@ -349,18 +359,18 @@ func pidDir() string {
 }
 
 // savePID writes the PID and port to a file for later termination
-func savePID(pid int, port int) {
+func savePID(pid int, port int) error {
 	dir := pidDir()
 	if err := os.MkdirAll(dir, 0755); err != nil {
-		fmt.Printf("%sWarning: could not create PID directory: %v%s\n", ColorYellow, err, ColorReset)
-		return
+		return fmt.Errorf("could not create PID directory: %w", err)
 	}
 
 	content := fmt.Sprintf("%d\n%d", pid, port)
 	filePath := filepath.Join(dir, pidFileName)
-	if err := os.WriteFile(filePath, []byte(content), 0644); err != nil {
-		fmt.Printf("%sWarning: could not save PID file: %v%s\n", ColorYellow, err, ColorReset)
+	if err := os.WriteFile(filePath, []byte(content), 0600); err != nil {
+		return fmt.Errorf("could not save PID file: %w", err)
 	}
+	return nil
 }
 
 // Stop terminates the running llama-server background instance
@@ -389,10 +399,10 @@ func Stop() error {
 	}
 
 	// Check if the process is still running
-	if !isProcessRunning(pid) {
+	if !isLlamaServerProcess(pid) {
 		fmt.Printf("%sNo running instance found (PID %d is not active).%s\n", ColorYellow, pid, ColorReset)
 		os.Remove(filePath)
-		return fmt.Errorf("no running instance found (PID %d is not active)", pid)
+		return fmt.Errorf("no llamactl-managed llama-server found for PID %d", pid)
 	}
 
 	// Process is running — terminate it

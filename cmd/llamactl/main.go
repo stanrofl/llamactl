@@ -2,7 +2,9 @@ package main
 
 import (
 	"fmt"
+	"math"
 	"os"
+	"strconv"
 
 	"llamactl/internal/server"
 )
@@ -24,6 +26,7 @@ Options:
   --temp <number>      Sampling temperature
   --disable-reasoning  Disable model reasoning
   --background         Launch server in the background
+  --update             Check for and install llama.cpp updates before launch
   --help               Show this help message
   --version            Show version information`)
 }
@@ -63,6 +66,7 @@ func main() {
 	var temperature *float64
 	background := false
 	disableReasoning := false
+	update := false
 
 	// Parse remaining arguments
 	for i := 2; i < len(os.Args); i++ {
@@ -121,11 +125,26 @@ func main() {
 			background = true
 		case "--disable-reasoning":
 			disableReasoning = true
+		case "--update":
+			update = true
 		default:
 			fmt.Fprintf(os.Stderr, "Error: unknown option '%s'\n", os.Args[i])
 			printUsage()
 			os.Exit(1)
 		}
+	}
+
+	if port < 1 || port > 65535 {
+		fmt.Fprintf(os.Stderr, "Error: --port must be between 1 and 65535\n")
+		os.Exit(1)
+	}
+	if ctxSize != nil && *ctxSize < 1 {
+		fmt.Fprintf(os.Stderr, "Error: --ctx must be greater than zero\n")
+		os.Exit(1)
+	}
+	if temperature != nil && (math.IsNaN(*temperature) || math.IsInf(*temperature, 0) || *temperature < 0) {
+		fmt.Fprintf(os.Stderr, "Error: --temp must be a finite, non-negative number\n")
+		os.Exit(1)
 	}
 
 	// Check that llama-server is installed (first thing after arg parsing)
@@ -161,6 +180,7 @@ func main() {
 		Background:       background,
 		TemplatePath:     templatePath,
 		DisableReasoning: disableReasoning,
+		Update:           update,
 	}
 
 	// Run server
@@ -171,15 +191,11 @@ func main() {
 }
 
 func parseInt(s string) (int, error) {
-	var n int
-	_, err := fmt.Sscanf(s, "%d", &n)
-	return n, err
+	return strconv.Atoi(s)
 }
 
 func parseFloat(s string) (float64, error) {
-	var f float64
-	_, err := fmt.Sscanf(s, "%f", &f)
-	return f, err
+	return strconv.ParseFloat(s, 64)
 }
 
 func fileExists(path string) bool {

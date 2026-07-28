@@ -51,6 +51,7 @@ Options:
   --temp <number>      Sampling temperature
   --disable-reasoning  Disable model reasoning
   --background         Launch server in the background
+  --update             Check for and install llama.cpp updates before launch
   --help               Show this help message
   --version            Show version information
 ```
@@ -70,6 +71,9 @@ llamactl qdense --background --ctx 65536
 # Start a model with reasoning disabled
 llamactl qmoe --disable-reasoning
 
+# Update llama.cpp before launching a model
+llamactl qdense --update
+
 # Stop a background server
 llamactl stop
 ```
@@ -78,7 +82,7 @@ llamactl stop
 
 | Type     | Model                                                       | Context  | Temperature | Top K | Min P |
 | -------- | ----------------------------------------------------------- | -------- | ----------- | ----- | ----- |
-| `qdense` | unsloth/Qwen3.6-27B-MTP-GGUF:UD-Q3_K_XL                    | 102,400  | 0.6         | 20    | 0.00  |
+| `qdense` | unsloth/Qwen3.6-27B-MTP-GGUF:UD-Q3_K_XL                    | 98,304   | 0.5         | 20    | 0.00  |
 | `qmoe`   | unsloth/Qwen3.6-35B-A3B-MTP-GGUF:UD-IQ3_XXS                | 262,144  | 0.3         | 20    | 0.00  |
 | `gmoe`   | unsloth/gemma-4-26B-A4B-it-qat-GGUF:UD-Q4_K_XL             | 262,144  | 0.7         | 64    | 0.05  |
 | `gdense` | unsloth/gemma-4-31B-it-qat-GGUF:UD-Q4_K_XL                 | 16,384   | 1.0         | 64    | 0.05  |
@@ -91,7 +95,7 @@ Models are downloaded automatically by llama.cpp on first use.
 - **Background mode** — run servers in the background and stop them with `llamactl stop`
 - **Port checking** — detects if the target port is already in use before starting
 - **Override defaults** — customize context size, temperature, port, and chat template
-- **Automatic updates** — checks for llama.cpp updates via winget on startup (Windows)
+- **Opt-in updates** — checks for and installs llama.cpp updates via winget when `--update` is provided (Windows)
 
 ## Project Structure
 

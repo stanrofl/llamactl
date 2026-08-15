@@ -40,6 +40,7 @@ type ModelConfig struct {
 	DryBase     float64
 	DryMulti    float64
 	RepeatPen   float64
+	SupportsMTP bool
 }
 
 // CLIParams holds the command-line parameters
@@ -132,6 +133,7 @@ var modelConfigs = map[string]ModelConfig{
 		TopK:        64,
 		TopP:        0.95,
 		MinP:        0.0,
+		SupportsMTP: true,
 	},
 	"code": {
 		Model:       "unsloth/Qwen3.8-27B-GGUF:UD-Q3_K_XL",
@@ -140,6 +142,7 @@ var modelConfigs = map[string]ModelConfig{
 		TopK:        20,
 		TopP:        0.95,
 		MinP:        0.0,
+		SupportsMTP: true,
 	},
 	"play": {
 		Model:       "llmfan46/gemma-4-Ortenzya-The-Creative-Wordsmith-31B-it-uncensored-heretic-GGUF:Q3_K_M",
@@ -286,8 +289,6 @@ func buildArgsWithReasoning(model string, template string, topk int, minP float6
 		"--host", "0.0.0.0",
 		"--cache-type-k", "q8_0",
 		"--cache-type-v", "q8_0",
-		"--spec-type", "draft-mtp",
-		"--spec-draft-n-max", "2",
 		"--no-warmup",
 		"--top-k", strconv.Itoa(topk),
 		"--min-p", formatFloat(minP),
@@ -307,6 +308,9 @@ func buildArgsWithReasoning(model string, template string, topk int, minP float6
 
 func buildArgsForConfig(config ModelConfig, ctxSize int, temp float64, port int, template string, disableReasoning bool) []string {
 	args := buildArgsWithReasoning(config.Model, template, config.TopK, config.MinP, disableReasoning)
+	if config.SupportsMTP {
+		args = append(args, "--spec-type", "draft-mtp", "--spec-draft-n-max", "2")
+	}
 	args = append(args,
 		"--ctx-size", strconv.Itoa(ctxSize),
 		"--temp", formatFloat(temp),

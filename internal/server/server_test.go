@@ -132,6 +132,22 @@ func TestBuildArgsOmitsUnsetOptionalModelConfigFlags(t *testing.T) {
 	}
 }
 
+func TestBuildArgsScopesMTPFlagsToSupportedProfiles(t *testing.T) {
+	mtpArgs := buildArgsForConfig(modelConfigs["gen"], 4096, 0.7, 9000, "", false)
+	if !hasArgPair(mtpArgs, "--spec-type", "draft-mtp") || !hasArgPair(mtpArgs, "--spec-draft-n-max", "2") {
+		t.Fatalf("expected MTP flags for gen profile: %v", mtpArgs)
+	}
+
+	playArgs := buildArgsForConfig(modelConfigs["play"], 4096, 1.0, 9000, "", false)
+	for _, flag := range []string{"--spec-type", "--spec-draft-n-max"} {
+		for _, arg := range playArgs {
+			if arg == flag {
+				t.Fatalf("did not expect MTP flag %s for play profile: %v", flag, playArgs)
+			}
+		}
+	}
+}
+
 func TestPrintRuntimeInfoIncludesVersionAndFlags(t *testing.T) {
 	originalStdout := os.Stdout
 	reader, writer, err := os.Pipe()

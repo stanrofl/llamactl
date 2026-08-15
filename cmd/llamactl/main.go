@@ -26,7 +26,7 @@ Options:
   --temp <number>      Sampling temperature
   --disable-reasoning  Disable model reasoning
   --background         Launch server in the background
-  --update             Check for and install llama.cpp updates before launch
+	--update             Check for and install llama.cpp updates (standalone or before launch)
   --help               Show this help message
   --version            Show version information`)
 }
@@ -47,6 +47,11 @@ func main() {
 	if len(os.Args) < 2 {
 		printUsage()
 		os.Exit(1)
+	}
+
+	if isUpdateOnlyCommand(os.Args[1:]) {
+		server.Update()
+		return
 	}
 
 	modelType := os.Args[1]
@@ -195,6 +200,10 @@ func parseInt(s string) (int, error) {
 
 func parseFloat(s string) (float64, error) {
 	return strconv.ParseFloat(s, 64)
+}
+
+func isUpdateOnlyCommand(args []string) bool {
+	return len(args) == 1 && args[0] == "--update"
 }
 
 func fileExists(path string) bool {

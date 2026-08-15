@@ -23,3 +23,12 @@ func TestParseFloatSupportsFiniteValues(t *testing.T) {
 		t.Fatalf("parseFloat returned %v, %v", value, err)
 	}
 }
+
+func TestIsUpdateOnlyCommand(t *testing.T) {
+	if !isUpdateOnlyCommand([]string{"--update"}) {
+		t.Fatal("expected standalone --update to be recognized")
+	}
+	if isUpdateOnlyCommand([]string{"gen", "--update"}) {
+		t.Fatal("did not expect a model launch command to be update-only")
+	}
+}

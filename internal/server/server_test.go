@@ -3,6 +3,7 @@ package server
 import (
 	"io"
 	"os"
+	"reflect"
 	"strconv"
 	"strings"
 	"testing"
@@ -27,6 +28,55 @@ func TestBuildArgsCanDisableReasoning(t *testing.T) {
 		}
 	}
 	t.Fatalf("expected reasoning-off arguments: %v", args)
+}
+
+func TestBuildArgsUsesTemplateFileFlag(t *testing.T) {
+	args := buildArgsWithReasoning("model", "template.jinja", 20, 0.0, false)
+	if !hasArgPair(args, "--chat-template-file", "template.jinja") {
+		t.Fatalf("expected chat template file argument: %v", args)
+	}
+	if hasArgPair(args, "--chat-template", "template.jinja") {
+		t.Fatalf("unexpected inline chat template argument: %v", args)
+	}
+}
+
+func TestCheckPortAvailableRejectsInvalidPort(t *testing.T) {
+	for _, port := range []int{0, 65536} {
+		if err := CheckPortAvailable(port); err == nil {
+			t.Errorf("expected invalid port %d to be rejected", port)
+		}
+	}
+}
+
+func TestSupportedModelTypesAreStable(t *testing.T) {
+	expected := []string{"code", "gen", "play"}
+	if actual := SupportedModelTypes(); !reflect.DeepEqual(actual, expected) {
+		t.Fatalf("expected model types %v, got %v", expected, actual)
+	}
+}
+
+func TestParsePIDFileValidatesState(t *testing.T) {
+	pid, port, err := parsePIDFile([]byte("123\n8888"))
+	if err != nil || pid != 123 || port != 8888 {
+		t.Fatalf("expected valid PID state, got pid=%d port=%d err=%v", pid, port, err)
+	}
+
+	for _, data := range []string{"0\n8888", "123\n0", "123\n65536", "123\n8888\nextra"} {
+		if _, _, err := parsePIDFile([]byte(data)); err == nil {
+			t.Errorf("expected invalid PID state %q to be rejected", data)
+		}
+	}
+}
+
+func TestIsLlamaServerProcessName(t *testing.T) {
+	for _, name := range []string{"llama-server", "llama-server.exe", "LLAMA-SERVER.EXE"} {
+		if !isLlamaServerProcessName(name) {
+			t.Errorf("expected process name %q to be recognized", name)
+		}
+	}
+	if isLlamaServerProcessName("other-process") {
+		t.Fatal("unexpected process name match")
+	}
 }
 
 func TestBuildArgsIncludesPort(t *testing.T) {

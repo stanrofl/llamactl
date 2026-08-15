@@ -83,11 +83,11 @@ llamactl stop
 
 ## Model Profiles
 
-| Type   | Model                                                                                               | Context  | Temperature | Top K | Top P | Min P |
-| ------ | --------------------------------------------------------------------------------------------------- | -------- | ----------- | ----- | ----- | ----- |
-| `gen`  | unsloth/gemma-4-26B-A4B-it-qat-GGUF:UD-Q4_K_XL                                                     | 262,144  | 0.7         | 64    | 1.0   | 0.05  |
-| `code` | unsloth/Qwen3.8-27B-GGUF:UD-Q4_K_XL                                                               | 16,384   | 0.3         | 20    | 1.0   | 0.00  |
-| `play` | llmfan46/gemma-4-Ortenzya-The-Creative-Wordsmith-31B-it-uncensored-heretic-GGUF:Q3_K_M            | 32,768   | 1.0         | 0     | 1.0   | 0.08  |
+| Type   | Model                                                                                               | Context  | Temperature | Top K | Top P | Min P | Repeat Penalty | DRY Base | DRY Multiplier |
+| ------ | --------------------------------------------------------------------------------------------------- | -------- | ----------- | ----- | ----- | ----- | -------------- | -------- | -------------- |
+| `gen`  | unsloth/gemma-4-26B-A4B-it-qat-GGUF:UD-Q4_K_XL                                                     | 262,144  | 0.7         | 64    | 0.95  | 0.00  | -              | -        | -              |
+| `code` | unsloth/Qwen3.8-27B-GGUF:UD-Q3_K_XL                                                               | 131,072  | 0.3         | 20    | 0.95  | 0.00  | -              | -        | -              |
+| `play` | llmfan46/gemma-4-Ortenzya-The-Creative-Wordsmith-31B-it-uncensored-heretic-GGUF:Q3_K_M            | 32,768   | 1.0         | 0     | 1.0   | 0.08  | 1.2            | 2.0      | 1.2            |
 
 Models are downloaded automatically by llama.cpp on first use.
 
@@ -98,18 +98,3 @@ Models are downloaded automatically by llama.cpp on first use.
 - **Port checking** — detects if the target port is already in use before starting
 - **Override defaults** — customize context size, temperature, port, and chat template
 - **Opt-in updates** — checks for and installs llama.cpp updates via winget when `--update` is provided, with or without launching a model (Windows)
-
-## Project Structure
-
-```
-llamactl/
-├── build.ps1              # Windows build script
-├── cmd/
-│   └── llamactl/
-│       └── main.go        # CLI entry point & argument parsing
-├── internal/
-│   └── server/
-│       └── server.go      # Server management & model configurations
-├── go.mod
-└── README.md
-```

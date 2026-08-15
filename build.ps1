@@ -13,14 +13,20 @@ param (
 
 $ErrorActionPreference = "Stop"
 
-$ProjectRoot = $PSScriptRoot
+$ProjectRoot = (Resolve-Path -LiteralPath $PSScriptRoot).Path
 $BinaryName = "llamactl.exe"
 
 if ($OutDir) {
-    if (-not (Test-Path $OutDir)) {
-        New-Item -ItemType Directory -Path $OutDir -Force | Out-Null
+    if ([System.IO.Path]::IsPathRooted($OutDir)) {
+        $ResolvedOutDir = [System.IO.Path]::GetFullPath($OutDir)
     }
-    $OutputPath = Join-Path $OutDir $BinaryName
+    else {
+        $ResolvedOutDir = [System.IO.Path]::GetFullPath((Join-Path (Get-Location) $OutDir))
+    }
+    if (-not (Test-Path -LiteralPath $ResolvedOutDir)) {
+        New-Item -ItemType Directory -Path $ResolvedOutDir -Force | Out-Null
+    }
+    $OutputPath = Join-Path $ResolvedOutDir $BinaryName
 }
 else {
     $OutputPath = Join-Path $ProjectRoot $BinaryName
@@ -57,7 +63,7 @@ if ($Clean) {
 }
 
 # Build flags
-$buildFlags = @("-buildmode=exe")
+$buildFlags = @("-buildmode=exe", "-o=$OutputPath")
 $timestamp = Get-Date -Format "yyMMddHHmm"
 $ldflags = "-X main.version=$timestamp"
 if ($Release) {
@@ -69,16 +75,19 @@ else {
 }
 $buildFlags += "-ldflags=$ldflags"
 
-# Set output path
-if ($OutDir) {
-    $buildFlags += "-o=$OutputPath"
-}
-
 # Build
 Write-Host "Running: go build $($buildFlags -join ' ') ./cmd/llamactl" -ForegroundColor Gray
 Write-Host "Version: $timestamp" -ForegroundColor DarkGray
-go build $buildFlags ./cmd/llamactl
-if ($LASTEXITCODE -ne 0) {
+$buildExitCode = 0
+Push-Location $ProjectRoot
+try {
+    go build $buildFlags ./cmd/llamactl
+    $buildExitCode = $LASTEXITCODE
+}
+finally {
+    Pop-Location
+}
+if ($buildExitCode -ne 0) {
     Write-Host "Build failed." -ForegroundColor Red
     exit 1
 }

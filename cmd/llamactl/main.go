@@ -5,6 +5,7 @@ import (
 	"math"
 	"os"
 	"strconv"
+	"strings"
 
 	"llamactl/internal/server"
 )
@@ -16,7 +17,7 @@ func printUsage() {
 	fmt.Println(`Usage: llamactl <command> [options]
 
 Commands:
-	<type>    Start a model server (gen, code, play)
+  <type>    Start a model server (gen, code, play)
   stop      Terminate a running background server
 
 Options:
@@ -26,7 +27,7 @@ Options:
   --temp <number>      Sampling temperature
   --disable-reasoning  Disable model reasoning
   --background         Launch server in the background
-	--update             Check for and install llama.cpp updates (standalone or before launch)
+  --update             Check for and install llama.cpp updates (standalone or before launch)
   --help               Show this help message
   --version            Show version information`)
 }
@@ -152,26 +153,21 @@ func main() {
 		os.Exit(1)
 	}
 
-	// Check that llama-server is installed (first thing after arg parsing)
+	// Validate model type
+	if !server.IsSupportedModelType(modelType) {
+		fmt.Fprintf(os.Stderr, "Error: invalid model type '%s'. Must be one of: %s\n", modelType, strings.Join(server.SupportedModelTypes(), ", "))
+		os.Exit(1)
+	}
+
+	// Validate template path before invoking external tools.
+	if templatePath != nil && !fileExists(*templatePath) {
+		fmt.Fprintf(os.Stderr, "Error: custom template path not found or not a regular file: %s\n", *templatePath)
+		os.Exit(1)
+	}
+
+	// Check that llama-server is installed after validating local command input.
 	if _, err := server.CheckServerInstalled(); err != nil {
 		fmt.Fprintf(os.Stderr, "%v\n", err)
-		os.Exit(1)
-	}
-
-	// Validate model type
-	validTypes := map[string]bool{
-		"gen":  true,
-		"code": true,
-		"play": true,
-	}
-	if !validTypes[modelType] {
-		fmt.Fprintf(os.Stderr, "Error: invalid model type '%s'. Must be one of: gen, code, play\n", modelType)
-		os.Exit(1)
-	}
-
-	// Validate template path if provided
-	if templatePath != nil && !fileExists(*templatePath) {
-		fmt.Fprintf(os.Stderr, "Error: custom template path not found: %s\n", *templatePath)
 		os.Exit(1)
 	}
 
@@ -208,6 +204,6 @@ func isUpdateOnlyCommand(args []string) bool {
 }
 
 func fileExists(path string) bool {
-	_, err := os.Stat(path)
-	return err == nil
+	info, err := os.Stat(path)
+	return err == nil && info.Mode().IsRegular()
 }

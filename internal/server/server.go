@@ -1,12 +1,14 @@
 package server
 
 import (
+	"errors"
 	"fmt"
 	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"sort"
 	"strconv"
 	"strings"
 	"syscall"
@@ -84,6 +86,10 @@ func CheckServerInstalled() (string, error) {
 // 1. net.Dial with explicit IPv4 to detect an active connection
 // 2. net.Listen to detect if the port is already bound
 func CheckPortAvailable(port int) error {
+	if port < 1 || port > 65535 {
+		return fmt.Errorf("port %d must be between 1 and 65535", port)
+	}
+
 	addr := fmt.Sprintf("127.0.0.1:%d", port)
 
 	// Try connecting with explicit IPv4 — if something is actively listening, the dial will succeed
@@ -102,8 +108,11 @@ func CheckPortAvailable(port int) error {
 	// Dial failed — try binding to see if the port is occupied
 	listener, err := net.Listen("tcp4", fmt.Sprintf("0.0.0.0:%d", port))
 	if err != nil {
-		portInUse(port)
-		return fmt.Errorf("port %d is already in use: %w", port, err)
+		if errors.Is(err, syscall.EADDRINUSE) {
+			portInUse(port)
+			return fmt.Errorf("port %d is already in use: %w", port, err)
+		}
+		return fmt.Errorf("could not check port %d: %w", port, err)
 	}
 	listener.Close()
 	return nil
@@ -126,7 +135,7 @@ var modelConfigs = map[string]ModelConfig{
 	},
 	"code": {
 		Model:       "unsloth/Qwen3.8-27B-GGUF:UD-Q3_K_XL",
-		ContextSize: 131072,
+		ContextSize: 98304,
 		Temperature: 0.3,
 		TopK:        20,
 		TopP:        0.95,
@@ -143,6 +152,22 @@ var modelConfigs = map[string]ModelConfig{
 		DryBase:     2.0,
 		DryMulti:    1.2,
 	},
+}
+
+// IsSupportedModelType reports whether a model profile exists for the given type.
+func IsSupportedModelType(modelType string) bool {
+	_, ok := modelConfigs[modelType]
+	return ok
+}
+
+// SupportedModelTypes returns the configured model profile names in stable order.
+func SupportedModelTypes() []string {
+	types := make([]string, 0, len(modelConfigs))
+	for modelType := range modelConfigs {
+		types = append(types, modelType)
+	}
+	sort.Strings(types)
+	return types
 }
 
 // Run starts the llama-server with the given parameters
@@ -171,10 +196,6 @@ func Run(params CLIParams) error {
 	if params.TemplatePath != nil {
 		template = *params.TemplatePath
 	}
-
-	// Display model info
-	fmt.Printf("%sServing %s with context size %d, temperature %.1f, Top K value %d, Min P value %.2f.%s\n",
-		ColorBlue, config.Model, ctxSize, temp, config.TopK, config.MinP, ColorReset)
 
 	// Updates are intentionally opt-in because they require network access and may replace the server binary.
 	if params.Update {
@@ -278,7 +299,7 @@ func buildArgsWithReasoning(model string, template string, topk int, minP float6
 
 	if template != "" {
 		fmt.Printf("%sUsing custom chat template: %s%s\n", ColorBlue, template, ColorReset)
-		args = append(args, "--chat-template", template)
+		args = append(args, "--chat-template-file", template)
 	}
 
 	return args
@@ -314,19 +335,8 @@ func formatFloat(value float64) string {
 func launchBackground(args []string, clienturl, model string, ctxSize, port int) error {
 	fmt.Printf("%sLaunching llama-server (background)...%s\n", ColorGray, ColorReset)
 
-	var cmd *exec.Cmd
-	if runtime.GOOS == "windows" {
-		cmd = exec.Command("llama-server", args...)
-		cmd.SysProcAttr = &syscall.SysProcAttr{
-			HideWindow:    true,
-			CreationFlags: 0x00000008, // CREATE_NO_WINDOW
-		}
-	} else {
-		cmd = exec.Command("llama-server", args...)
-		cmd.Stdin = nil
-		cmd.Stdout = nil
-		cmd.Stderr = nil
-	}
+	cmd := exec.Command("llama-server", args...)
+	configureBackgroundCommand(cmd)
 
 	if err := cmd.Start(); err != nil {
 		return fmt.Errorf("failed to launch llama-server in background: %w", err)
@@ -335,7 +345,14 @@ func launchBackground(args []string, clienturl, model string, ctxSize, port int)
 	// Save PID to file for later termination
 	if err := savePID(cmd.Process.Pid, port); err != nil {
 		_ = cmd.Process.Kill()
+		_ = cmd.Wait()
 		return fmt.Errorf("failed to save background server state: %w", err)
+	}
+	if err := cmd.Process.Release(); err != nil {
+		_ = cmd.Process.Kill()
+		_ = cmd.Wait()
+		_ = removePIDFile(filepath.Join(pidDir(), pidFileName))
+		return fmt.Errorf("failed to detach background server: %w", err)
 	}
 
 	fmt.Printf("%sllama-server launched in background (PID: %d).%s\n", ColorGreen, cmd.Process.Pid, ColorReset)
@@ -383,15 +400,28 @@ func isLlamaServerProcess(pid int) bool {
 			return false
 		}
 		imageName := strings.Trim(strings.TrimSpace(fields[0]), "\"")
-		return strings.EqualFold(imageName, "llama-server.exe") || strings.EqualFold(imageName, "llama-server")
+		return isLlamaServerProcessName(imageName)
 	}
 
-	// /proc gives us the executable identity, avoiding PID reuse on supported Unix systems.
+	// ps is available on Unix systems that do not expose Linux's /proc filesystem.
+	processInfo := exec.Command("ps", "-p", strconv.Itoa(pid), "-o", "comm=")
+	output, err := processInfo.Output()
+	if err == nil {
+		processName := strings.TrimSpace(strings.SplitN(string(output), "\n", 2)[0])
+		return isLlamaServerProcessName(processName)
+	}
+
+	// Fall back to /proc when ps is unavailable.
 	executable, err := os.Readlink(filepath.Join("/proc", strconv.Itoa(pid), "exe"))
 	if err != nil {
 		return false
 	}
-	return strings.EqualFold(filepath.Base(executable), "llama-server")
+	return isLlamaServerProcessName(filepath.Base(executable))
+}
+
+func isLlamaServerProcessName(name string) bool {
+	name = filepath.Base(strings.TrimSpace(name))
+	return strings.EqualFold(name, "llama-server.exe") || strings.EqualFold(name, "llama-server")
 }
 
 // pidDir returns the directory where PID files are stored
@@ -412,10 +442,53 @@ func savePID(pid int, port int) error {
 
 	content := fmt.Sprintf("%d\n%d", pid, port)
 	filePath := filepath.Join(dir, pidFileName)
+	if existingData, err := os.ReadFile(filePath); err == nil {
+		existingPID, _, parseErr := parsePIDFile(existingData)
+		if parseErr == nil && isLlamaServerProcess(existingPID) {
+			return fmt.Errorf("another llamactl-managed llama-server is already running (PID %d)", existingPID)
+		}
+		if err := removePIDFile(filePath); err != nil {
+			return fmt.Errorf("could not remove stale PID file: %w", err)
+		}
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("could not inspect existing PID file: %w", err)
+	}
 	if err := os.WriteFile(filePath, []byte(content), 0600); err != nil {
 		return fmt.Errorf("could not save PID file: %w", err)
 	}
 	return nil
+}
+
+func parsePIDFile(data []byte) (int, int, error) {
+	lines := strings.Split(strings.TrimSpace(string(data)), "\n")
+	if len(lines) != 2 {
+		return 0, 0, fmt.Errorf("invalid PID file format")
+	}
+
+	pid, err := strconv.Atoi(strings.TrimSpace(lines[0]))
+	if err != nil {
+		return 0, 0, fmt.Errorf("invalid PID in file: %w", err)
+	}
+	if pid < 1 {
+		return 0, 0, fmt.Errorf("invalid PID in file: must be greater than zero")
+	}
+
+	port, err := strconv.Atoi(strings.TrimSpace(lines[1]))
+	if err != nil {
+		return 0, 0, fmt.Errorf("invalid port in PID file: %w", err)
+	}
+	if port < 1 || port > 65535 {
+		return 0, 0, fmt.Errorf("invalid port in PID file: must be between 1 and 65535")
+	}
+	return pid, port, nil
+}
+
+func removePIDFile(filePath string) error {
+	err := os.Remove(filePath)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	return err
 }
 
 // Stop terminates the running llama-server background instance
@@ -428,25 +501,17 @@ func Stop() error {
 		return fmt.Errorf("no running instance found (PID file not found): %w", err)
 	}
 
-	lines := strings.Split(strings.TrimSpace(string(data)), "\n")
-	if len(lines) < 2 {
-		return fmt.Errorf("invalid PID file format")
-	}
-
-	pid, err := strconv.Atoi(strings.TrimSpace(lines[0]))
+	pid, port, err := parsePIDFile(data)
 	if err != nil {
-		return fmt.Errorf("invalid PID in file: %w", err)
-	}
-
-	port, err := strconv.Atoi(strings.TrimSpace(lines[1]))
-	if err != nil {
-		return fmt.Errorf("invalid port in PID file: %w", err)
+		return err
 	}
 
 	// Check if the process is still running
 	if !isLlamaServerProcess(pid) {
 		fmt.Printf("%sNo running instance found (PID %d is not active).%s\n", ColorYellow, pid, ColorReset)
-		os.Remove(filePath)
+		if err := removePIDFile(filePath); err != nil {
+			return fmt.Errorf("could not remove stale PID file: %w", err)
+		}
 		return fmt.Errorf("no llamactl-managed llama-server found for PID %d", pid)
 	}
 
@@ -475,7 +540,9 @@ func Stop() error {
 	}
 
 	// Remove PID file
-	os.Remove(filePath)
+	if err := removePIDFile(filePath); err != nil {
+		return fmt.Errorf("llama-server terminated but could not remove PID file: %w", err)
+	}
 
 	fmt.Printf("%sllama-server (PID: %d) terminated.%s\n", ColorGreen, pid, ColorReset)
 	return nil

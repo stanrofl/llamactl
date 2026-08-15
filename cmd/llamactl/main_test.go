@@ -2,6 +2,7 @@ package main
 
 import (
 	"math"
+	"os"
 	"testing"
 )
 
@@ -30,5 +31,20 @@ func TestIsUpdateOnlyCommand(t *testing.T) {
 	}
 	if isUpdateOnlyCommand([]string{"gen", "--update"}) {
 		t.Fatal("did not expect a model launch command to be update-only")
+	}
+}
+
+func TestFileExistsRequiresRegularFile(t *testing.T) {
+	temporaryDirectory := t.TempDir()
+	if fileExists(temporaryDirectory) {
+		t.Fatal("expected directory to be rejected as a template file")
+	}
+
+	temporaryFile := temporaryDirectory + string(os.PathSeparator) + "template.jinja"
+	if err := os.WriteFile(temporaryFile, []byte("template"), 0600); err != nil {
+		t.Fatalf("failed to create temporary template: %v", err)
+	}
+	if !fileExists(temporaryFile) {
+		t.Fatal("expected regular template file to be accepted")
 	}
 }

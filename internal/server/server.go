@@ -33,7 +33,11 @@ type ModelConfig struct {
 	ContextSize int
 	Temperature float64
 	TopK        int
+	TopP        float64
 	MinP        float64
+	DryBase     float64
+	DryMulti    float64
+	RepeatPen   float64
 }
 
 // CLIParams holds the command-line parameters
@@ -111,33 +115,32 @@ func portInUse(port int) {
 
 // modelConfigs maps model type to configuration
 var modelConfigs = map[string]ModelConfig{
-	"qdense": {
-		Model:       "unsloth/Qwen3.6-27B-MTP-GGUF:UD-Q3_K_XL",
-		ContextSize: 98304,
-		Temperature: 0.5,
-		TopK:        20,
-		MinP:        0.0,
-	},
-	"qmoe": {
-		Model:       "unsloth/Qwen3.6-35B-A3B-MTP-GGUF:UD-IQ3_XXS",
-		ContextSize: 262144,
-		Temperature: 0.3,
-		TopK:        20,
-		MinP:        0.0,
-	},
-	"gmoe": {
+	"gen": {
 		Model:       "unsloth/gemma-4-26B-A4B-it-qat-GGUF:UD-Q4_K_XL",
 		ContextSize: 262144,
 		Temperature: 0.7,
 		TopK:        64,
+		TopP:        1.0,
 		MinP:        0.05,
 	},
-	"gdense": {
-		Model:       "unsloth/gemma-4-31B-it-qat-GGUF:UD-Q4_K_XL",
+	"code": {
+		Model:       "unsloth/Qwen3.8-27B-GGUF:UD-Q4_K_XL",
 		ContextSize: 16384,
+		Temperature: 0.3,
+		TopK:        20,
+		TopP:        1.0,
+		MinP:        0.0,
+	},
+	"play": {
+		Model:       "llmfan46/gemma-4-Ortenzya-The-Creative-Wordsmith-31B-it-uncensored-heretic-GGUF:Q3_K_M",
+		ContextSize: 32768,
 		Temperature: 1.0,
-		TopK:        64,
-		MinP:        0.05,
+		TopK:        0,
+		TopP:        1.0,
+		MinP:        0.08,
+		RepeatPen:   1.2,
+		DryBase:     0.5,
+		DryMulti:    1.2,
 	},
 }
 
@@ -178,7 +181,7 @@ func Run(params CLIParams) error {
 	}
 
 	// Build arguments
-	args := buildArgsWithReasoning(config.Model, ctxSize, temp, params.Port, template, config.TopK, config.MinP, params.DisableReasoning)
+	args := buildArgsWithReasoning(config.Model, template, config.TopK, config.MinP, params.DisableReasoning)
 
 	// Launch server
 	clienturl := fmt.Sprintf("http://localhost:%d", params.Port)
@@ -228,13 +231,12 @@ func checkAndUpdate() {
 
 // buildArgs constructs the argument slice for llama-server
 func buildArgs(model string, ctxSize int, temp float64, port int, template string, topk int, minP float64) []string {
-	return buildArgsWithReasoning(model, ctxSize, temp, port, template, topk, minP, false)
+	return buildArgsWithReasoning(model, template, topk, minP, false)
 }
 
-func buildArgsWithReasoning(model string, ctxSize int, temp float64, port int, template string, topk int, minP float64, disableReasoning bool) []string {
+func buildArgsWithReasoning(model string, template string, topk int, minP float64, disableReasoning bool) []string {
 	args := []string{
 		"-hf", model,
-		"--ctx-size", fmt.Sprintf("%d", ctxSize),
 		"--no-mmproj",
 		"--load-mode", "mlock",
 		"--batch-size", "512",
@@ -243,14 +245,11 @@ func buildArgsWithReasoning(model string, ctxSize int, temp float64, port int, t
 		"--gpu-layers", "all",
 		"--flash-attn", "on",
 		"--host", "0.0.0.0",
-		"--port", fmt.Sprintf("%d", port),
-		"--temp", fmt.Sprintf("%.1f", temp),
 		"--cache-type-k", "q8_0",
 		"--cache-type-v", "q8_0",
 		"--spec-type", "draft-mtp",
 		"--spec-draft-n-max", "2",
-		"--top-k", fmt.Sprintf("%d", topk),
-		"--min-p", fmt.Sprintf("%.1f", minP),
+		"--no-warmup",
 	}
 
 	if disableReasoning {

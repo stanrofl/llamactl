@@ -1,6 +1,8 @@
 package server
 
 import (
+	"io"
+	"os"
 	"strconv"
 	"strings"
 	"testing"
@@ -77,6 +79,32 @@ func TestBuildArgsOmitsUnsetOptionalModelConfigFlags(t *testing.T) {
 				t.Errorf("did not expect unset optional flag %s in args: %v", flag, args)
 			}
 		}
+	}
+}
+
+func TestPrintRuntimeInfoIncludesVersionAndFlags(t *testing.T) {
+	originalStdout := os.Stdout
+	reader, writer, err := os.Pipe()
+	if err != nil {
+		t.Fatalf("failed to create output pipe: %v", err)
+	}
+	os.Stdout = writer
+	printRuntimeInfo("1.2.3", []string{"--ctx-size", "4096", "--reasoning", "off"})
+	writer.Close()
+	os.Stdout = originalStdout
+
+	output, err := io.ReadAll(reader)
+	if err != nil {
+		t.Fatalf("failed to read output: %v", err)
+	}
+	reader.Close()
+
+	text := string(output)
+	if !strings.Contains(text, "llamactl version: 1.2.3") {
+		t.Fatalf("expected llamactl version in output: %q", text)
+	}
+	if !strings.Contains(text, "llama-server runtime flags: --ctx-size 4096 --reasoning off") {
+		t.Fatalf("expected runtime flags in output: %q", text)
 	}
 }
 

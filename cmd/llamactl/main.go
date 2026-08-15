@@ -185,6 +185,7 @@ func main() {
 		TemplatePath:     templatePath,
 		DisableReasoning: disableReasoning,
 		Update:           update,
+		Version:          version,
 	}
 
 	// Run server

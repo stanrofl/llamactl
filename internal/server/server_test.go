@@ -36,3 +36,55 @@ func TestBuildArgsIncludesPort(t *testing.T) {
 	}
 	t.Fatalf("expected port argument: %v", args)
 }
+
+func TestBuildArgsIncludesModelConfigFlags(t *testing.T) {
+	config := ModelConfig{
+		Model:     "model",
+		RepeatPen: 1.2,
+		DryBase:   0.5,
+		DryMulti:  1.2,
+		TopK:      0,
+		TopP:      1.0,
+		MinP:      0.08,
+	}
+	args := buildArgsForConfig(config, 32768, 1.0, 9000, "", false)
+
+	expected := map[string]string{
+		"--ctx-size":       "32768",
+		"--temp":           "1",
+		"--top-k":          "0",
+		"--top-p":          "1",
+		"--min-p":          "0.08",
+		"--port":           "9000",
+		"--repeat-penalty": "1.2",
+		"--dry-base":       "0.5",
+		"--dry-multiplier": "1.2",
+	}
+	for flag, value := range expected {
+		if !hasArgPair(args, flag, value) {
+			t.Errorf("expected %s %s in args: %v", flag, value, args)
+		}
+	}
+}
+
+func TestBuildArgsOmitsUnsetOptionalModelConfigFlags(t *testing.T) {
+	config := ModelConfig{Model: "model", TopP: 1.0}
+	args := buildArgsForConfig(config, 4096, 0.7, 9000, "", false)
+
+	for _, flag := range []string{"--repeat-penalty", "--dry-base", "--dry-multiplier"} {
+		for _, arg := range args {
+			if arg == flag {
+				t.Errorf("did not expect unset optional flag %s in args: %v", flag, args)
+			}
+		}
+	}
+}
+
+func hasArgPair(args []string, flag string, value string) bool {
+	for index := range args {
+		if args[index] == flag && index+1 < len(args) && args[index+1] == value {
+			return true
+		}
+	}
+	return false
+}

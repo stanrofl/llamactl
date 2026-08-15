@@ -50,6 +50,7 @@ type CLIParams struct {
 	TemplatePath     *string
 	DisableReasoning bool
 	Update           bool
+	Version          string
 }
 
 // CheckServerInstalled verifies that llama-server is installed and returns its version.
@@ -182,6 +183,7 @@ func Run(params CLIParams) error {
 
 	// Build arguments
 	args := buildArgsForConfig(config, ctxSize, temp, params.Port, template, params.DisableReasoning)
+	printRuntimeInfo(params.Version, args)
 
 	// Launch server
 	clienturl := fmt.Sprintf("http://localhost:%d", params.Port)
@@ -191,6 +193,14 @@ func Run(params CLIParams) error {
 	}
 
 	return launchForeground(args)
+}
+
+func printRuntimeInfo(version string, args []string) {
+	if version == "" {
+		version = "dev"
+	}
+	fmt.Printf("%sllamactl version: %s%s\n", ColorCyan, version, ColorReset)
+	fmt.Printf("%sllama-server runtime flags: %s%s\n", ColorCyan, strings.Join(args, " "), ColorReset)
 }
 
 // Update checks for llama.cpp updates via winget and updates if available.

@@ -177,7 +177,7 @@ func Run(params CLIParams) error {
 
 	// Updates are intentionally opt-in because they require network access and may replace the server binary.
 	if params.Update {
-		checkAndUpdate()
+		Update()
 	}
 
 	// Build arguments
@@ -193,8 +193,8 @@ func Run(params CLIParams) error {
 	return launchForeground(args)
 }
 
-// checkAndUpdate checks for llama.cpp updates via winget and updates if available
-func checkAndUpdate() {
+// Update checks for llama.cpp updates via winget and updates if available.
+func Update() {
 	fmt.Printf("%sChecking for llama.cpp updates...%s\n", ColorBlue, ColorReset)
 
 	var cmd *exec.Cmd

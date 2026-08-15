@@ -181,7 +181,7 @@ func Run(params CLIParams) error {
 	}
 
 	// Build arguments
-	args := buildArgsWithReasoning(config.Model, template, config.TopK, config.MinP, params.DisableReasoning)
+	args := buildArgsForConfig(config, ctxSize, temp, params.Port, template, params.DisableReasoning)
 
 	// Launch server
 	clienturl := fmt.Sprintf("http://localhost:%d", params.Port)
@@ -231,7 +231,15 @@ func checkAndUpdate() {
 
 // buildArgs constructs the argument slice for llama-server
 func buildArgs(model string, ctxSize int, temp float64, port int, template string, topk int, minP float64) []string {
-	return buildArgsWithReasoning(model, template, topk, minP, false)
+	config := ModelConfig{
+		Model:       model,
+		ContextSize: ctxSize,
+		Temperature: temp,
+		TopK:        topk,
+		TopP:        1.0,
+		MinP:        minP,
+	}
+	return buildArgsForConfig(config, ctxSize, temp, port, template, false)
 }
 
 func buildArgsWithReasoning(model string, template string, topk int, minP float64, disableReasoning bool) []string {
@@ -250,6 +258,8 @@ func buildArgsWithReasoning(model string, template string, topk int, minP float6
 		"--spec-type", "draft-mtp",
 		"--spec-draft-n-max", "2",
 		"--no-warmup",
+		"--top-k", strconv.Itoa(topk),
+		"--min-p", formatFloat(minP),
 	}
 
 	if disableReasoning {
@@ -262,6 +272,32 @@ func buildArgsWithReasoning(model string, template string, topk int, minP float6
 	}
 
 	return args
+}
+
+func buildArgsForConfig(config ModelConfig, ctxSize int, temp float64, port int, template string, disableReasoning bool) []string {
+	args := buildArgsWithReasoning(config.Model, template, config.TopK, config.MinP, disableReasoning)
+	args = append(args,
+		"--ctx-size", strconv.Itoa(ctxSize),
+		"--temp", formatFloat(temp),
+		"--top-p", formatFloat(config.TopP),
+		"--port", strconv.Itoa(port),
+	)
+
+	args = appendOptionalFloatArg(args, "--repeat-penalty", config.RepeatPen)
+	args = appendOptionalFloatArg(args, "--dry-base", config.DryBase)
+	args = appendOptionalFloatArg(args, "--dry-multiplier", config.DryMulti)
+	return args
+}
+
+func appendOptionalFloatArg(args []string, flag string, value float64) []string {
+	if value == 0 {
+		return args
+	}
+	return append(args, flag, formatFloat(value))
+}
+
+func formatFloat(value float64) string {
+	return strconv.FormatFloat(value, 'f', -1, 64)
 }
 
 // launchBackground launches llama-server in the background and returns immediately

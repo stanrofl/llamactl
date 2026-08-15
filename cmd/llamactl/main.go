@@ -16,7 +16,7 @@ func printUsage() {
 	fmt.Println(`Usage: llamactl <command> [options]
 
 Commands:
-  <type>    Start a model server (qdense, qmoe, gmoe, gdense)
+	<type>    Start a model server (gen, code, play)
   stop      Terminate a running background server
 
 Options:
@@ -155,13 +155,12 @@ func main() {
 
 	// Validate model type
 	validTypes := map[string]bool{
-		"qdense": true,
-		"qmoe":   true,
-		"gmoe":   true,
-		"gdense": true,
+		"gen":  true,
+		"code": true,
+		"play": true,
 	}
 	if !validTypes[modelType] {
-		fmt.Fprintf(os.Stderr, "Error: invalid model type '%s'. Must be one of: qdense, qmoe, gmoe, gdense\n", modelType)
+		fmt.Fprintf(os.Stderr, "Error: invalid model type '%s'. Must be one of: gen, code, play\n", modelType)
 		os.Exit(1)
 	}
 

@@ -41,7 +41,7 @@ go build ./cmd/llamactl
 Usage: llamactl <command> [options]
 
 Commands:
-  <type>    Start a model server (qdense, qmoe, gmoe, gdense)
+  <type>    Start a model server (gen, code, play)
   stop      Terminate a running background server
 
 Options:
@@ -59,20 +59,20 @@ Options:
 ### Examples
 
 ```bash
-# Start a coding model (MoE) in the foreground
-llamactl qmoe
+# Start a coding model in the foreground
+llamactl code
 
 # Start a conversational model on a custom port
-llamactl gmoe --port 9000
+llamactl gen --port 9000
 
 # Start a model in the background with custom context size
-llamactl qdense --background --ctx 65536
+llamactl gen --background --ctx 65536
 
 # Start a model with reasoning disabled
-llamactl qmoe --disable-reasoning
+llamactl code --disable-reasoning
 
 # Update llama.cpp before launching a model
-llamactl qdense --update
+llamactl gen --update
 
 # Stop a background server
 llamactl stop
@@ -80,12 +80,11 @@ llamactl stop
 
 ## Model Profiles
 
-| Type     | Model                                                       | Context  | Temperature | Top K | Min P |
-| -------- | ----------------------------------------------------------- | -------- | ----------- | ----- | ----- |
-| `qdense` | unsloth/Qwen3.6-27B-MTP-GGUF:UD-Q3_K_XL                    | 98,304   | 0.5         | 20    | 0.00  |
-| `qmoe`   | unsloth/Qwen3.6-35B-A3B-MTP-GGUF:UD-IQ3_XXS                | 262,144  | 0.3         | 20    | 0.00  |
-| `gmoe`   | unsloth/gemma-4-26B-A4B-it-qat-GGUF:UD-Q4_K_XL             | 262,144  | 0.7         | 64    | 0.05  |
-| `gdense` | unsloth/gemma-4-31B-it-qat-GGUF:UD-Q4_K_XL                 | 16,384   | 1.0         | 64    | 0.05  |
+| Type   | Model                                                                                               | Context  | Temperature | Top K | Top P | Min P |
+| ------ | --------------------------------------------------------------------------------------------------- | -------- | ----------- | ----- | ----- | ----- |
+| `gen`  | unsloth/gemma-4-26B-A4B-it-qat-GGUF:UD-Q4_K_XL                                                     | 262,144  | 0.7         | 64    | 1.0   | 0.05  |
+| `code` | unsloth/Qwen3.8-27B-GGUF:UD-Q4_K_XL                                                               | 16,384   | 0.3         | 20    | 1.0   | 0.00  |
+| `play` | llmfan46/gemma-4-Ortenzya-The-Creative-Wordsmith-31B-it-uncensored-heretic-GGUF:Q3_K_M            | 32,768   | 1.0         | 0     | 1.0   | 0.08  |
 
 Models are downloaded automatically by llama.cpp on first use.
 

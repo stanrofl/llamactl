@@ -126,7 +126,7 @@ func portInUse(port int) {
 
 // modelConfigs maps model type to configuration
 var modelConfigs = map[string]ModelConfig{
-	"gen": {
+	"general": {
 		Model:       "unsloth/gemma-4-26B-A4B-it-qat-GGUF:UD-Q4_K_XL",
 		ContextSize: 262144,
 		Temperature: 0.7,
@@ -135,7 +135,7 @@ var modelConfigs = map[string]ModelConfig{
 		MinP:        0.0,
 		SupportsMTP: true,
 	},
-	"code": {
+	"agentic": {
 		Model:       "unsloth/Qwen3.8-27B-GGUF:UD-Q3_K_XL",
 		ContextSize: 98304,
 		Temperature: 0.3,
@@ -144,7 +144,7 @@ var modelConfigs = map[string]ModelConfig{
 		MinP:        0.0,
 		SupportsMTP: true,
 	},
-	"play": {
+	"cw": {
 		Model:       "llmfan46/gemma-4-Ortenzya-The-Creative-Wordsmith-31B-it-uncensored-heretic-GGUF:Q3_K_M",
 		ContextSize: 32768,
 		Temperature: 1.0,

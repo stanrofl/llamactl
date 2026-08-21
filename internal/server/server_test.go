@@ -49,7 +49,7 @@ func TestCheckPortAvailableRejectsInvalidPort(t *testing.T) {
 }
 
 func TestSupportedModelTypesAreStable(t *testing.T) {
-	expected := []string{"code", "gen", "play"}
+	expected := []string{"agentic", "cw", "general"}
 	if actual := SupportedModelTypes(); !reflect.DeepEqual(actual, expected) {
 		t.Fatalf("expected model types %v, got %v", expected, actual)
 	}
@@ -133,16 +133,16 @@ func TestBuildArgsOmitsUnsetOptionalModelConfigFlags(t *testing.T) {
 }
 
 func TestBuildArgsScopesMTPFlagsToSupportedProfiles(t *testing.T) {
-	mtpArgs := buildArgsForConfig(modelConfigs["gen"], 4096, 0.7, 9000, "", false)
+	mtpArgs := buildArgsForConfig(modelConfigs["general"], 4096, 0.7, 9000, "", false)
 	if !hasArgPair(mtpArgs, "--spec-type", "draft-mtp") || !hasArgPair(mtpArgs, "--spec-draft-n-max", "2") {
-		t.Fatalf("expected MTP flags for gen profile: %v", mtpArgs)
+		t.Fatalf("expected MTP flags for general profile: %v", mtpArgs)
 	}
 
-	playArgs := buildArgsForConfig(modelConfigs["play"], 4096, 1.0, 9000, "", false)
+	cwArgs := buildArgsForConfig(modelConfigs["cw"], 4096, 1.0, 9000, "", false)
 	for _, flag := range []string{"--spec-type", "--spec-draft-n-max"} {
-		for _, arg := range playArgs {
+		for _, arg := range cwArgs {
 			if arg == flag {
-				t.Fatalf("did not expect MTP flag %s for play profile: %v", flag, playArgs)
+				t.Fatalf("did not expect MTP flag %s for cw profile: %v", flag, cwArgs)
 			}
 		}
 	}

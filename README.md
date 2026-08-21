@@ -41,7 +41,7 @@ go build ./cmd/llamactl
 Usage: llamactl <command> [options]
 
 Commands:
-  <type>    Start a model server (gen, code, play)
+  <type>    Start a model server (general, agentic, cw)
   stop      Terminate a running background server
 
 Options:
@@ -60,19 +60,19 @@ Options:
 
 ```bash
 # Start a coding model in the foreground
-llamactl code
+llamactl agentic
 
 # Start a conversational model on a custom port
-llamactl gen --port 9000
+llamactl general --port 9000
 
 # Start a model in the background with custom context size
-llamactl gen --background --ctx 65536
+llamactl general --background --ctx 65536
 
 # Start a model with reasoning disabled
-llamactl code --disable-reasoning
+llamactl agentic --disable-reasoning
 
 # Update llama.cpp before launching a model
-llamactl gen --update
+llamactl general --update
 
 # Update llama.cpp without launching a model
 llamactl --update
@@ -85,9 +85,9 @@ llamactl stop
 
 | Type   | Model                                                                                               | Context  | Temperature | Top K | Top P | Min P | Repeat Penalty | DRY Base | DRY Multiplier |
 | ------ | --------------------------------------------------------------------------------------------------- | -------- | ----------- | ----- | ----- | ----- | -------------- | -------- | -------------- |
-| `gen`  | unsloth/gemma-4-26B-A4B-it-qat-GGUF:UD-Q4_K_XL                                                     | 262,144  | 0.7         | 64    | 0.95  | 0.00  | -              | -        | -              |
-| `code` | unsloth/Qwen3.8-27B-GGUF:UD-Q3_K_XL                                                               | 131,072  | 0.3         | 20    | 0.95  | 0.00  | -              | -        | -              |
-| `play` | llmfan46/gemma-4-Ortenzya-The-Creative-Wordsmith-31B-it-uncensored-heretic-GGUF:Q3_K_M            | 32,768   | 1.0         | 0     | 1.0   | 0.08  | 1.2            | 2.0      | 1.2            |
+| `general` | unsloth/gemma-4-26B-A4B-it-qat-GGUF:UD-Q4_K_XL                                                     | 262,144  | 0.7         | 64    | 0.95  | 0.00  | -              | -        | -              |
+| `agentic` | unsloth/Qwen3.8-27B-GGUF:UD-Q3_K_XL                                                               | 131,072  | 0.3         | 20    | 0.95  | 0.00  | -              | -        | -              |
+| `cw`      | llmfan46/gemma-4-Ortenzya-The-Creative-Wordsmith-31B-it-uncensored-heretic-GGUF:Q3_K_M            | 32,768   | 1.0         | 0     | 1.0   | 0.08  | 1.2            | 2.0      | 1.2            |
 
 Models are downloaded automatically by llama.cpp on first use.
 

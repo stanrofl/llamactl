@@ -91,13 +91,14 @@ func TestBuildArgsIncludesPort(t *testing.T) {
 
 func TestBuildArgsIncludesModelConfigFlags(t *testing.T) {
 	config := ModelConfig{
-		Model:     "model",
-		RepeatPen: 1.2,
-		DryBase:   0.5,
-		DryMulti:  1.2,
-		TopK:      0,
-		TopP:      1.0,
-		MinP:      0.08,
+		Model:      "model",
+		Multimodal: "on",
+		RepeatPen:  1.2,
+		DryBase:    0.5,
+		DryMulti:   1.2,
+		TopK:       0,
+		TopP:       1.0,
+		MinP:       0.08,
 	}
 	args := buildArgsForConfig(config, 32768, 1.0, 9000, "", false)
 
@@ -116,6 +117,21 @@ func TestBuildArgsIncludesModelConfigFlags(t *testing.T) {
 		if !hasArgPair(args, flag, value) {
 			t.Errorf("expected %s %s in args: %v", flag, value, args)
 		}
+	}
+}
+
+func TestBuildArgsScopesMultimodalFlagToConfig(t *testing.T) {
+	for _, modelType := range []string{"general", "agentic", "cw"} {
+		args := buildArgsForConfig(modelConfigs[modelType], 4096, 0.7, 9000, "", false)
+		if hasArg(args, "--no-mmproj") {
+			t.Fatalf("did not expect --no-mmproj for %s profile: %v", modelType, args)
+		}
+	}
+
+	config := ModelConfig{Model: "model", Multimodal: "off", TopP: 1.0}
+	args := buildArgsForConfig(config, 4096, 0.7, 9000, "", false)
+	if !hasArg(args, "--no-mmproj") {
+		t.Fatalf("expected --no-mmproj for non-multimodal profile: %v", args)
 	}
 }
 
@@ -177,6 +193,15 @@ func TestPrintRuntimeInfoIncludesVersionAndFlags(t *testing.T) {
 func hasArgPair(args []string, flag string, value string) bool {
 	for index := range args {
 		if args[index] == flag && index+1 < len(args) && args[index+1] == value {
+			return true
+		}
+	}
+	return false
+}
+
+func hasArg(args []string, expected string) bool {
+	for _, arg := range args {
+		if arg == expected {
 			return true
 		}
 	}

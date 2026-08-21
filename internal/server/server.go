@@ -32,6 +32,7 @@ const pidFileName = "llama-server.pid"
 // ModelConfig holds the configuration for a model type
 type ModelConfig struct {
 	Model       string
+	Multimodal  string
 	ContextSize int
 	Temperature float64
 	TopK        int
@@ -128,6 +129,7 @@ func portInUse(port int) {
 var modelConfigs = map[string]ModelConfig{
 	"general": {
 		Model:       "unsloth/gemma-4-26B-A4B-it-qat-GGUF:UD-Q4_K_XL",
+		Multimodal:  "on",
 		ContextSize: 262144,
 		Temperature: 0.7,
 		TopK:        64,
@@ -137,6 +139,7 @@ var modelConfigs = map[string]ModelConfig{
 	},
 	"agentic": {
 		Model:       "unsloth/Qwen3.8-27B-GGUF:UD-Q3_K_XL",
+		Multimodal:  "on",
 		ContextSize: 98304,
 		Temperature: 0.3,
 		TopK:        20,
@@ -146,14 +149,15 @@ var modelConfigs = map[string]ModelConfig{
 	},
 	"cw": {
 		Model:       "llmfan46/gemma-4-Ortenzya-The-Creative-Wordsmith-31B-it-uncensored-heretic-GGUF:Q3_K_M",
+		Multimodal:  "off",
 		ContextSize: 32768,
 		Temperature: 1.0,
 		TopK:        0,
 		TopP:        1.0,
 		MinP:        0.08,
-		RepeatPen:   1.2,
+		RepeatPen:   1.1,
 		DryBase:     2.0,
-		DryMulti:    1.2,
+		DryMulti:    0.8,
 	},
 }
 
@@ -267,6 +271,7 @@ func Update() {
 func buildArgs(model string, ctxSize int, temp float64, port int, template string, topk int, minP float64) []string {
 	config := ModelConfig{
 		Model:       model,
+		Multimodal:  "on",
 		ContextSize: ctxSize,
 		Temperature: temp,
 		TopK:        topk,
@@ -279,7 +284,6 @@ func buildArgs(model string, ctxSize int, temp float64, port int, template strin
 func buildArgsWithReasoning(model string, template string, topk int, minP float64, disableReasoning bool) []string {
 	args := []string{
 		"-hf", model,
-		"--no-mmproj",
 		"--load-mode", "mlock",
 		"--batch-size", "512",
 		"--ubatch-size", "512",
@@ -308,6 +312,9 @@ func buildArgsWithReasoning(model string, template string, topk int, minP float6
 
 func buildArgsForConfig(config ModelConfig, ctxSize int, temp float64, port int, template string, disableReasoning bool) []string {
 	args := buildArgsWithReasoning(config.Model, template, config.TopK, config.MinP, disableReasoning)
+	if config.Multimodal == "off" {
+		args = append(args, "--no-mmproj")
+	}
 	if config.SupportsMTP {
 		args = append(args, "--spec-type", "draft-mtp", "--spec-draft-n-max", "2")
 	}

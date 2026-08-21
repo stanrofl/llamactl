@@ -49,7 +49,7 @@ func TestCheckPortAvailableRejectsInvalidPort(t *testing.T) {
 }
 
 func TestSupportedModelTypesAreStable(t *testing.T) {
-	expected := []string{"agentic", "cw", "general"}
+	expected := []string{"agentic", "cw", "general", "va"}
 	if actual := SupportedModelTypes(); !reflect.DeepEqual(actual, expected) {
 		t.Fatalf("expected model types %v, got %v", expected, actual)
 	}
@@ -121,10 +121,11 @@ func TestBuildArgsIncludesModelConfigFlags(t *testing.T) {
 }
 
 func TestBuildArgsScopesMultimodalFlagToConfig(t *testing.T) {
-	for _, modelType := range []string{"general", "agentic", "cw"} {
-		args := buildArgsForConfig(modelConfigs[modelType], 4096, 0.7, 9000, "", false)
-		if hasArg(args, "--no-mmproj") {
-			t.Fatalf("did not expect --no-mmproj for %s profile: %v", modelType, args)
+	for _, modelType := range []string{"general", "agentic", "cw", "va"} {
+		config := modelConfigs[modelType]
+		args := buildArgsForConfig(config, 4096, 0.7, 9000, "", false)
+		if hasArg(args, "--no-mmproj") != (config.Multimodal == "off") {
+			t.Fatalf("unexpected --no-mmproj setting for %s profile: %v", modelType, args)
 		}
 	}
 

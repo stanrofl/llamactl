@@ -159,6 +159,16 @@ var modelConfigs = map[string]ModelConfig{
 		DryBase:     2.0,
 		DryMulti:    0.8,
 	},
+	"va": {
+		Model:       "huihui-ai/Huihui-gemma-4-26B-A4B-it-qat-q4_0-unquantized-abliterated-GGUF:Q4_0",
+		Multimodal:  "off",
+		ContextSize: 262144,
+		Temperature: 0.5,
+		TopK:        0,
+		TopP:        1.0,
+		MinP:        0.08,
+		SupportsMTP: true,
+	},
 }
 
 // IsSupportedModelType reports whether a model profile exists for the given type.

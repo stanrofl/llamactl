@@ -83,11 +83,11 @@ llamactl stop
 
 ## Model Profiles
 
-| Type   | Model                                                                                               | Context  | Temperature | Top K | Top P | Min P | Repeat Penalty | DRY Base | DRY Multiplier |
-| ------ | --------------------------------------------------------------------------------------------------- | -------- | ----------- | ----- | ----- | ----- | -------------- | -------- | -------------- |
-| `general` | unsloth/gemma-4-26B-A4B-it-qat-GGUF:UD-Q4_K_XL                                                     | 262,144  | 0.7         | 64    | 0.95  | 0.00  | -              | -        | -              |
-| `agentic` | unsloth/Qwen3.8-27B-GGUF:UD-Q3_K_XL                                                               | 131,072  | 0.3         | 20    | 0.95  | 0.00  | -              | -        | -              |
-| `cw`      | llmfan46/gemma-4-Ortenzya-The-Creative-Wordsmith-31B-it-uncensored-heretic-GGUF:Q3_K_M            | 32,768   | 1.0         | 0     | 1.0   | 0.08  | 1.2            | 2.0      | 1.2            |
+| Type      | Model                                                                                               | Multimodal | Context  | Temperature | Top K | Top P | Min P | Repeat Penalty | DRY Base | DRY Multiplier |
+| --------- | --------------------------------------------------------------------------------------------------- | ---------- | -------- | ----------- | ----- | ----- | ----- | -------------- | -------- | -------------- |
+| `general` | unsloth/gemma-4-26B-A4B-it-qat-GGUF:UD-Q4_K_XL                                                     | on         | 262,144  | 0.7         | 64    | 0.95  | 0.00  | -              | -        | -              |
+| `agentic` | unsloth/Qwen3.8-27B-GGUF:UD-Q3_K_XL                                                               | on         | 131,072  | 0.3         | 20    | 0.95  | 0.00  | -              | -        | -              |
+| `cw`      | llmfan46/gemma-4-Ortenzya-The-Creative-Wordsmith-31B-it-uncensored-heretic-GGUF:Q3_K_M            | on         | 32,768   | 1.0         | 0     | 1.0   | 0.08  | 1.2            | 2.0      | 1.2            |
 
 Models are downloaded automatically by llama.cpp on first use.
 

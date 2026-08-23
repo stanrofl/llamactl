@@ -138,7 +138,7 @@ var modelConfigs = map[string]ModelConfig{
 		SupportsMTP: true,
 	},
 	"agentic": {
-		Model:       "unsloth/Qwen3.8-27B-GGUF:UD-Q3_K_XL",
+		Model:       "unsloth/Qwen3.8-27B-GGUF:UD-Q4_K_XL",
 		Multimodal:  "on",
 		ContextSize: 98304,
 		Temperature: 0.3,

@@ -108,6 +108,7 @@ func TestBuildArgsIncludesModelConfigFlags(t *testing.T) {
 		"--top-k":          "0",
 		"--top-p":          "1",
 		"--min-p":          "0.08",
+		"--parallel":       "1",
 		"--port":           "9000",
 		"--repeat-penalty": "1.2",
 		"--dry-base":       "0.5",

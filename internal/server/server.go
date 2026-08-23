@@ -304,6 +304,7 @@ func buildArgsWithReasoning(model string, template string, topk int, minP float6
 		"--cache-type-k", "q8_0",
 		"--cache-type-v", "q8_0",
 		"--no-warmup",
+		"--parallel", "1",
 		"--top-k", strconv.Itoa(topk),
 		"--min-p", formatFloat(minP),
 	}

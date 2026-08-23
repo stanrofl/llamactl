@@ -148,7 +148,7 @@ var modelConfigs = map[string]ModelConfig{
 		SupportsMTP: true,
 	},
 	"cw": {
-		Model:       "llmfan46/gemma-4-Ortenzya-The-Creative-Wordsmith-31B-it-uncensored-heretic-GGUF:Q3_K_M",
+		Model:       "llmfan46/gemma-4-Ortenzya-The-Creative-Wordsmith-31B-it-uncensored-heretic-GGUF:Q4_K_M",
 		Multimodal:  "off",
 		ContextSize: 32768,
 		Temperature: 1.0,

@@ -30,22 +30,21 @@ func TestBuildArgsCanDisableReasoning(t *testing.T) {
 	t.Fatalf("expected reasoning-off arguments: %v", args)
 }
 
-func TestBuildArgsUsesPresetReasoning(t *testing.T) {
-	config := ModelConfig{Model: "model", Reasoning: "on", TopP: 1.0}
+func TestBuildArgsUsesRuntimeReasoningOverride(t *testing.T) {
+	config := ModelConfig{Model: "model", TopP: 1.0}
 	args := buildArgsForConfig(config, 4096, 0.7, 9000, "", false, false)
 	if hasArg(args, "--reasoning") {
-		t.Fatalf("did not expect reasoning argument for an on preset: %v", args)
+		t.Fatalf("did not expect reasoning argument by default: %v", args)
 	}
 
-	config.Reasoning = "off"
-	args = buildArgsForConfig(config, 4096, 0.7, 9000, "", false, false)
+	args = buildArgsForConfig(config, 4096, 0.7, 9000, "", true, false)
 	if !hasArgPair(args, "--reasoning", "off") {
-		t.Fatalf("expected reasoning-off argument for an off preset: %v", args)
+		t.Fatalf("expected reasoning-off argument when disabled at runtime: %v", args)
 	}
 }
 
-func TestBuildArgsDoesNotDuplicatePresetReasoningOverride(t *testing.T) {
-	config := ModelConfig{Model: "model", Reasoning: "off", TopP: 1.0}
+func TestBuildArgsDoesNotDuplicateReasoningOverride(t *testing.T) {
+	config := ModelConfig{Model: "model", TopP: 1.0}
 	args := buildArgsForConfig(config, 4096, 0.7, 9000, "", true, false)
 	count := 0
 	for _, arg := range args {
@@ -54,7 +53,16 @@ func TestBuildArgsDoesNotDuplicatePresetReasoningOverride(t *testing.T) {
 		}
 	}
 	if count != 1 {
-		t.Fatalf("expected one reasoning argument for an off preset: %v", args)
+		t.Fatalf("expected one reasoning argument when disabled at runtime: %v", args)
+	}
+}
+
+func TestBuildArgsDefaultsReasoningOnForAllProfiles(t *testing.T) {
+	for _, modelType := range []string{"general", "agentic", "cw", "va"} {
+		args := buildArgsForConfig(modelConfigs[modelType], 4096, 0.7, 9000, "", false, false)
+		if hasArg(args, "--reasoning") {
+			t.Fatalf("did not expect reasoning override by default for %s: %v", modelType, args)
+		}
 	}
 }
 

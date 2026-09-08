@@ -158,7 +158,7 @@ var modelConfigs = map[string]ModelConfig{
 	},
 	"rp": {
 		Model:       "huihui-ai/Huihui-gemma-4-26B-A4B-it-qat-q4_0-unquantized-abliterated-GGUF:Q4_0",
-		ContextSize: 262144,
+		ContextSize: 131072,
 		Temperature: 0.5,
 		TopK:        0,
 		TopP:        1.0,

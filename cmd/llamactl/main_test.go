@@ -34,6 +34,20 @@ func TestIsUpdateOnlyCommand(t *testing.T) {
 	}
 }
 
+func TestParseModelCommandDefaultsToGeneralForOptions(t *testing.T) {
+	modelType, optionStart := parseModelCommand([]string{"--model", "bartowski/Ling-3.0-tiny-GGUF:Q8_0"})
+	if modelType != "general" || optionStart != 0 {
+		t.Fatalf("expected options-only command to use general defaults, got type=%q start=%d", modelType, optionStart)
+	}
+}
+
+func TestParseModelCommandUsesPositionalProfile(t *testing.T) {
+	modelType, optionStart := parseModelCommand([]string{"writer", "--model", "org/model"})
+	if modelType != "writer" || optionStart != 1 {
+		t.Fatalf("expected positional profile to be preserved, got type=%q start=%d", modelType, optionStart)
+	}
+}
+
 func TestFileExistsRequiresRegularFile(t *testing.T) {
 	temporaryDirectory := t.TempDir()
 	if fileExists(temporaryDirectory) {

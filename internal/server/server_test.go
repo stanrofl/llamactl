@@ -165,6 +165,32 @@ func TestBuildArgsUsesConfiguredModel(t *testing.T) {
 	}
 }
 
+func TestBuildArgsForCustomModelUsesGenericDefaults(t *testing.T) {
+	args := buildArgsForCustomModel("bartowski/Ling-3.0-tiny-GGUF:Q8_0", nil, nil, 9000, "", false, false)
+
+	if !hasArgPair(args, "-hf", "bartowski/Ling-3.0-tiny-GGUF:Q8_0") {
+		t.Fatalf("expected custom model in args: %v", args)
+	}
+	if !hasArg(args, "--no-mmproj") || !hasArgPair(args, "--port", "9000") {
+		t.Fatalf("expected generic runtime defaults in args: %v", args)
+	}
+	for _, flag := range []string{"--spec-type", "--spec-draft-n-max", "--ctx-size", "--top-k", "--top-p", "--min-p", "--repeat-penalty", "--dry-base", "--dry-multiplier"} {
+		if hasArg(args, flag) {
+			t.Errorf("did not expect preset-specific flag %s: %v", flag, args)
+		}
+	}
+}
+
+func TestBuildArgsForCustomModelUsesExplicitOverrides(t *testing.T) {
+	ctxSize := 8192
+	temp := 0.7
+	args := buildArgsForCustomModel("org/model", &ctxSize, &temp, 9000, "", false, false)
+
+	if !hasArgPair(args, "--ctx-size", "8192") || !hasArgPair(args, "--temp", "0.7") {
+		t.Fatalf("expected explicit custom model overrides in args: %v", args)
+	}
+}
+
 func TestBuildArgsControlsMultimodalAtRuntime(t *testing.T) {
 	for _, modelType := range []string{"general", "agentic", "writer", "rp"} {
 		config := modelConfigs[modelType]

@@ -189,12 +189,14 @@ func SupportedModelTypes() []string {
 
 // Run starts the llama-server with the given parameters
 func Run(params CLIParams) error {
+	customModel := strings.TrimSpace(params.Model)
 	config, ok := modelConfigs[params.Type]
+	if customModel != "" {
+		config = ModelConfig{Model: customModel}
+		ok = true
+	}
 	if !ok {
 		return fmt.Errorf("unknown model type: %s", params.Type)
-	}
-	if params.Model != "" {
-		config.Model = params.Model
 	}
 
 	// Check if the port is available before proceeding
@@ -223,7 +225,12 @@ func Run(params CLIParams) error {
 	}
 
 	// Build arguments
-	args := buildArgsForConfig(config, ctxSize, temp, params.Port, template, params.DisableReasoning, params.Multimodal)
+	var args []string
+	if customModel != "" {
+		args = buildArgsForCustomModel(config.Model, params.ContextSize, params.Temperature, params.Port, template, params.DisableReasoning, params.Multimodal)
+	} else {
+		args = buildArgsForConfig(config, ctxSize, temp, params.Port, template, params.DisableReasoning, params.Multimodal)
+	}
 	printRuntimeInfo(params.Version, args)
 
 	// Launch server
@@ -320,9 +327,27 @@ func buildArgsWithReasoning(template string, disableReasoning bool) []string {
 	return args
 }
 
+func buildArgsForModel(model, template string, disableReasoning bool) []string {
+	args := []string{"-hf", model}
+	return append(args, buildArgsWithReasoning(template, disableReasoning)...)
+}
+
+func buildArgsForCustomModel(model string, ctxSize *int, temp *float64, port int, template string, disableReasoning, multimodal bool) []string {
+	args := buildArgsForModel(model, template, disableReasoning)
+	if !multimodal {
+		args = append(args, "--no-mmproj")
+	}
+	if ctxSize != nil {
+		args = append(args, "--ctx-size", strconv.Itoa(*ctxSize))
+	}
+	if temp != nil {
+		args = append(args, "--temp", formatFloat(*temp))
+	}
+	return append(args, "--port", strconv.Itoa(port))
+}
+
 func buildArgsForConfig(config ModelConfig, ctxSize int, temp float64, port int, template string, disableReasoning, multimodal bool) []string {
-	args := []string{"-hf", config.Model}
-	args = append(args, buildArgsWithReasoning(template, disableReasoning)...)
+	args := buildArgsForModel(config.Model, template, disableReasoning)
 	if !multimodal {
 		args = append(args, "--no-mmproj")
 	}
@@ -383,7 +408,11 @@ func launchBackground(args []string, clienturl, model string, ctxSize, port int)
 
 	// Print summary info
 	fmt.Printf("\n%s  Model:       %s%s\n", ColorCyan, model, ColorReset)
-	fmt.Printf("%s  ContextSize: %d%s\n", ColorCyan, ctxSize, ColorReset)
+	if ctxSize > 0 {
+		fmt.Printf("%s  ContextSize: %d%s\n", ColorCyan, ctxSize, ColorReset)
+	} else {
+		fmt.Printf("%s  ContextSize: llama-server default%s\n", ColorCyan, ColorReset)
+	}
 	fmt.Printf("%s  Port:        %d%s\n", ColorCyan, port, ColorReset)
 	fmt.Printf("%s  Client:      %s%s\n", ColorCyan, clienturl, ColorReset)
 

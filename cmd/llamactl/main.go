@@ -14,14 +14,14 @@ import (
 var version = "dev"
 
 func printUsage() {
-	fmt.Println(`Usage: llamactl <command> [options]
+	fmt.Println(`Usage: llamactl [<type>] [options]
 
 Commands:
-	<type>    Start a model server (general, agentic, writer, rp)
+	<type>    Start a preset model server (general, agentic, writer, rp)
 	stop      Terminate a running background server
 
 Options:
-	--model <name>       Hugging Face model name to use instead of the preset model
+	--model <name>       Hugging Face model name using generic server defaults
 	--template <path>    Path to custom Jinja chat template
 	--port <number>      Port to run the server on (default: 8888)
 	--ctx <number>       Context size to override the default
@@ -57,7 +57,8 @@ func main() {
 		return
 	}
 
-	modelType := os.Args[1]
+	args := os.Args[1:]
+	modelType, optionStart := parseModelCommand(args)
 
 	// Handle stop command
 	if modelType == "stop" {
@@ -79,11 +80,11 @@ func main() {
 	update := false
 
 	// Parse remaining arguments
-	for i := 2; i < len(os.Args); i++ {
-		switch os.Args[i] {
+	for i := optionStart; i < len(args); i++ {
+		switch args[i] {
 		case "--model":
-			if i+1 < len(os.Args) && !strings.HasPrefix(os.Args[i+1], "--") {
-				modelName = strings.TrimSpace(os.Args[i+1])
+			if i+1 < len(args) && !strings.HasPrefix(args[i+1], "--") {
+				modelName = strings.TrimSpace(args[i+1])
 				if modelName == "" {
 					fmt.Fprintf(os.Stderr, "Error: --model requires a name argument\n")
 					os.Exit(1)
@@ -94,8 +95,8 @@ func main() {
 				os.Exit(1)
 			}
 		case "--template":
-			if i+1 < len(os.Args) {
-				val := os.Args[i+1]
+			if i+1 < len(args) {
+				val := args[i+1]
 				templatePath = &val
 				i++
 			} else {
@@ -103,9 +104,9 @@ func main() {
 				os.Exit(1)
 			}
 		case "--port":
-			if i+1 < len(os.Args) {
+			if i+1 < len(args) {
 				var err error
-				port, err = parseInt(os.Args[i+1])
+				port, err = parseInt(args[i+1])
 				if err != nil {
 					fmt.Fprintf(os.Stderr, "Error: --port requires a valid integer: %v\n", err)
 					os.Exit(1)
@@ -116,9 +117,9 @@ func main() {
 				os.Exit(1)
 			}
 		case "--ctx":
-			if i+1 < len(os.Args) {
+			if i+1 < len(args) {
 				var err error
-				val, err := parseInt(os.Args[i+1])
+				val, err := parseInt(args[i+1])
 				if err != nil {
 					fmt.Fprintf(os.Stderr, "Error: --ctx requires a valid integer: %v\n", err)
 					os.Exit(1)
@@ -130,9 +131,9 @@ func main() {
 				os.Exit(1)
 			}
 		case "--temp":
-			if i+1 < len(os.Args) {
+			if i+1 < len(args) {
 				var err error
-				val, err := parseFloat(os.Args[i+1])
+				val, err := parseFloat(args[i+1])
 				if err != nil {
 					fmt.Fprintf(os.Stderr, "Error: --temp requires a valid number: %v\n", err)
 					os.Exit(1)
@@ -152,7 +153,7 @@ func main() {
 		case "--update":
 			update = true
 		default:
-			fmt.Fprintf(os.Stderr, "Error: unknown option '%s'\n", os.Args[i])
+			fmt.Fprintf(os.Stderr, "Error: unknown option '%s'\n", args[i])
 			printUsage()
 			os.Exit(1)
 		}
@@ -221,6 +222,13 @@ func parseFloat(s string) (float64, error) {
 
 func isUpdateOnlyCommand(args []string) bool {
 	return len(args) == 1 && args[0] == "--update"
+}
+
+func parseModelCommand(args []string) (string, int) {
+	if len(args) == 0 || strings.HasPrefix(args[0], "--") {
+		return "general", 0
+	}
+	return args[0], 1
 }
 
 func fileExists(path string) bool {

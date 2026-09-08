@@ -32,7 +32,6 @@ const pidFileName = "llama-server.pid"
 // ModelConfig holds the configuration for a model type
 type ModelConfig struct {
 	Model       string
-	Reasoning   string
 	ContextSize int
 	Temperature float64
 	TopK        int
@@ -130,7 +129,6 @@ func portInUse(port int) {
 var modelConfigs = map[string]ModelConfig{
 	"general": {
 		Model:       "unsloth/gemma-4-26B-A4B-it-qat-GGUF:UD-Q4_K_XL",
-		Reasoning:   "on",
 		ContextSize: 262144,
 		Temperature: 0.7,
 		TopK:        64,
@@ -140,7 +138,6 @@ var modelConfigs = map[string]ModelConfig{
 	},
 	"agentic": {
 		Model:       "unsloth/Qwen3.8-27B-GGUF:UD-Q4_K_XL",
-		Reasoning:   "on",
 		ContextSize: 98304,
 		Temperature: 0.3,
 		TopK:        20,
@@ -150,7 +147,6 @@ var modelConfigs = map[string]ModelConfig{
 	},
 	"cw": {
 		Model:       "llmfan46/gemma-4-Ortenzya-The-Creative-Wordsmith-31B-it-uncensored-heretic-GGUF:Q4_K_M",
-		Reasoning:   "on",
 		ContextSize: 32768,
 		Temperature: 1.0,
 		TopK:        0,
@@ -162,7 +158,6 @@ var modelConfigs = map[string]ModelConfig{
 	},
 	"va": {
 		Model:       "huihui-ai/Huihui-gemma-4-26B-A4B-it-qat-q4_0-unquantized-abliterated-GGUF:Q4_0",
-		Reasoning:   "off",
 		ContextSize: 262144,
 		Temperature: 0.5,
 		TopK:        0,
@@ -322,7 +317,7 @@ func buildArgsWithReasoning(model string, template string, topk int, minP float6
 }
 
 func buildArgsForConfig(config ModelConfig, ctxSize int, temp float64, port int, template string, disableReasoning, multimodal bool) []string {
-	args := buildArgsWithReasoning(config.Model, template, config.TopK, config.MinP, disableReasoning || config.Reasoning == "off")
+	args := buildArgsWithReasoning(config.Model, template, config.TopK, config.MinP, disableReasoning)
 	if !multimodal {
 		args = append(args, "--no-mmproj")
 	}

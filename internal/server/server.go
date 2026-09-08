@@ -145,7 +145,7 @@ var modelConfigs = map[string]ModelConfig{
 		MinP:        0.0,
 		SupportsMTP: true,
 	},
-	"cw": {
+	"writer": {
 		Model:       "llmfan46/gemma-4-Ortenzya-The-Creative-Wordsmith-31B-it-uncensored-heretic-GGUF:Q4_K_M",
 		ContextSize: 32768,
 		Temperature: 1.0,
@@ -156,7 +156,7 @@ var modelConfigs = map[string]ModelConfig{
 		DryBase:     2.0,
 		DryMulti:    0.8,
 	},
-	"va": {
+	"rp": {
 		Model:       "huihui-ai/Huihui-gemma-4-26B-A4B-it-qat-q4_0-unquantized-abliterated-GGUF:Q4_0",
 		ContextSize: 262144,
 		Temperature: 0.5,

@@ -138,7 +138,7 @@ var modelConfigs = map[string]ModelConfig{
 	},
 	"agentic": {
 		Model:       "unsloth/Qwen3.8-27B-GGUF:UD-Q4_K_XL",
-		ContextSize: 98304,
+		ContextSize: 73728,
 		Temperature: 0.3,
 		TopK:        20,
 		TopP:        0.95,

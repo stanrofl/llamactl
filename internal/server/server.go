@@ -46,6 +46,7 @@ type ModelConfig struct {
 // CLIParams holds the command-line parameters
 type CLIParams struct {
 	Type             string
+	Model            string
 	Port             int
 	ContextSize      *int
 	Temperature      *float64
@@ -192,6 +193,9 @@ func Run(params CLIParams) error {
 	if !ok {
 		return fmt.Errorf("unknown model type: %s", params.Type)
 	}
+	if params.Model != "" {
+		config.Model = params.Model
+	}
 
 	// Check if the port is available before proceeding
 	if err := CheckPortAvailable(params.Port); err != nil {
@@ -289,9 +293,8 @@ func buildArgs(model string, ctxSize int, temp float64, port int, template strin
 	return buildArgsForConfig(config, ctxSize, temp, port, template, false, false)
 }
 
-func buildArgsWithReasoning(model string, template string, disableReasoning bool) []string {
+func buildArgsWithReasoning(template string, disableReasoning bool) []string {
 	args := []string{
-		"-hf", model,
 		"--load-mode", "mlock",
 		"--batch-size", "512",
 		"--ubatch-size", "512",
@@ -318,7 +321,8 @@ func buildArgsWithReasoning(model string, template string, disableReasoning bool
 }
 
 func buildArgsForConfig(config ModelConfig, ctxSize int, temp float64, port int, template string, disableReasoning, multimodal bool) []string {
-	args := buildArgsWithReasoning(config.Model, template, disableReasoning)
+	args := []string{"-hf", config.Model}
+	args = append(args, buildArgsWithReasoning(template, disableReasoning)...)
 	if !multimodal {
 		args = append(args, "--no-mmproj")
 	}

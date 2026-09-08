@@ -21,7 +21,7 @@ func TestBuildArgsBindsToLocalhost(t *testing.T) {
 }
 
 func TestBuildArgsCanDisableReasoning(t *testing.T) {
-	args := buildArgsWithReasoning("model", "", true)
+	args := buildArgsWithReasoning("", true)
 	for index := range args {
 		if args[index] == "--reasoning" && index+1 < len(args) && args[index+1] == "off" {
 			return
@@ -67,7 +67,7 @@ func TestBuildArgsDefaultsReasoningOnForAllProfiles(t *testing.T) {
 }
 
 func TestBuildArgsUsesTemplateFileFlag(t *testing.T) {
-	args := buildArgsWithReasoning("model", "template.jinja", false)
+	args := buildArgsWithReasoning("template.jinja", false)
 	if !hasArgPair(args, "--chat-template-file", "template.jinja") {
 		t.Fatalf("expected chat template file argument: %v", args)
 	}
@@ -153,6 +153,15 @@ func TestBuildArgsIncludesModelConfigFlags(t *testing.T) {
 		if !hasArgPair(args, flag, value) {
 			t.Errorf("expected %s %s in args: %v", flag, value, args)
 		}
+	}
+}
+
+func TestBuildArgsUsesConfiguredModel(t *testing.T) {
+	config := ModelConfig{Model: "org/custom-model", TopP: 1.0}
+	args := buildArgsForConfig(config, 4096, 0.7, 9000, "", false, false)
+
+	if !hasArgPair(args, "-hf", "org/custom-model") {
+		t.Fatalf("expected configured model in args: %v", args)
 	}
 }
 

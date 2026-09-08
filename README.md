@@ -2,6 +2,12 @@
 
 A CLI tool for launching and managing [llama.cpp](https://github.com/ggerganov/llama.cpp) with pre-configured model profiles.
 
+Use a preset profile, or override its model with a Hugging Face model name:
+
+```powershell
+llamactl general --model org/model-name
+```
+
 ## Build
 
 ### Windows (PowerShell)

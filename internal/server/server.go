@@ -163,6 +163,9 @@ var modelConfigs = map[string]ModelConfig{
 		TopK:        0,
 		TopP:        1.0,
 		MinP:        0.08,
+		RepeatPen:   1.1,
+		DryBase:     2.0,
+		DryMulti:    0.8,
 		SupportsMTP: true,
 	},
 }

@@ -21,6 +21,7 @@ Commands:
 	stop      Terminate a running background server
 
 Options:
+	--model <name>       Hugging Face model name to use instead of the preset model
 	--template <path>    Path to custom Jinja chat template
 	--port <number>      Port to run the server on (default: 8888)
 	--ctx <number>       Context size to override the default
@@ -68,6 +69,7 @@ func main() {
 	}
 
 	var templatePath *string
+	modelName := ""
 	port := 8888
 	var ctxSize *int
 	var temperature *float64
@@ -79,6 +81,18 @@ func main() {
 	// Parse remaining arguments
 	for i := 2; i < len(os.Args); i++ {
 		switch os.Args[i] {
+		case "--model":
+			if i+1 < len(os.Args) && !strings.HasPrefix(os.Args[i+1], "--") {
+				modelName = strings.TrimSpace(os.Args[i+1])
+				if modelName == "" {
+					fmt.Fprintf(os.Stderr, "Error: --model requires a name argument\n")
+					os.Exit(1)
+				}
+				i++
+			} else {
+				fmt.Fprintf(os.Stderr, "Error: --model requires a name argument\n")
+				os.Exit(1)
+			}
 		case "--template":
 			if i+1 < len(os.Args) {
 				val := os.Args[i+1]
@@ -178,6 +192,7 @@ func main() {
 	// Build CLI params
 	params := server.CLIParams{
 		Type:             modelType,
+		Model:            modelName,
 		Port:             port,
 		ContextSize:      ctxSize,
 		Temperature:      temperature,

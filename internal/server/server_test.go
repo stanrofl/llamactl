@@ -32,13 +32,13 @@ func TestBuildArgsCanDisableReasoning(t *testing.T) {
 
 func TestBuildArgsUsesPresetReasoning(t *testing.T) {
 	config := ModelConfig{Model: "model", Reasoning: "on", TopP: 1.0}
-	args := buildArgsForConfig(config, 4096, 0.7, 9000, "", false)
+	args := buildArgsForConfig(config, 4096, 0.7, 9000, "", false, false)
 	if hasArg(args, "--reasoning") {
 		t.Fatalf("did not expect reasoning argument for an on preset: %v", args)
 	}
 
 	config.Reasoning = "off"
-	args = buildArgsForConfig(config, 4096, 0.7, 9000, "", false)
+	args = buildArgsForConfig(config, 4096, 0.7, 9000, "", false, false)
 	if !hasArgPair(args, "--reasoning", "off") {
 		t.Fatalf("expected reasoning-off argument for an off preset: %v", args)
 	}
@@ -46,7 +46,7 @@ func TestBuildArgsUsesPresetReasoning(t *testing.T) {
 
 func TestBuildArgsDoesNotDuplicatePresetReasoningOverride(t *testing.T) {
 	config := ModelConfig{Model: "model", Reasoning: "off", TopP: 1.0}
-	args := buildArgsForConfig(config, 4096, 0.7, 9000, "", true)
+	args := buildArgsForConfig(config, 4096, 0.7, 9000, "", true, false)
 	count := 0
 	for _, arg := range args {
 		if arg == "--reasoning" {
@@ -119,16 +119,15 @@ func TestBuildArgsIncludesPort(t *testing.T) {
 
 func TestBuildArgsIncludesModelConfigFlags(t *testing.T) {
 	config := ModelConfig{
-		Model:      "model",
-		Multimodal: "on",
-		RepeatPen:  1.2,
-		DryBase:    0.5,
-		DryMulti:   1.2,
-		TopK:       0,
-		TopP:       1.0,
-		MinP:       0.08,
+		Model:     "model",
+		RepeatPen: 1.2,
+		DryBase:   0.5,
+		DryMulti:  1.2,
+		TopK:      0,
+		TopP:      1.0,
+		MinP:      0.08,
 	}
-	args := buildArgsForConfig(config, 32768, 1.0, 9000, "", false)
+	args := buildArgsForConfig(config, 32768, 1.0, 9000, "", false, false)
 
 	expected := map[string]string{
 		"--ctx-size":       "32768",
@@ -149,25 +148,23 @@ func TestBuildArgsIncludesModelConfigFlags(t *testing.T) {
 	}
 }
 
-func TestBuildArgsScopesMultimodalFlagToConfig(t *testing.T) {
+func TestBuildArgsControlsMultimodalAtRuntime(t *testing.T) {
 	for _, modelType := range []string{"general", "agentic", "cw", "va"} {
 		config := modelConfigs[modelType]
-		args := buildArgsForConfig(config, 4096, 0.7, 9000, "", false)
-		if hasArg(args, "--no-mmproj") != (config.Multimodal == "off") {
-			t.Fatalf("unexpected --no-mmproj setting for %s profile: %v", modelType, args)
+		args := buildArgsForConfig(config, 4096, 0.7, 9000, "", false, false)
+		if !hasArg(args, "--no-mmproj") {
+			t.Fatalf("expected multimodal to be disabled by default for %s: %v", modelType, args)
 		}
-	}
-
-	config := ModelConfig{Model: "model", Multimodal: "off", TopP: 1.0}
-	args := buildArgsForConfig(config, 4096, 0.7, 9000, "", false)
-	if !hasArg(args, "--no-mmproj") {
-		t.Fatalf("expected --no-mmproj for non-multimodal profile: %v", args)
+		args = buildArgsForConfig(config, 4096, 0.7, 9000, "", false, true)
+		if hasArg(args, "--no-mmproj") {
+			t.Fatalf("did not expect --no-mmproj when multimodal is enabled for %s: %v", modelType, args)
+		}
 	}
 }
 
 func TestBuildArgsOmitsUnsetOptionalModelConfigFlags(t *testing.T) {
 	config := ModelConfig{Model: "model", TopP: 1.0}
-	args := buildArgsForConfig(config, 4096, 0.7, 9000, "", false)
+	args := buildArgsForConfig(config, 4096, 0.7, 9000, "", false, false)
 
 	for _, flag := range []string{"--repeat-penalty", "--dry-base", "--dry-multiplier"} {
 		for _, arg := range args {
@@ -179,12 +176,12 @@ func TestBuildArgsOmitsUnsetOptionalModelConfigFlags(t *testing.T) {
 }
 
 func TestBuildArgsScopesMTPFlagsToSupportedProfiles(t *testing.T) {
-	mtpArgs := buildArgsForConfig(modelConfigs["general"], 4096, 0.7, 9000, "", false)
+	mtpArgs := buildArgsForConfig(modelConfigs["general"], 4096, 0.7, 9000, "", false, false)
 	if !hasArgPair(mtpArgs, "--spec-type", "draft-mtp") || !hasArgPair(mtpArgs, "--spec-draft-n-max", "2") {
 		t.Fatalf("expected MTP flags for general profile: %v", mtpArgs)
 	}
 
-	cwArgs := buildArgsForConfig(modelConfigs["cw"], 4096, 1.0, 9000, "", false)
+	cwArgs := buildArgsForConfig(modelConfigs["cw"], 4096, 1.0, 9000, "", false, false)
 	for _, flag := range []string{"--spec-type", "--spec-draft-n-max"} {
 		for _, arg := range cwArgs {
 			if arg == flag {

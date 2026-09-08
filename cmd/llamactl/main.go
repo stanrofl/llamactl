@@ -25,6 +25,7 @@ Options:
   --port <number>      Port to run the server on (default: 8888)
   --ctx <number>       Context size to override the default
   --temp <number>      Sampling temperature
+  --multimodal         Enable multimodal model support
   --disable-reasoning  Disable model reasoning
   --background         Launch server in the background
   --update             Check for and install llama.cpp updates (standalone or before launch)
@@ -71,6 +72,7 @@ func main() {
 	var ctxSize *int
 	var temperature *float64
 	background := false
+	multimodal := false
 	disableReasoning := false
 	update := false
 
@@ -129,6 +131,8 @@ func main() {
 			}
 		case "--background":
 			background = true
+		case "--multimodal":
+			multimodal = true
 		case "--disable-reasoning":
 			disableReasoning = true
 		case "--update":
@@ -179,6 +183,7 @@ func main() {
 		Temperature:      temperature,
 		Background:       background,
 		TemplatePath:     templatePath,
+		Multimodal:       multimodal,
 		DisableReasoning: disableReasoning,
 		Update:           update,
 		Version:          version,

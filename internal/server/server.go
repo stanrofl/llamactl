@@ -32,7 +32,6 @@ const pidFileName = "llama-server.pid"
 // ModelConfig holds the configuration for a model type
 type ModelConfig struct {
 	Model       string
-	Multimodal  string
 	Reasoning   string
 	ContextSize int
 	Temperature float64
@@ -53,6 +52,7 @@ type CLIParams struct {
 	Temperature      *float64
 	Background       bool
 	TemplatePath     *string
+	Multimodal       bool
 	DisableReasoning bool
 	Update           bool
 	Version          string
@@ -130,7 +130,6 @@ func portInUse(port int) {
 var modelConfigs = map[string]ModelConfig{
 	"general": {
 		Model:       "unsloth/gemma-4-26B-A4B-it-qat-GGUF:UD-Q4_K_XL",
-		Multimodal:  "on",
 		Reasoning:   "on",
 		ContextSize: 262144,
 		Temperature: 0.7,
@@ -141,7 +140,6 @@ var modelConfigs = map[string]ModelConfig{
 	},
 	"agentic": {
 		Model:       "unsloth/Qwen3.8-27B-GGUF:UD-Q4_K_XL",
-		Multimodal:  "on",
 		Reasoning:   "on",
 		ContextSize: 98304,
 		Temperature: 0.3,
@@ -152,7 +150,6 @@ var modelConfigs = map[string]ModelConfig{
 	},
 	"cw": {
 		Model:       "llmfan46/gemma-4-Ortenzya-The-Creative-Wordsmith-31B-it-uncensored-heretic-GGUF:Q4_K_M",
-		Multimodal:  "off",
 		Reasoning:   "on",
 		ContextSize: 32768,
 		Temperature: 1.0,
@@ -165,7 +162,6 @@ var modelConfigs = map[string]ModelConfig{
 	},
 	"va": {
 		Model:       "huihui-ai/Huihui-gemma-4-26B-A4B-it-qat-q4_0-unquantized-abliterated-GGUF:Q4_0",
-		Multimodal:  "off",
 		Reasoning:   "off",
 		ContextSize: 262144,
 		Temperature: 0.5,
@@ -225,7 +221,7 @@ func Run(params CLIParams) error {
 	}
 
 	// Build arguments
-	args := buildArgsForConfig(config, ctxSize, temp, params.Port, template, params.DisableReasoning)
+	args := buildArgsForConfig(config, ctxSize, temp, params.Port, template, params.DisableReasoning, params.Multimodal)
 	printRuntimeInfo(params.Version, args)
 
 	// Launch server
@@ -286,14 +282,13 @@ func Update() {
 func buildArgs(model string, ctxSize int, temp float64, port int, template string, topk int, minP float64) []string {
 	config := ModelConfig{
 		Model:       model,
-		Multimodal:  "on",
 		ContextSize: ctxSize,
 		Temperature: temp,
 		TopK:        topk,
 		TopP:        1.0,
 		MinP:        minP,
 	}
-	return buildArgsForConfig(config, ctxSize, temp, port, template, false)
+	return buildArgsForConfig(config, ctxSize, temp, port, template, false, false)
 }
 
 func buildArgsWithReasoning(model string, template string, topk int, minP float64, disableReasoning bool) []string {
@@ -326,9 +321,9 @@ func buildArgsWithReasoning(model string, template string, topk int, minP float6
 	return args
 }
 
-func buildArgsForConfig(config ModelConfig, ctxSize int, temp float64, port int, template string, disableReasoning bool) []string {
+func buildArgsForConfig(config ModelConfig, ctxSize int, temp float64, port int, template string, disableReasoning, multimodal bool) []string {
 	args := buildArgsWithReasoning(config.Model, template, config.TopK, config.MinP, disableReasoning || config.Reasoning == "off")
-	if config.Multimodal == "off" {
+	if !multimodal {
 		args = append(args, "--no-mmproj")
 	}
 	if config.SupportsMTP {

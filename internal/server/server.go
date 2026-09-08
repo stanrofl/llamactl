@@ -289,7 +289,7 @@ func buildArgs(model string, ctxSize int, temp float64, port int, template strin
 	return buildArgsForConfig(config, ctxSize, temp, port, template, false, false)
 }
 
-func buildArgsWithReasoning(model string, template string, topk int, minP float64, disableReasoning bool) []string {
+func buildArgsWithReasoning(model string, template string, disableReasoning bool) []string {
 	args := []string{
 		"-hf", model,
 		"--load-mode", "mlock",
@@ -303,8 +303,6 @@ func buildArgsWithReasoning(model string, template string, topk int, minP float6
 		"--cache-type-v", "q8_0",
 		"--no-warmup",
 		"--parallel", "1",
-		"--top-k", strconv.Itoa(topk),
-		"--min-p", formatFloat(minP),
 	}
 
 	if disableReasoning {
@@ -320,7 +318,7 @@ func buildArgsWithReasoning(model string, template string, topk int, minP float6
 }
 
 func buildArgsForConfig(config ModelConfig, ctxSize int, temp float64, port int, template string, disableReasoning, multimodal bool) []string {
-	args := buildArgsWithReasoning(config.Model, template, config.TopK, config.MinP, disableReasoning)
+	args := buildArgsWithReasoning(config.Model, template, disableReasoning)
 	if !multimodal {
 		args = append(args, "--no-mmproj")
 	}
@@ -328,6 +326,8 @@ func buildArgsForConfig(config ModelConfig, ctxSize int, temp float64, port int,
 		args = append(args, "--spec-type", "draft-mtp", "--spec-draft-n-max", "2")
 	}
 	args = append(args,
+		"--top-k", strconv.Itoa(config.TopK),
+		"--min-p", formatFloat(config.MinP),
 		"--ctx-size", strconv.Itoa(ctxSize),
 		"--temp", formatFloat(temp),
 		"--top-p", formatFloat(config.TopP),

@@ -17,20 +17,20 @@ func printUsage() {
 	fmt.Println(`Usage: llamactl <command> [options]
 
 Commands:
-  <type>    Start a model server (general, agentic, cw, va)
-  stop      Terminate a running background server
+	<type>    Start a model server (general, agentic, writer, rp)
+	stop      Terminate a running background server
 
 Options:
-  --template <path>    Path to custom Jinja chat template
-  --port <number>      Port to run the server on (default: 8888)
-  --ctx <number>       Context size to override the default
-  --temp <number>      Sampling temperature
-  --multimodal         Enable multimodal model support
-  --disable-reasoning  Disable model reasoning
-  --background         Launch server in the background
-  --update             Check for and install llama.cpp updates (standalone or before launch)
-  --help               Show this help message
-  --version            Show version information`)
+	--template <path>    Path to custom Jinja chat template
+	--port <number>      Port to run the server on (default: 8888)
+	--ctx <number>       Context size to override the default
+	--temp <number>      Sampling temperature
+	--multimodal         Enable multimodal model support
+	--disable-reasoning  Disable model reasoning
+	--background         Launch server in the background
+	--update             Check for and install llama.cpp updates (standalone or before launch)
+	--help               Show this help message
+	--version            Show version information`)
 }
 
 func main() {

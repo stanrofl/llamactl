@@ -40,7 +40,7 @@ type ModelConfig struct {
 	DryBase     float64
 	DryMulti    float64
 	RepeatPen   float64
-	SupportsMTP bool
+	SpecDecode  string
 }
 
 // CLIParams holds the command-line parameters
@@ -135,7 +135,7 @@ var modelConfigs = map[string]ModelConfig{
 		TopK:        64,
 		TopP:        0.95,
 		MinP:        0.0,
-		SupportsMTP: true,
+		SpecDecode:  "MTP",
 	},
 	"agentic": {
 		Model:       "unsloth/Qwen3.8-27B-GGUF:UD-Q4_K_XL",
@@ -144,7 +144,7 @@ var modelConfigs = map[string]ModelConfig{
 		TopK:        20,
 		TopP:        0.95,
 		MinP:        0.0,
-		SupportsMTP: true,
+		SpecDecode:  "MTP",
 	},
 	"creative": {
 		Model:       "llmfan46/gemma-4-Ortenzya-The-Creative-Wordsmith-31B-it-uncensored-heretic-GGUF:Q4_K_M",
@@ -156,6 +156,7 @@ var modelConfigs = map[string]ModelConfig{
 		RepeatPen:   1.1,
 		DryBase:     2.0,
 		DryMulti:    0.8,
+		SpecDecode:  "none",
 	},
 	"rp": {
 		Model:       "huihui-ai/Huihui-gemma-4-26B-A4B-it-qat-q4_0-unquantized-abliterated-GGUF:Q4_0",
@@ -167,7 +168,7 @@ var modelConfigs = map[string]ModelConfig{
 		RepeatPen:   1.1,
 		DryBase:     2.0,
 		DryMulti:    0.8,
-		SupportsMTP: true,
+		SpecDecode:  "MTP",
 	},
 }
 
@@ -351,7 +352,8 @@ func buildArgsForConfig(config ModelConfig, ctxSize int, temp float64, port int,
 	if !multimodal {
 		args = append(args, "--no-mmproj")
 	}
-	if config.SupportsMTP {
+	switch config.SpecDecode {
+	case "MTP":
 		args = append(args, "--spec-type", "draft-mtp", "--spec-draft-n-max", "2")
 	}
 	args = append(args,

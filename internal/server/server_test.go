@@ -218,7 +218,7 @@ func TestBuildArgsOmitsUnsetOptionalModelConfigFlags(t *testing.T) {
 	}
 }
 
-func TestBuildArgsScopesMTPFlagsToSupportedProfiles(t *testing.T) {
+func TestBuildArgsScopesSpeculativeDecodingToProfiles(t *testing.T) {
 	mtpArgs := buildArgsForConfig(modelConfigs["general"], 4096, 0.7, 9000, "", false, false)
 	if !hasArgPair(mtpArgs, "--spec-type", "draft-mtp") || !hasArgPair(mtpArgs, "--spec-draft-n-max", "2") {
 		t.Fatalf("expected MTP flags for general profile: %v", mtpArgs)
@@ -230,6 +230,13 @@ func TestBuildArgsScopesMTPFlagsToSupportedProfiles(t *testing.T) {
 			if arg == flag {
 				t.Fatalf("did not expect MTP flag %s for creative profile: %v", flag, creativeArgs)
 			}
+		}
+	}
+
+	unsupportedArgs := buildArgsForConfig(ModelConfig{Model: "model", SpecDecode: "unsupported"}, 4096, 0.7, 9000, "", false, false)
+	for _, flag := range []string{"--spec-type", "--spec-draft-n-max"} {
+		if hasArg(unsupportedArgs, flag) {
+			t.Fatalf("did not expect speculative decoding flag %s for unsupported mode: %v", flag, unsupportedArgs)
 		}
 	}
 }

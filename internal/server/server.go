@@ -354,7 +354,7 @@ func buildArgsForConfig(config ModelConfig, ctxSize int, temp float64, port int,
 	}
 	switch config.SpecDecode {
 	case "MTP":
-		args = append(args, "--spec-type", "draft-mtp", "--spec-draft-n-max", "2")
+		args = append(args, "--spec-type", "draft-mtp", "--spec-draft-n-max", "3")
 	}
 	args = append(args,
 		"--top-k", strconv.Itoa(config.TopK),

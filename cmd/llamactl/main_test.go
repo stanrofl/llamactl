@@ -42,8 +42,8 @@ func TestParseModelCommandDefaultsToGeneralForOptions(t *testing.T) {
 }
 
 func TestParseModelCommandUsesPositionalProfile(t *testing.T) {
-	modelType, optionStart := parseModelCommand([]string{"writer", "--model", "org/model"})
-	if modelType != "writer" || optionStart != 1 {
+	modelType, optionStart := parseModelCommand([]string{"creative", "--model", "org/model"})
+	if modelType != "creative" || optionStart != 1 {
 		t.Fatalf("expected positional profile to be preserved, got type=%q start=%d", modelType, optionStart)
 	}
 }

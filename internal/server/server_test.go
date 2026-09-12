@@ -58,7 +58,7 @@ func TestBuildArgsDoesNotDuplicateReasoningOverride(t *testing.T) {
 }
 
 func TestBuildArgsDefaultsReasoningOnForAllProfiles(t *testing.T) {
-	for _, modelType := range []string{"general", "agentic", "writer", "rp"} {
+	for _, modelType := range []string{"general", "agentic", "creative", "rp"} {
 		args := buildArgsForConfig(modelConfigs[modelType], 4096, 0.7, 9000, "", false, false)
 		if hasArg(args, "--reasoning") {
 			t.Fatalf("did not expect reasoning override by default for %s: %v", modelType, args)
@@ -85,7 +85,7 @@ func TestCheckPortAvailableRejectsInvalidPort(t *testing.T) {
 }
 
 func TestSupportedModelTypesAreStable(t *testing.T) {
-	expected := []string{"agentic", "general", "rp", "writer"}
+	expected := []string{"agentic", "creative", "general", "rp"}
 	if actual := SupportedModelTypes(); !reflect.DeepEqual(actual, expected) {
 		t.Fatalf("expected model types %v, got %v", expected, actual)
 	}
@@ -192,7 +192,7 @@ func TestBuildArgsForCustomModelUsesExplicitOverrides(t *testing.T) {
 }
 
 func TestBuildArgsControlsMultimodalAtRuntime(t *testing.T) {
-	for _, modelType := range []string{"general", "agentic", "writer", "rp"} {
+	for _, modelType := range []string{"general", "agentic", "creative", "rp"} {
 		config := modelConfigs[modelType]
 		args := buildArgsForConfig(config, 4096, 0.7, 9000, "", false, false)
 		if !hasArg(args, "--no-mmproj") {
@@ -224,11 +224,11 @@ func TestBuildArgsScopesMTPFlagsToSupportedProfiles(t *testing.T) {
 		t.Fatalf("expected MTP flags for general profile: %v", mtpArgs)
 	}
 
-	writerArgs := buildArgsForConfig(modelConfigs["writer"], 4096, 1.0, 9000, "", false, false)
+	creativeArgs := buildArgsForConfig(modelConfigs["creative"], 4096, 1.0, 9000, "", false, false)
 	for _, flag := range []string{"--spec-type", "--spec-draft-n-max"} {
-		for _, arg := range writerArgs {
+		for _, arg := range creativeArgs {
 			if arg == flag {
-				t.Fatalf("did not expect MTP flag %s for writer profile: %v", flag, writerArgs)
+				t.Fatalf("did not expect MTP flag %s for creative profile: %v", flag, creativeArgs)
 			}
 		}
 	}

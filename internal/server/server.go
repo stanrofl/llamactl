@@ -146,7 +146,7 @@ var modelConfigs = map[string]ModelConfig{
 		MinP:        0.0,
 		SupportsMTP: true,
 	},
-	"writer": {
+	"creative": {
 		Model:       "llmfan46/Gemma-4-Harmonia-31B-uncensored-heretic-GGUF:Q4_K_M",
 		ContextSize: 32768,
 		Temperature: 1.0,

@@ -138,8 +138,8 @@ var modelConfigs = map[string]ModelConfig{
 		SpecDecode:  "MTP",
 	},
 	"agentic": {
-		Model:       "huihui-ai/Huihui-Qwen3.8-27B-abliterated-GGUF:UD-Q4_K_XL",
-		ContextSize: 73728,
+		Model:       "huihui-ai/Huihui-Qwen3.8-27B-abliterated-GGUF:UD-IQ4_XS",
+		ContextSize: 98304,
 		Temperature: 0.3,
 		TopK:        20,
 		TopP:        0.95,

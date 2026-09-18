@@ -139,7 +139,7 @@ var modelConfigs = map[string]ModelConfig{
 	},
 	"agentic": {
 		Model:       "huihui-ai/Huihui-Qwen3.8-27B-abliterated-GGUF:UD-IQ4_XS",
-		ContextSize: 98304,
+		ContextSize: 131072,
 		Temperature: 0.3,
 		TopK:        20,
 		TopP:        0.95,

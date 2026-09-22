@@ -17,7 +17,7 @@ func printUsage() {
 	fmt.Println(`Usage: llamactl [<type>] [options]
 
 Commands:
-	<type>    Start a preset model server (general, agentic, creative, rp)
+	<type>    Start a preset model server (general, agentic, thinking, creative, rp)
 	stop      Terminate a running background server
 
 Options:

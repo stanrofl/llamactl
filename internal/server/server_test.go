@@ -58,7 +58,7 @@ func TestBuildArgsDoesNotDuplicateReasoningOverride(t *testing.T) {
 }
 
 func TestBuildArgsDefaultsReasoningOnForAllProfiles(t *testing.T) {
-	for _, modelType := range []string{"general", "agentic", "creative", "rp"} {
+	for _, modelType := range []string{"general", "agentic", "thinking", "creative", "rp"} {
 		args := buildArgsForConfig(modelConfigs[modelType], 4096, 0.7, 9000, "", false, false)
 		if hasArg(args, "--reasoning") {
 			t.Fatalf("did not expect reasoning override by default for %s: %v", modelType, args)
@@ -85,7 +85,7 @@ func TestCheckPortAvailableRejectsInvalidPort(t *testing.T) {
 }
 
 func TestSupportedModelTypesAreStable(t *testing.T) {
-	expected := []string{"agentic", "creative", "general", "rp"}
+	expected := []string{"agentic", "creative", "general", "rp", "thinking"}
 	if actual := SupportedModelTypes(); !reflect.DeepEqual(actual, expected) {
 		t.Fatalf("expected model types %v, got %v", expected, actual)
 	}
@@ -192,7 +192,7 @@ func TestBuildArgsForCustomModelUsesExplicitOverrides(t *testing.T) {
 }
 
 func TestBuildArgsControlsMultimodalAtRuntime(t *testing.T) {
-	for _, modelType := range []string{"general", "agentic", "creative", "rp"} {
+	for _, modelType := range []string{"general", "agentic", "thinking", "creative", "rp"} {
 		config := modelConfigs[modelType]
 		args := buildArgsForConfig(config, 4096, 0.7, 9000, "", false, false)
 		if !hasArg(args, "--no-mmproj") {

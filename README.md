@@ -27,3 +27,19 @@ Custom models do not inherit a preset's context, sampling, MTP, repetition, or D
 # Clean build artifacts
 .\build.ps1 -clean
 ```
+
+### Linux and macOS (POSIX shell)
+
+```sh
+# Debug build
+./build.sh
+
+# Release build (stripped binary)
+./build.sh --release
+
+# Build to a custom output directory
+./build.sh --out-dir ./bin
+
+# Clean build artifacts
+./build.sh --clean
+```

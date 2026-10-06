@@ -4,6 +4,7 @@ import (
 	"io"
 	"os"
 	"reflect"
+	"runtime"
 	"strconv"
 	"strings"
 	"testing"
@@ -28,6 +29,26 @@ func TestBuildArgsCanDisableReasoning(t *testing.T) {
 		}
 	}
 	t.Fatalf("expected reasoning-off arguments: %v", args)
+}
+
+func TestDeviceForOS(t *testing.T) {
+	tests := map[string]string{
+		"darwin":  "MTL0",
+		"linux":   "VULKAN0",
+		"windows": "VULKAN0",
+	}
+	for goos, want := range tests {
+		if got := deviceForOS(goos); got != want {
+			t.Errorf("deviceForOS(%q) = %q, want %q", goos, got, want)
+		}
+	}
+}
+
+func TestBuildArgsUsesHostDevice(t *testing.T) {
+	args := buildArgsWithReasoning("", false)
+	if !hasArgPair(args, "--device", deviceForOS(runtime.GOOS)) {
+		t.Fatalf("expected device %q in args: %v", deviceForOS(runtime.GOOS), args)
+	}
 }
 
 func TestBuildArgsUsesRuntimeReasoningOverride(t *testing.T) {

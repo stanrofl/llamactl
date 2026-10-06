@@ -313,12 +313,19 @@ func buildArgs(model string, ctxSize int, temp float64, port int, template strin
 	return buildArgsForConfig(config, ctxSize, temp, port, template, false, false)
 }
 
+func deviceForOS(goos string) string {
+	if goos == "darwin" {
+		return "MTL0"
+	}
+	return "VULKAN0"
+}
+
 func buildArgsWithReasoning(template string, disableReasoning bool) []string {
 	args := []string{
 		"--load-mode", "mlock",
 		"--batch-size", "512",
 		"--ubatch-size", "512",
-		"--device", "VULKAN0",
+		"--device", deviceForOS(runtime.GOOS),
 		"--gpu-layers", "all",
 		"--flash-attn", "on",
 		"--host", "0.0.0.0",

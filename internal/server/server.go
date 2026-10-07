@@ -65,6 +65,7 @@ func CheckServerInstalled() (string, error) {
 	if err != nil {
 		fmt.Printf("%sError: llama-server is not installed.%s\n", ColorRed, ColorReset)
 		fmt.Println("Please install llama.cpp from https://github.com/ggerganov/llama.cpp")
+		fmt.Println("or via Homebrew: brew install llama.cpp")
 		fmt.Println("or via winget: winget install llama.cpp")
 		return "", fmt.Errorf("llama-server not found: %w", err)
 	}
@@ -264,30 +265,60 @@ func printRuntimeInfo(version string, args []string) {
 	fmt.Printf("%sllama-server runtime flags: %s%s\n", ColorCyan, strings.Join(args, " "), ColorReset)
 }
 
-// Update checks for llama.cpp updates via winget and updates if available.
+type updatePlan struct {
+	checkArgs   []string
+	upgradeArgs []string
+}
+
+func updatePlanForOS(goos string) (updatePlan, bool) {
+	switch goos {
+	case "windows":
+		return updatePlan{
+			checkArgs:   []string{"winget", "upgrade"},
+			upgradeArgs: []string{"winget", "upgrade", "llama.cpp"},
+		}, true
+	case "darwin", "linux":
+		return updatePlan{
+			checkArgs:   []string{"brew", "outdated", "--quiet", "llama.cpp"},
+			upgradeArgs: []string{"brew", "upgrade", "llama.cpp"},
+		}, true
+	default:
+		return updatePlan{}, false
+	}
+}
+
+func updateAvailable(goos string, output []byte) bool {
+	switch goos {
+	case "windows":
+		return strings.Contains(string(output), "llama.cpp")
+	case "darwin", "linux":
+		return strings.TrimSpace(string(output)) != ""
+	default:
+		return false
+	}
+}
+
+// Update checks for llama.cpp updates via the platform package manager and updates if available.
 func Update() {
 	fmt.Printf("%sChecking for llama.cpp updates...%s\n", ColorBlue, ColorReset)
 
-	var cmd *exec.Cmd
-	if runtime.GOOS == "windows" {
-		cmd = exec.Command("winget", "upgrade")
-	} else {
-		// On non-Windows, winget may not be available; skip update check
-		fmt.Printf("%sllama.cpp is up to date.%s\n", ColorGreen, ColorReset)
+	plan, ok := updatePlanForOS(runtime.GOOS)
+	if !ok {
+		fmt.Printf("%sAutomatic updates are not supported on %s.%s\n", ColorYellow, runtime.GOOS, ColorReset)
 		return
 	}
 
+	cmd := exec.Command(plan.checkArgs[0], plan.checkArgs[1:]...)
 	output, err := cmd.Output()
 	if err != nil {
-		// winget may fail if not installed or network issues; continue anyway
+		// The package manager may be unavailable or fail due to network issues.
 		fmt.Printf("%sCould not check for updates: %v%s\n", ColorYellow, err, ColorReset)
 		return
 	}
 
-	outputStr := string(output)
-	if strings.Contains(outputStr, "llama.cpp") {
+	if updateAvailable(runtime.GOOS, output) {
 		fmt.Printf("%sA newer version of llama.cpp was found. Updating now...%s\n", ColorYellow, ColorReset)
-		updateCmd := exec.Command("winget", "upgrade", "llama.cpp")
+		updateCmd := exec.Command(plan.upgradeArgs[0], plan.upgradeArgs[1:]...)
 		updateCmd.Stdout = os.Stdout
 		updateCmd.Stderr = os.Stderr
 		if err := updateCmd.Run(); err != nil {

@@ -44,6 +44,77 @@ func TestDeviceForOS(t *testing.T) {
 	}
 }
 
+func TestUpdatePlanForOS(t *testing.T) {
+	tests := []struct {
+		goos      string
+		want      updatePlan
+		supported bool
+	}{
+		{
+			goos: "windows",
+			want: updatePlan{
+				checkArgs:   []string{"winget", "upgrade"},
+				upgradeArgs: []string{"winget", "upgrade", "llama.cpp"},
+			},
+			supported: true,
+		},
+		{
+			goos: "darwin",
+			want: updatePlan{
+				checkArgs:   []string{"brew", "outdated", "--quiet", "llama.cpp"},
+				upgradeArgs: []string{"brew", "upgrade", "llama.cpp"},
+			},
+			supported: true,
+		},
+		{
+			goos: "linux",
+			want: updatePlan{
+				checkArgs:   []string{"brew", "outdated", "--quiet", "llama.cpp"},
+				upgradeArgs: []string{"brew", "upgrade", "llama.cpp"},
+			},
+			supported: true,
+		},
+		{goos: "freebsd"},
+	}
+
+	for _, test := range tests {
+		t.Run(test.goos, func(t *testing.T) {
+			got, supported := updatePlanForOS(test.goos)
+			if supported != test.supported {
+				t.Fatalf("updatePlanForOS(%q) supported = %t, want %t", test.goos, supported, test.supported)
+			}
+			if !reflect.DeepEqual(got, test.want) {
+				t.Errorf("updatePlanForOS(%q) = %#v, want %#v", test.goos, got, test.want)
+			}
+		})
+	}
+}
+
+func TestUpdateAvailable(t *testing.T) {
+	tests := []struct {
+		name   string
+		goos   string
+		output string
+		want   bool
+	}{
+		{name: "windows-outdated", goos: "windows", output: "llama.cpp available", want: true},
+		{name: "windows-current", goos: "windows", output: "another package available", want: false},
+		{name: "darwin-outdated", goos: "darwin", output: "llama.cpp", want: true},
+		{name: "darwin-current", goos: "darwin", output: "  \n", want: false},
+		{name: "linux-outdated", goos: "linux", output: "llama.cpp", want: true},
+		{name: "linux-current", goos: "linux", output: "  \n", want: false},
+		{name: "unsupported", goos: "freebsd", output: "llama.cpp", want: false},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			if got := updateAvailable(test.goos, []byte(test.output)); got != test.want {
+				t.Errorf("updateAvailable(%q, %q) = %t, want %t", test.goos, test.output, got, test.want)
+			}
+		})
+	}
+}
+
 func TestBuildArgsUsesHostDevice(t *testing.T) {
 	args := buildArgsWithReasoning("", false)
 	if !hasArgPair(args, "--device", deviceForOS(runtime.GOOS)) {

@@ -2,10 +2,16 @@
 
 package server
 
-import "os/exec"
+import (
+	"os"
+	"os/exec"
+	"syscall"
+)
 
-func configureBackgroundCommand(cmd *exec.Cmd) {
+// configureBackgroundCommand detaches llama-server into its own session with output sent to logFile.
+func configureBackgroundCommand(cmd *exec.Cmd, logFile *os.File) {
 	cmd.Stdin = nil
-	cmd.Stdout = nil
-	cmd.Stderr = nil
+	cmd.Stdout = logFile
+	cmd.Stderr = logFile
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
 }

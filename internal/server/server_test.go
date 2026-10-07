@@ -1,23 +1,27 @@
 package server
 
 import (
+	"errors"
 	"io"
+	"net/http"
+	"net/http/httptest"
 	"os"
+	"path/filepath"
 	"reflect"
 	"runtime"
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 )
 
-func TestBuildArgsBindsToLocalhost(t *testing.T) {
-	args := buildArgs("model", 4096, 0.7, 8888, "", 20, 0.0)
-	joined := strings.Join(args, " ")
-	if !strings.Contains(joined, "--host 0.0.0.0") {
-		t.Fatalf("expected localhost binding in args: %s", joined)
+func TestBuildArgsBindsToAllInterfaces(t *testing.T) {
+	args := buildArgsForConfig(ModelConfig{Model: "model", TopP: 1.0}, 4096, 0.7, 8888, "", false, false)
+	if !hasArgPair(args, "--host", "0.0.0.0") {
+		t.Fatalf("expected --host 0.0.0.0 in args: %v", args)
 	}
-	if strings.Contains(joined, "--host 127.0.0.1") {
-		t.Fatalf("unexpected public binding in args: %s", joined)
+	if hasArgPair(args, "--host", "127.0.0.1") {
+		t.Fatalf("unexpected loopback binding in args: %v", args)
 	}
 }
 
@@ -208,13 +212,10 @@ func TestIsLlamaServerProcessName(t *testing.T) {
 }
 
 func TestBuildArgsIncludesPort(t *testing.T) {
-	args := buildArgs("model", 4096, 0.7, 9000, "", 20, 0.0)
-	for index := range args {
-		if args[index] == "--port" && index+1 < len(args) && args[index+1] == strconv.Itoa(9000) {
-			return
-		}
+	args := buildArgsForConfig(ModelConfig{Model: "model", TopP: 1.0}, 4096, 0.7, 9000, "", false, false)
+	if !hasArgPair(args, "--port", strconv.Itoa(9000)) {
+		t.Fatalf("expected port argument: %v", args)
 	}
-	t.Fatalf("expected port argument: %v", args)
 }
 
 func TestBuildArgsIncludesModelConfigFlags(t *testing.T) {
@@ -356,6 +357,126 @@ func TestPrintRuntimeInfoIncludesVersionAndFlags(t *testing.T) {
 	}
 	if !strings.Contains(text, "llama-server runtime flags: --ctx-size 4096 --reasoning off") {
 		t.Fatalf("expected runtime flags in output: %q", text)
+	}
+}
+
+// useTempHome points the home directory at a temporary folder so tests never touch the real state directory.
+func useTempHome(t *testing.T) string {
+	t.Helper()
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
+	return home
+}
+
+func TestReservePIDFileReplacesStaleState(t *testing.T) {
+	path := filepath.Join(t.TempDir(), pidFileName)
+	// The current test process is not llama-server, so its PID counts as stale state.
+	if err := os.WriteFile(path, []byte(strconv.Itoa(os.Getpid())+"\n8888"), 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := reservePIDFile(path); err != nil {
+		t.Fatalf("expected stale PID file to be replaced: %v", err)
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(data) != 0 {
+		t.Fatalf("expected freshly reserved PID file to be empty, got %q", data)
+	}
+}
+
+func TestWritePIDFileRoundTrip(t *testing.T) {
+	path := filepath.Join(t.TempDir(), pidFileName)
+	if err := writePIDFile(path, 4242, 9001); err != nil {
+		t.Fatal(err)
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pid, port, err := parsePIDFile(data)
+	if err != nil || pid != 4242 || port != 9001 {
+		t.Fatalf("unexpected round trip result pid=%d port=%d err=%v", pid, port, err)
+	}
+}
+
+func TestStopRemovesStalePIDFile(t *testing.T) {
+	home := useTempHome(t)
+	dir := filepath.Join(home, ".llamactl")
+	if err := os.MkdirAll(dir, 0755); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(dir, pidFileName)
+	if err := writePIDFile(path, os.Getpid(), 8888); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := Stop(); err == nil {
+		t.Fatal("expected Stop to report a stale PID")
+	}
+	if _, err := os.Stat(path); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("expected stale PID file to be removed, stat err=%v", err)
+	}
+}
+
+func TestStopWithoutStateReportsMissingInstance(t *testing.T) {
+	useTempHome(t)
+	if err := Stop(); err == nil {
+		t.Fatal("expected Stop to fail when no PID file exists")
+	}
+}
+
+func TestWaitUntilReadySucceedsOnHealthyServer(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/health" {
+			http.NotFound(w, r)
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer server.Close()
+
+	ready, err := waitUntilReady(server.URL, make(chan error), 5*time.Second)
+	if err != nil || !ready {
+		t.Fatalf("expected ready server, got ready=%t err=%v", ready, err)
+	}
+}
+
+func TestWaitUntilReadyReportsEarlyExit(t *testing.T) {
+	exited := make(chan error, 1)
+	exited <- errors.New("boom")
+
+	ready, err := waitUntilReady("http://127.0.0.1:1", exited, 5*time.Second)
+	if err == nil || ready {
+		t.Fatalf("expected early exit to be reported, got ready=%t err=%v", ready, err)
+	}
+}
+
+func TestWaitUntilReadyTimesOut(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusServiceUnavailable)
+	}))
+	defer server.Close()
+
+	ready, err := waitUntilReady(server.URL, make(chan error), 100*time.Millisecond)
+	if err != nil || ready {
+		t.Fatalf("expected timeout without error, got ready=%t err=%v", ready, err)
+	}
+}
+
+func TestTailFileReturnsLastLines(t *testing.T) {
+	path := filepath.Join(t.TempDir(), logFileName)
+	if err := os.WriteFile(path, []byte("1\n2\n3\n4\n5\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if got := tailFile(path, 2); got != "4\n5" {
+		t.Fatalf("tailFile returned %q", got)
+	}
+	if got := tailFile(filepath.Join(t.TempDir(), "missing.log"), 2); got != "(log unavailable)" {
+		t.Fatalf("expected placeholder for missing log, got %q", got)
 	}
 }
 

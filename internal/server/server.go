@@ -139,7 +139,7 @@ var modelConfigs = map[string]ModelConfig{
 	},
 	"agentic": {
 		Model:       "unsloth/Qwen3.8-27B-GGUF:UD-Q4_K_XL",
-		ContextSize: 73728,
+		ContextSize: 262144,
 		Temperature: 0.3,
 		TopK:        20,
 		TopP:        0.95,
@@ -148,7 +148,7 @@ var modelConfigs = map[string]ModelConfig{
 	},
 	"thinking": {
 		Model:       "huihui-ai/Huihui-Qwen3.8-27B-abliterated-GGUF:UD-IQ4_XS",
-		ContextSize: 102400,
+		ContextSize: 262144,
 		Temperature: 0.5,
 		TopK:        0,
 		TopP:        1.0,
@@ -160,7 +160,7 @@ var modelConfigs = map[string]ModelConfig{
 	},
 	"creative": {
 		Model:       "llmfan46/gemma-4-Ortenzya-The-Creative-Wordsmith-31B-it-uncensored-heretic-GGUF:Q4_K_M",
-		ContextSize: 32768,
+		ContextSize: 262144,
 		Temperature: 1.0,
 		TopK:        0,
 		TopP:        1.0,
@@ -172,7 +172,7 @@ var modelConfigs = map[string]ModelConfig{
 	},
 	"rp": {
 		Model:       "huihui-ai/Huihui-gemma-4-26B-A4B-it-qat-q4_0-unquantized-abliterated-GGUF:Q4_0",
-		ContextSize: 65536,
+		ContextSize: 262144,
 		Temperature: 0.5,
 		TopK:        0,
 		TopP:        1.0,

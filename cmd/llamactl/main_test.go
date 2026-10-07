@@ -1,29 +1,10 @@
 package main
 
 import (
-	"math"
 	"os"
+	"path/filepath"
 	"testing"
 )
-
-func TestParseIntRejectsTrailingText(t *testing.T) {
-	if _, err := parseInt("8888junk"); err == nil {
-		t.Fatal("parseInt accepted trailing text")
-	}
-}
-
-func TestParseFloatRejectsTrailingText(t *testing.T) {
-	if _, err := parseFloat("0.7junk"); err == nil {
-		t.Fatal("parseFloat accepted trailing text")
-	}
-}
-
-func TestParseFloatSupportsFiniteValues(t *testing.T) {
-	value, err := parseFloat("0.7")
-	if err != nil || value != 0.7 || math.IsNaN(value) || math.IsInf(value, 0) {
-		t.Fatalf("parseFloat returned %v, %v", value, err)
-	}
-}
 
 func TestIsUpdateOnlyCommand(t *testing.T) {
 	if !isUpdateOnlyCommand([]string{"--update"}) {
@@ -34,17 +15,105 @@ func TestIsUpdateOnlyCommand(t *testing.T) {
 	}
 }
 
-func TestParseModelCommandDefaultsToGeneralForOptions(t *testing.T) {
-	modelType, optionStart := parseModelCommand([]string{"--model", "bartowski/Ling-3.0-tiny-GGUF:Q8_0"})
-	if modelType != "general" || optionStart != 0 {
-		t.Fatalf("expected options-only command to use general defaults, got type=%q start=%d", modelType, optionStart)
+func TestParseArgsDefaultsToGeneralProfile(t *testing.T) {
+	opts, err := parseArgs([]string{"--background"})
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if opts.profile != defaultProfile || !opts.background || opts.port != 8888 {
+		t.Fatalf("unexpected options: %+v", opts)
 	}
 }
 
-func TestParseModelCommandUsesPositionalProfile(t *testing.T) {
-	modelType, optionStart := parseModelCommand([]string{"creative", "--model", "org/model"})
-	if modelType != "creative" || optionStart != 1 {
-		t.Fatalf("expected positional profile to be preserved, got type=%q start=%d", modelType, optionStart)
+func TestParseArgsAcceptsProfileAfterOptions(t *testing.T) {
+	opts, err := parseArgs([]string{"--port", "9000", "creative", "--background"})
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if opts.profile != "creative" || opts.port != 9000 || !opts.background {
+		t.Fatalf("unexpected options: %+v", opts)
+	}
+}
+
+func TestParseArgsAcceptsEqualsSyntax(t *testing.T) {
+	opts, err := parseArgs([]string{"thinking", "--port=9100", "--temp=0.4", "--ctx=8192"})
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if opts.port != 9100 || opts.temperature != 0.4 || opts.ctxSize != 8192 {
+		t.Fatalf("unexpected options: %+v", opts)
+	}
+	if !opts.isSet("temp") || !opts.isSet("ctx") || opts.isSet("template") {
+		t.Fatalf("unexpected explicit set: %v", opts.explicit)
+	}
+}
+
+func TestParseArgsModelOverride(t *testing.T) {
+	opts, err := parseArgs([]string{"--model", "org/model:Q4_K_M"})
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if opts.model != "org/model:Q4_K_M" || opts.profile != defaultProfile {
+		t.Fatalf("unexpected options: %+v", opts)
+	}
+}
+
+func TestParseArgsRejectsProfileWithModel(t *testing.T) {
+	if _, err := parseArgs([]string{"creative", "--model", "org/model"}); err == nil {
+		t.Fatal("expected profile and --model to be rejected together")
+	}
+}
+
+func TestParseArgsRejectsExtraPositionalArguments(t *testing.T) {
+	if _, err := parseArgs([]string{"creative", "rp"}); err == nil {
+		t.Fatal("expected a second profile to be rejected")
+	}
+}
+
+func TestParseArgsStopCommand(t *testing.T) {
+	opts, err := parseArgs([]string{"stop"})
+	if err != nil || opts.profile != "stop" {
+		t.Fatalf("expected standalone stop, got %+v, %v", opts, err)
+	}
+	for _, args := range [][]string{{"stop", "--port", "9000"}, {"--port", "9000", "stop"}} {
+		if _, err := parseArgs(args); err == nil {
+			t.Errorf("expected stop combined with arguments %v to be rejected", args)
+		}
+	}
+}
+
+func TestParseArgsRejectsInvalidValues(t *testing.T) {
+	cases := [][]string{
+		{"--port", "0"},
+		{"--port", "70000"},
+		{"--port", "abc"},
+		{"--ctx", "0"},
+		{"--temp", "-1"},
+		{"--temp", "NaN"},
+		{"--model", ""},
+		{"--model"},
+		{"--bogus"},
+		{"unknown-profile"},
+		{"--template", filepath.Join(t.TempDir(), "missing.jinja")},
+	}
+	for _, args := range cases {
+		if _, err := parseArgs(args); err == nil {
+			t.Errorf("expected args %v to be rejected", args)
+		}
+	}
+}
+
+func TestParseArgsAcceptsExistingTemplate(t *testing.T) {
+	templatePath := filepath.Join(t.TempDir(), "template.jinja")
+	if err := os.WriteFile(templatePath, []byte("template"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	opts, err := parseArgs([]string{"rp", "--template", templatePath})
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if opts.templatePath != templatePath || !opts.isSet("template") {
+		t.Fatalf("unexpected options: %+v", opts)
 	}
 }
 
@@ -54,7 +123,7 @@ func TestFileExistsRequiresRegularFile(t *testing.T) {
 		t.Fatal("expected directory to be rejected as a template file")
 	}
 
-	temporaryFile := temporaryDirectory + string(os.PathSeparator) + "template.jinja"
+	temporaryFile := filepath.Join(temporaryDirectory, "template.jinja")
 	if err := os.WriteFile(temporaryFile, []byte("template"), 0600); err != nil {
 		t.Fatalf("failed to create temporary template: %v", err)
 	}

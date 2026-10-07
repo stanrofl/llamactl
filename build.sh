@@ -78,8 +78,16 @@ if [ "$clean" = true ]; then
     exit 0
 fi
 
-timestamp=$(date +%y%m%d%H%M)
-ldflags="-X main.version=$timestamp"
+# Prefer the git tag/commit; fall back to a timestamp when git or the repository is unavailable.
+version=""
+if command -v git >/dev/null 2>&1; then
+    version=$(cd "$project_root" && git describe --tags --always --dirty 2>/dev/null) || version=""
+fi
+if [ -z "$version" ]; then
+    version=$(date +%y%m%d%H%M)
+fi
+
+ldflags="-X main.version=$version"
 if [ "$release" = true ]; then
     ldflags="$ldflags -s -w"
     printf '%s\n' 'Building release binary (stripped)...'
@@ -88,9 +96,9 @@ else
 fi
 
 mkdir -p "$resolved_out_dir"
-printf 'Running: go build -buildmode=exe -o %s -ldflags %s ./cmd/llamactl\n' "$output_path" "$ldflags"
-printf 'Version: %s\n' "$timestamp"
-if ! (cd "$project_root" && go build -buildmode=exe -o "$output_path" -ldflags "$ldflags" ./cmd/llamactl); then
+printf 'Running: go build -o %s -ldflags %s ./cmd/llamactl\n' "$output_path" "$ldflags"
+printf 'Version: %s\n' "$version"
+if ! (cd "$project_root" && go build -o "$output_path" -ldflags "$ldflags" ./cmd/llamactl); then
     printf '%s\n' 'Build failed.' >&2
     exit 1
 fi

@@ -50,7 +50,7 @@ if ($Clean) {
     Write-Host "Cleaning build artifacts..." -ForegroundColor Yellow
     $cleanPaths = @(
         $OutputPath,
-        (Join-Path $ProjectRoot "*.exe")
+        (Join-Path $ProjectRoot $BinaryName)
     )
     foreach ($path in $cleanPaths) {
         if (Test-Path $path) {
@@ -63,9 +63,23 @@ if ($Clean) {
 }
 
 # Build flags
-$buildFlags = @("-buildmode=exe", "-o=$OutputPath")
-$timestamp = Get-Date -Format "yyMMddHHmm"
-$ldflags = "-X main.version=$timestamp"
+$buildFlags = @("-o=$OutputPath")
+
+# Prefer the git tag/commit; fall back to a timestamp when git or the repository is unavailable.
+$version = $null
+if (Get-Command git -ErrorAction SilentlyContinue) {
+    try {
+        $version = git -C $ProjectRoot describe --tags --always --dirty 2>$null
+        if ($LASTEXITCODE -ne 0) { $version = $null }
+    }
+    catch {
+        $version = $null
+    }
+}
+if (-not $version) {
+    $version = Get-Date -Format "yyMMddHHmm"
+}
+$ldflags = "-X main.version=$version"
 if ($Release) {
     $ldflags += " -s -w"
     Write-Host "Building release binary (stripped)..." -ForegroundColor Yellow
@@ -77,7 +91,7 @@ $buildFlags += "-ldflags=$ldflags"
 
 # Build
 Write-Host "Running: go build $($buildFlags -join ' ') ./cmd/llamactl" -ForegroundColor Gray
-Write-Host "Version: $timestamp" -ForegroundColor DarkGray
+Write-Host "Version: $version" -ForegroundColor DarkGray
 $buildExitCode = 0
 Push-Location $ProjectRoot
 try {

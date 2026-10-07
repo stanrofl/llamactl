@@ -10,6 +10,55 @@ llamactl --model org/model-name
 
 Custom models do not inherit a preset's context, sampling, MTP, repetition, or DRY settings. Use `--ctx` or `--temp` for explicit overrides.
 
+## Usage
+
+```sh
+# Foreground server using the default profile (general)
+llamactl
+
+# Named profile (general, agentic, thinking, creative, rp)
+llamactl creative --port 9000
+
+# Background server, waits until it is ready
+llamactl thinking --background
+
+# Stop the background server
+llamactl stop
+
+# Check for llama.cpp updates (standalone, or before a launch)
+llamactl --update
+```
+
+Options can appear before or after the profile name. `--flag=value` is also accepted. A profile cannot be combined with `--model`.
+
+Run `llamactl --help` for the full option list.
+
+### Background mode
+
+- The server is detached from the terminal and keeps running after `llamactl` exits.
+- `llamactl` waits up to 5 minutes for the model to load. If the server exits during startup, the last log lines are printed.
+- Server output is written to `~/.llamactl/llama-server.log`.
+- The PID and port are stored in `~/.llamactl/llama-server.pid`. Only one background server can run at a time.
+
+### Stopping
+
+- macOS and Linux: `llamactl stop` sends SIGTERM and waits up to 10 seconds before sending SIGKILL.
+- Windows: `llamactl stop` always force-terminates the process tree (`taskkill /F /T`), so the server gets no chance to shut down cleanly.
+
+### Network access
+
+The server always listens on `0.0.0.0`, so it is reachable from other machines on the network. There is no authentication. Use it only on trusted networks.
+
+### Hardware devices
+
+The GPU device is fixed per platform: `MTL0` on macOS and `VULKAN0` elsewhere.
+
+### Output and version
+
+- Set `NO_COLOR` to disable colored output. Colors are also disabled when output is not a terminal.
+- The version is taken from `git describe` at build time, or a timestamp if git is unavailable. Run `llamactl --version` to see it.
+
+
 ## Build
 
 ### Windows (PowerShell)

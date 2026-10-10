@@ -25,8 +25,8 @@ llamactl thinking --background
 # Stop the background server
 llamactl stop
 
-# Check for llama.cpp updates (standalone, or before a launch)
-llamactl --update
+# Check for llama.cpp updates
+llamactl update
 ```
 
 Options can appear before or after the profile name. `--flag=value` is also accepted. A profile cannot be combined with `--model`.

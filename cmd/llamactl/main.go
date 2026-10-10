@@ -20,10 +20,12 @@ const defaultProfile = "general"
 func printUsage() {
 	fmt.Println(`Usage: llamactl [<type>] [options]
        llamactl stop
+	llamactl update
 
 Commands:
   <type>    Start a preset model server (general, agentic, thinking, creative, rp)
   stop      Terminate a running background server
+  update    Check for and install llama.cpp updates
 
 Options:
   --model <name>       Hugging Face model name using generic server defaults
@@ -34,7 +36,6 @@ Options:
   --multimodal         Enable multimodal model support
   --disable-reasoning  Disable model reasoning
   --background         Launch server in the background
-  --update             Check for and install llama.cpp updates (standalone or before launch)
   --help               Show this help message
   --version            Show version information`)
 }
@@ -50,7 +51,6 @@ type cliOptions struct {
 	background       bool
 	multimodal       bool
 	disableReasoning bool
-	update           bool
 	explicit         map[string]bool
 }
 
@@ -69,6 +69,13 @@ func parseArgs(args []string) (cliOptions, error) {
 		opts.profile = "stop"
 		return opts, nil
 	}
+	if len(args) > 0 && args[0] == "update" {
+		if len(args) > 1 {
+			return opts, errors.New("'update' cannot be combined with other arguments")
+		}
+		opts.profile = "update"
+		return opts, nil
+	}
 
 	fs := flag.NewFlagSet("llamactl", flag.ContinueOnError)
 	fs.SetOutput(io.Discard)
@@ -80,7 +87,6 @@ func parseArgs(args []string) (cliOptions, error) {
 	fs.BoolVar(&opts.background, "background", false, "")
 	fs.BoolVar(&opts.multimodal, "multimodal", false, "")
 	fs.BoolVar(&opts.disableReasoning, "disable-reasoning", false, "")
-	fs.BoolVar(&opts.update, "update", false, "")
 
 	// The flag package stops at the first positional argument, so parsing resumes after it.
 	remaining := args
@@ -97,6 +103,9 @@ func parseArgs(args []string) (cliOptions, error) {
 		}
 		if rest[0] == "stop" {
 			return opts, errors.New("'stop' cannot be combined with other arguments")
+		}
+		if rest[0] == "update" {
+			return opts, errors.New("'update' cannot be combined with other arguments")
 		}
 		opts.profile, opts.profileGiven = rest[0], true
 		remaining = rest[1:]
@@ -151,16 +160,16 @@ func main() {
 		os.Exit(1)
 	}
 
-	if isUpdateOnlyCommand(args) {
-		server.Update()
-		return
-	}
-
 	opts, err := parseArgs(args)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "Error: %v\n", err)
 		fmt.Fprintln(os.Stderr, "Run 'llamactl --help' for usage.")
 		os.Exit(1)
+	}
+
+	if opts.profile == "update" {
+		server.Update()
+		return
 	}
 
 	if opts.profile == "stop" {
@@ -194,7 +203,6 @@ func main() {
 		TemplatePath:     templatePath,
 		Multimodal:       opts.multimodal,
 		DisableReasoning: opts.disableReasoning,
-		Update:           opts.update,
 		Version:          version,
 	}
 
@@ -202,10 +210,6 @@ func main() {
 		fmt.Fprintf(os.Stderr, "Error: %v\n", err)
 		os.Exit(1)
 	}
-}
-
-func isUpdateOnlyCommand(args []string) bool {
-	return len(args) == 1 && args[0] == "--update"
 }
 
 func fileExists(path string) bool {

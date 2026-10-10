@@ -72,7 +72,6 @@ type CLIParams struct {
 	TemplatePath     *string
 	Multimodal       bool
 	DisableReasoning bool
-	Update           bool
 	Version          string
 }
 
@@ -242,11 +241,6 @@ func Run(params CLIParams) error {
 	template := ""
 	if params.TemplatePath != nil {
 		template = *params.TemplatePath
-	}
-
-	// Updates are intentionally opt-in because they require network access and may replace the server binary.
-	if params.Update {
-		Update()
 	}
 
 	// Build arguments

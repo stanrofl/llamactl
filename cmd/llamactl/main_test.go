@@ -6,12 +6,15 @@ import (
 	"testing"
 )
 
-func TestIsUpdateOnlyCommand(t *testing.T) {
-	if !isUpdateOnlyCommand([]string{"--update"}) {
-		t.Fatal("expected standalone --update to be recognized")
+func TestParseArgsUpdateCommand(t *testing.T) {
+	opts, err := parseArgs([]string{"update"})
+	if err != nil || opts.profile != "update" {
+		t.Fatalf("expected standalone update command, got %+v, %v", opts, err)
 	}
-	if isUpdateOnlyCommand([]string{"general", "--update"}) {
-		t.Fatal("did not expect a model launch command to be update-only")
+	for _, args := range [][]string{{"update", "--port", "9000"}, {"--port", "9000", "update"}} {
+		if _, err := parseArgs(args); err == nil {
+			t.Errorf("expected update combined with arguments %v to be rejected", args)
+		}
 	}
 }
 
@@ -92,6 +95,7 @@ func TestParseArgsRejectsInvalidValues(t *testing.T) {
 		{"--temp", "NaN"},
 		{"--model", ""},
 		{"--model"},
+		{"--update"},
 		{"--bogus"},
 		{"unknown-profile"},
 		{"--template", filepath.Join(t.TempDir(), "missing.jinja")},

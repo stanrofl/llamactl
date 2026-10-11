@@ -19,21 +19,21 @@ func TestParseArgsUpdateCommand(t *testing.T) {
 }
 
 func TestParseArgsDefaultsToGeneralProfile(t *testing.T) {
-	opts, err := parseArgs([]string{"--background"})
+	opts, err := parseArgs([]string{})
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
-	if opts.profile != defaultProfile || !opts.background || opts.port != 8888 {
+	if opts.profile != defaultProfile || opts.verbose || opts.port != 8888 {
 		t.Fatalf("unexpected options: %+v", opts)
 	}
 }
 
 func TestParseArgsAcceptsProfileAfterOptions(t *testing.T) {
-	opts, err := parseArgs([]string{"--port", "9000", "creative", "--background"})
+	opts, err := parseArgs([]string{"--port", "9000", "creative", "--verbose"})
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
-	if opts.profile != "creative" || opts.port != 9000 || !opts.background {
+	if opts.profile != "creative" || opts.port != 9000 || !opts.verbose {
 		t.Fatalf("unexpected options: %+v", opts)
 	}
 }
@@ -95,6 +95,7 @@ func TestParseArgsRejectsInvalidValues(t *testing.T) {
 		{"--temp", "NaN"},
 		{"--model", ""},
 		{"--model"},
+		{"--background"},
 		{"--update"},
 		{"--bogus"},
 		{"unknown-profile"},

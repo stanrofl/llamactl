@@ -13,14 +13,14 @@ Custom models do not inherit a preset's context, sampling, MTP, repetition, or D
 ## Usage
 
 ```sh
-# Foreground server using the default profile (general)
-llamactl
+# Background server using the default profile (general)
+llamactl general
 
-# Named profile (general, agentic, thinking, creative, rp)
+# Named profile (general, agentic, thinking, creative, rp), background by default
 llamactl creative --port 9000
 
-# Background server, waits until it is ready
-llamactl thinking --background
+# Run with llama-server's console output
+llamactl thinking --verbose
 
 # Stop the background server
 llamactl stop
@@ -35,7 +35,7 @@ Run `llamactl --help` for the full option list.
 
 ### Background mode
 
-- The server is detached from the terminal and keeps running after `llamactl` exits.
+- By default, the server is detached from the terminal and keeps running after `llamactl` exits. Use `--verbose` to run it attached to the terminal with console output.
 - `llamactl` waits up to 5 minutes for the model to load. If the server exits during startup, the last log lines are printed.
 - Server output is written to `~/.llamactl/llama-server.log`.
 - The PID and port are stored in `~/.llamactl/llama-server.pid`. Only one background server can run at a time.

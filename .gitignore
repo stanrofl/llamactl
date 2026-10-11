@@ -22,6 +22,7 @@ build/
 # Artifacts
 *.exe
 *.csv
+llamactl
 
 # Databases (runtime data, never commit)
 *.db

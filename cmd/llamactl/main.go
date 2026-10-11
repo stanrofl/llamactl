@@ -19,25 +19,25 @@ const defaultProfile = "general"
 
 func printUsage() {
 	fmt.Println(`Usage: llamactl [<type>] [options]
-       llamactl stop
+    llamactl stop
 	llamactl update
 
 Commands:
-  <type>    Start a preset model server (general, agentic, thinking, creative, rp)
-  stop      Terminate a running background server
-  update    Check for and install llama.cpp updates
+	<type>    Start a preset model server (general, agentic, thinking, creative, rp)
+	stop      Terminate a running background server
+	update    Check for and install llama.cpp updates
 
 Options:
-  --model <name>       Hugging Face model name using generic server defaults
-  --template <path>    Path to custom Jinja chat template
-  --port <number>      Port to run the server on (default: 8888)
-  --ctx <number>       Context size to override the default
-  --temp <number>      Sampling temperature
-  --multimodal         Enable multimodal model support
-  --disable-reasoning  Disable model reasoning
-  --background         Launch server in the background
-  --help               Show this help message
-  --version            Show version information`)
+	--model <name>       Hugging Face model name using generic server defaults
+	--template <path>    Path to custom Jinja chat template
+	--port <number>      Port to run the server on (default: 8888)
+	--ctx <number>       Context size to override the default
+	--temp <number>      Sampling temperature
+	--multimodal         Enable multimodal model support
+  	--disable-reasoning  Disable model reasoning
+	--verbose            Run llama-server with its default console output mode
+	--help               Show this help message
+	--version            Show version information`)
 }
 
 type cliOptions struct {
@@ -48,7 +48,7 @@ type cliOptions struct {
 	port             int
 	ctxSize          int
 	temperature      float64
-	background       bool
+	verbose          bool
 	multimodal       bool
 	disableReasoning bool
 	explicit         map[string]bool
@@ -84,7 +84,7 @@ func parseArgs(args []string) (cliOptions, error) {
 	fs.IntVar(&opts.port, "port", 8888, "")
 	fs.IntVar(&opts.ctxSize, "ctx", 0, "")
 	fs.Float64Var(&opts.temperature, "temp", 0, "")
-	fs.BoolVar(&opts.background, "background", false, "")
+	fs.BoolVar(&opts.verbose, "verbose", false, "")
 	fs.BoolVar(&opts.multimodal, "multimodal", false, "")
 	fs.BoolVar(&opts.disableReasoning, "disable-reasoning", false, "")
 
@@ -199,7 +199,7 @@ func main() {
 		Port:             opts.port,
 		ContextSize:      ctxSize,
 		Temperature:      temperature,
-		Background:       opts.background,
+		Verbose:          opts.verbose,
 		TemplatePath:     templatePath,
 		Multimodal:       opts.multimodal,
 		DisableReasoning: opts.disableReasoning,

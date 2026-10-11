@@ -68,7 +68,7 @@ type CLIParams struct {
 	Port             int
 	ContextSize      *int
 	Temperature      *float64
-	Background       bool
+	Verbose          bool
 	TemplatePath     *string
 	Multimodal       bool
 	DisableReasoning bool
@@ -252,11 +252,11 @@ func Run(params CLIParams) error {
 	}
 	printRuntimeInfo(params.Version, args)
 
-	if params.Background {
-		return launchBackground(binary, args, config.Model, ctxSize, params.Port)
+	if params.Verbose {
+		return launchForeground(binary, args)
 	}
 
-	return launchForeground(binary, args)
+	return launchBackground(binary, args, config.Model, ctxSize, params.Port)
 }
 
 func printRuntimeInfo(version string, args []string) {

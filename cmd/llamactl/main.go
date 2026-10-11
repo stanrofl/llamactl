@@ -19,7 +19,7 @@ const defaultProfile = "general"
 
 func printUsage() {
 	fmt.Println(`Usage: llamactl [<type>] [options]
-    llamactl stop
+    	llamactl stop
 	llamactl update
 
 Commands:

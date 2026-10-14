@@ -144,7 +144,7 @@ var modelConfigs = map[string]ModelConfig{
 		SpecDecode:  "MTP",
 	},
 	"agentic": {
-		Model:       "unsloth/Qwen3.8-27B-GGUF:UD-Q4_K_XL",
+		Model:       "unsloth/Qwen3.8-Flash-Next-GGUF:UD-IQ4_XS",
 		ContextSize: 262144,
 		Temperature: 0.3,
 		TopK:        20,

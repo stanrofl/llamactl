@@ -4,24 +4,14 @@ set -eu
 
 usage() {
     printf '%s\n' \
-        'Usage: ./build.sh [--release] [--clean] [--out-dir DIR]' \
-        '  --release       Build a stripped release binary' \
-        '  --clean         Remove build artifacts' \
+        'Usage: ./build.sh [--out-dir DIR]' \
         '  --out-dir DIR   Write the binary to DIR (relative to the current directory)'
 }
 
-release=false
-clean=false
 out_dir=
 
 while [ "$#" -gt 0 ]; do
     case "$1" in
-        --release|-release)
-            release=true
-            ;;
-        --clean|-clean)
-            clean=true
-            ;;
         --out-dir|-OutDir)
             if [ "$#" -lt 2 ]; then
                 printf '%s\n' "Error: $1 requires a directory." >&2
@@ -66,18 +56,6 @@ if ! go_version=$(go version 2>&1); then
 fi
 printf 'Go: %s\n' "$go_version"
 
-if [ "$clean" = true ]; then
-    printf '%s\n' 'Cleaning build artifacts...'
-    for artifact in "$output_path" "$project_root/llamactl" "$project_root/llamactl.exe"; do
-        if [ -f "$artifact" ]; then
-            rm -f "$artifact"
-            printf 'Removed: %s\n' "$artifact"
-        fi
-    done
-    printf '%s\n' 'Clean complete.'
-    exit 0
-fi
-
 # Prefer the git tag/commit; fall back to a timestamp when git or the repository is unavailable.
 version=""
 if command -v git >/dev/null 2>&1; then
@@ -88,12 +66,7 @@ if [ -z "$version" ]; then
 fi
 
 ldflags="-X main.version=$version"
-if [ "$release" = true ]; then
-    ldflags="$ldflags -s -w"
-    printf '%s\n' 'Building release binary (stripped)...'
-else
-    printf '%s\n' 'Building debug binary...'
-fi
+printf '%s\n' 'Building binary...'
 
 mkdir -p "$resolved_out_dir"
 printf 'Running: go build -o %s -ldflags %s ./cmd/llamactl\n' "$output_path" "$ldflags"

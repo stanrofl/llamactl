@@ -47,6 +47,8 @@ const pidFileName = "llama-server.pid"
 // logFileName is the name of the file that receives background llama-server output
 const logFileName = "llama-server.log"
 
+const llamaCppRepositoryURL = "https://github.com/ggerganov/llama.cpp.git"
+
 // ModelConfig holds the configuration for a model type
 type ModelConfig struct {
 	Model       string
@@ -75,23 +77,83 @@ type CLIParams struct {
 	Version          string
 }
 
-// CheckServerInstalled locates llama-server, prints its version, and returns the binary path.
-// It prints a warning and returns an error if the binary is not found.
-func CheckServerInstalled() (string, error) {
-	path, err := exec.LookPath("llama-server")
+type llamaPaths struct {
+	workspaceDir string
+	repoDir      string
+	buildDir     string
+	binDir       string
+	serverBinary string
+}
+
+func llamaPathsForHome(home, goos string) llamaPaths {
+	workspaceDir := filepath.Join(home, "workspace")
+	repoDir := filepath.Join(workspaceDir, "llama.cpp")
+	buildDir := filepath.Join(repoDir, "build")
+	binDir := filepath.Join(buildDir, "bin")
+	serverName := "llama-server"
+	if goos == "windows" {
+		serverName += ".exe"
+	}
+	return llamaPaths{
+		workspaceDir: workspaceDir,
+		repoDir:      repoDir,
+		buildDir:     buildDir,
+		binDir:       binDir,
+		serverBinary: filepath.Join(binDir, serverName),
+	}
+}
+
+func currentLlamaPaths() (llamaPaths, error) {
+	home, err := os.UserHomeDir()
 	if err != nil {
-		fmt.Printf("%sError: llama-server is not installed.%s\n", ColorRed, ColorReset)
-		fmt.Println("Please install llama.cpp from https://github.com/ggerganov/llama.cpp")
-		fmt.Println("or via Homebrew: brew install llama.cpp")
-		fmt.Println("or via winget: winget install llama.cpp")
-		return "", fmt.Errorf("llama-server not found: %w", err)
+		return llamaPaths{}, fmt.Errorf("find home directory: %w", err)
+	}
+	if home == "" {
+		return llamaPaths{}, errors.New("home directory is not set")
+	}
+	return llamaPathsForHome(home, runtime.GOOS), nil
+}
+
+func validateLlamaCheckout(repoDir string) error {
+	info, err := os.Stat(repoDir)
+	if err != nil {
+		return fmt.Errorf("llama.cpp checkout not found at %s: %w", repoDir, err)
+	}
+	if !info.IsDir() {
+		return fmt.Errorf("llama.cpp checkout path is not a directory: %s", repoDir)
+	}
+	if _, err := os.Stat(filepath.Join(repoDir, ".git")); err != nil {
+		return fmt.Errorf("path is not a git checkout: %s", repoDir)
+	}
+	return nil
+}
+
+func validateServerBinary(path string) error {
+	info, err := os.Stat(path)
+	if err != nil {
+		return err
+	}
+	if !info.Mode().IsRegular() {
+		return fmt.Errorf("not a regular file: %s", path)
+	}
+	return nil
+}
+
+// CheckServerInstalled returns the managed llama-server path and prints its version.
+func CheckServerInstalled() (string, error) {
+	paths, err := currentLlamaPaths()
+	if err != nil {
+		return "", err
+	}
+	if err := validateServerBinary(paths.serverBinary); err != nil {
+		return "", fmt.Errorf("llama-server is not installed at %s; run 'llamactl install': %w", paths.serverBinary, err)
 	}
 
-	cmd := exec.Command(path, "--version")
+	cmd := exec.Command(paths.serverBinary, "--version")
 	output, err := cmd.CombinedOutput()
 	if err != nil {
 		fmt.Printf("%sWarning: could not retrieve llama-server version: %v%s\n", ColorYellow, err, ColorReset)
-		return path, nil
+		return paths.serverBinary, nil
 	}
 
 	version := strings.TrimSpace(string(output))
@@ -99,7 +161,7 @@ func CheckServerInstalled() (string, error) {
 	lines := strings.SplitN(version, "\n", 2)
 	version = strings.TrimPrefix(lines[0], "version: ")
 	fmt.Printf("%sllama-server version: %s%s\n", ColorCyan, version, ColorReset)
-	return path, nil
+	return paths.serverBinary, nil
 }
 
 // CheckPortAvailable verifies that the specified port is not already in use.
@@ -267,77 +329,157 @@ func printRuntimeInfo(version string, args []string) {
 	fmt.Printf("%sllama-server runtime flags: %s%s\n", ColorCyan, strings.Join(args, " "), ColorReset)
 }
 
-type updatePlan struct {
-	checkArgs   []string
-	upgradeArgs []string
+type sourceBuildPlan struct {
+	configureArgs []string
+	buildArgs     []string
 }
 
-func updatePlanForOS(goos string) (updatePlan, bool) {
+func sourceBuildPlanForOS(goos string, paths llamaPaths) (sourceBuildPlan, error) {
+	backendFlag := ""
 	switch goos {
-	case "windows":
-		return updatePlan{
-			checkArgs:   []string{"winget", "upgrade"},
-			upgradeArgs: []string{"winget", "upgrade", "llama.cpp"},
-		}, true
-	case "darwin", "linux":
-		return updatePlan{
-			checkArgs:   []string{"brew", "outdated", "--quiet", "llama.cpp"},
-			upgradeArgs: []string{"brew", "upgrade", "llama.cpp"},
-		}, true
+	case "darwin":
+		backendFlag = "-DGGML_METAL=ON"
+	case "windows", "linux":
+		backendFlag = "-DGGML_CUDA=ON"
 	default:
-		return updatePlan{}, false
+		return sourceBuildPlan{}, fmt.Errorf("building llama.cpp is not supported on %s", goos)
 	}
+	return sourceBuildPlan{
+		configureArgs: []string{
+			"-S", paths.repoDir,
+			"-B", paths.buildDir,
+			"-DCMAKE_BUILD_TYPE=Release",
+			"-DLLAMA_BUILD_SERVER=ON",
+			"-DCMAKE_RUNTIME_OUTPUT_DIRECTORY=" + paths.binDir,
+			"-DCMAKE_RUNTIME_OUTPUT_DIRECTORY_RELEASE=" + paths.binDir,
+			backendFlag,
+		},
+		buildArgs: []string{
+			"--build", paths.buildDir,
+			"--config", "Release",
+			"--target", "llama-server",
+			"--parallel",
+		},
+	}, nil
 }
 
-func updateAvailable(goos string, output []byte) bool {
-	switch goos {
-	case "windows":
-		return strings.Contains(string(output), "llama.cpp")
-	case "darwin", "linux":
-		return strings.TrimSpace(string(output)) != ""
-	default:
-		return false
-	}
+type commandRunner func(name string, args ...string) error
+
+func executeCommand(name string, args ...string) error {
+	cmd := exec.Command(name, args...)
+	cmd.Stdout = os.Stdout
+	cmd.Stderr = os.Stderr
+	return cmd.Run()
 }
 
-// Update checks for llama.cpp updates via the platform package manager and updates if available.
-func Update() {
-	fmt.Printf("%sChecking for llama.cpp updates...%s\n", ColorBlue, ColorReset)
-
-	plan, ok := updatePlanForOS(runtime.GOOS)
-	if !ok {
-		fmt.Printf("%sAutomatic updates are not supported on %s.%s\n", ColorYellow, runtime.GOOS, ColorReset)
-		return
+func runCommand(runner commandRunner, name string, args ...string) error {
+	commandLine := strings.Join(append([]string{name}, args...), " ")
+	fmt.Printf("%s> %s%s\n", ColorGray, commandLine, ColorReset)
+	if err := runner(name, args...); err != nil {
+		return fmt.Errorf("command %q failed: %w", commandLine, err)
 	}
+	return nil
+}
 
-	cmd := exec.Command(plan.checkArgs[0], plan.checkArgs[1:]...)
-	output, err := cmd.Output()
+func buildLlamaServer(paths llamaPaths, goos string, runner commandRunner) error {
+	plan, err := sourceBuildPlanForOS(goos, paths)
 	if err != nil {
-		// The package manager may be unavailable or fail due to network issues.
-		fmt.Printf("%sCould not check for updates: %v%s\n", ColorYellow, err, ColorReset)
-		return
+		return err
+	}
+	fmt.Printf("%sConfiguring llama.cpp for %s...%s\n", ColorBlue, goos, ColorReset)
+	if err := runCommand(runner, "cmake", plan.configureArgs...); err != nil {
+		return fmt.Errorf("configure llama.cpp: %w", err)
+	}
+	if err := runCommand(runner, "cmake", plan.buildArgs...); err != nil {
+		return fmt.Errorf("build llama-server: %w", err)
+	}
+	if err := validateServerBinary(paths.serverBinary); err != nil {
+		return fmt.Errorf("llama-server build completed but binary was not found at %s: %w", paths.serverBinary, err)
+	}
+	return nil
+}
+
+// Install clones llama.cpp into the managed workspace and builds llama-server.
+func Install() error {
+	paths, err := currentLlamaPaths()
+	if err != nil {
+		return err
+	}
+	return installLlamaCPP(paths, runtime.GOOS, executeCommand)
+}
+
+func installLlamaCPP(paths llamaPaths, goos string, runner commandRunner) error {
+	if _, err := sourceBuildPlanForOS(goos, paths); err != nil {
+		return err
+	}
+	if err := os.MkdirAll(paths.workspaceDir, 0755); err != nil {
+		return fmt.Errorf("create workspace directory %s: %w", paths.workspaceDir, err)
 	}
 
-	if updateAvailable(runtime.GOOS, output) {
-		fmt.Printf("%sA newer version of llama.cpp was found. Updating now...%s\n", ColorYellow, ColorReset)
-		updateCmd := exec.Command(plan.upgradeArgs[0], plan.upgradeArgs[1:]...)
-		updateCmd.Stdout = os.Stdout
-		updateCmd.Stderr = os.Stderr
-		if err := updateCmd.Run(); err != nil {
-			fmt.Printf("%sUpdate failed: %v%s\n", ColorRed, err, ColorReset)
-		} else {
-			fmt.Printf("%sUpdate complete.%s\n", ColorGreen, ColorReset)
+	if _, err := os.Stat(paths.repoDir); errors.Is(err, os.ErrNotExist) {
+		fmt.Printf("%sCloning llama.cpp into %s...%s\n", ColorBlue, paths.repoDir, ColorReset)
+		if err := runCommand(runner, "git", "clone", "--branch", "main", "--single-branch", llamaCppRepositoryURL, paths.repoDir); err != nil {
+			return fmt.Errorf("clone llama.cpp: %w", err)
 		}
-	} else {
-		fmt.Printf("%sllama.cpp is up to date.%s\n", ColorGreen, ColorReset)
+	} else if err != nil {
+		return fmt.Errorf("inspect llama.cpp checkout %s: %w", paths.repoDir, err)
 	}
+	if err := validateLlamaCheckout(paths.repoDir); err != nil {
+		return err
+	}
+	if err := runCommand(runner, "git", "-C", paths.repoDir, "switch", "main"); err != nil {
+		return fmt.Errorf("switch llama.cpp to main: %w", err)
+	}
+	if err := buildLlamaServer(paths, goos, runner); err != nil {
+		return err
+	}
+	fmt.Printf("%sllama.cpp installed successfully.%s\n", ColorGreen, ColorReset)
+	return nil
+}
+
+// Update fast-forwards the managed main branch and rebuilds llama-server.
+func Update() error {
+	paths, err := currentLlamaPaths()
+	if err != nil {
+		return err
+	}
+	return updateLlamaCPP(paths, runtime.GOOS, executeCommand)
+}
+
+func updateLlamaCPP(paths llamaPaths, goos string, runner commandRunner) error {
+	if _, err := sourceBuildPlanForOS(goos, paths); err != nil {
+		return err
+	}
+	if err := validateLlamaCheckout(paths.repoDir); err != nil {
+		return fmt.Errorf("llama.cpp is not installed; run 'llamactl install': %w", err)
+	}
+	if err := validateServerBinary(paths.serverBinary); err != nil {
+		return fmt.Errorf("llama-server is not installed at %s; run 'llamactl install': %w", paths.serverBinary, err)
+	}
+
+	fmt.Printf("%sUpdating llama.cpp on main...%s\n", ColorBlue, ColorReset)
+	if err := runCommand(runner, "git", "-C", paths.repoDir, "switch", "main"); err != nil {
+		return fmt.Errorf("switch llama.cpp to main: %w", err)
+	}
+	if err := runCommand(runner, "git", "-C", paths.repoDir, "pull", "--ff-only", "origin", "main"); err != nil {
+		return fmt.Errorf("pull llama.cpp main: %w", err)
+	}
+	if err := buildLlamaServer(paths, goos, runner); err != nil {
+		return err
+	}
+	fmt.Printf("%sllama.cpp update complete.%s\n", ColorGreen, ColorReset)
+	return nil
 }
 
 func deviceForOS(goos string) string {
-	if goos == "darwin" {
+	switch goos {
+	case "darwin":
 		return "MTL0"
+	case "windows", "linux":
+		return "CUDA0"
+	default:
+		return "VULKAN0"
 	}
-	return "VULKAN0"
 }
 
 func buildArgsWithReasoning(template string, disableReasoning bool) []string {

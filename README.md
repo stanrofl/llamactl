@@ -25,13 +25,22 @@ llamactl thinking --verbose
 # Stop the background server
 llamactl stop
 
-# Check for llama.cpp updates
+# Clone and build the managed llama.cpp server
+llamactl install
+
+# Update and rebuild the managed llama.cpp server
 llamactl update
 ```
 
 Options can appear before or after the profile name. `--flag=value` is also accepted. A profile cannot be combined with `--model`.
 
 Run `llamactl --help` for the full option list.
+
+### llama.cpp installation
+
+`llamactl install` clones llama.cpp to `~/workspace/llama.cpp` and builds its managed `llama-server`. `llamactl update` requires that managed server to exist, fast-forwards the checkout's `main` branch, and rebuilds it. Server launches use this managed binary; a system-wide `llama-server` installation is not required.
+
+The build enables Metal on macOS and CUDA on Windows and Linux. Install Git, CMake, and the platform's C/C++ build tools first. Windows and Linux also require the CUDA toolkit; macOS requires the Xcode command-line tools.
 
 ### Background mode
 
@@ -51,7 +60,7 @@ The server always listens on `0.0.0.0`, so it is reachable from other machines o
 
 ### Hardware devices
 
-The GPU device is fixed per platform: `MTL0` on macOS and `VULKAN0` elsewhere.
+The GPU device is fixed per platform: `MTL0` on macOS and `CUDA0` on Windows and Linux.
 
 ### Output and version
 

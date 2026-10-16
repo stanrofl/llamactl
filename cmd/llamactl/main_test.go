@@ -18,6 +18,18 @@ func TestParseArgsUpdateCommand(t *testing.T) {
 	}
 }
 
+func TestParseArgsInstallCommand(t *testing.T) {
+	opts, err := parseArgs([]string{"install"})
+	if err != nil || opts.profile != "install" {
+		t.Fatalf("expected standalone install command, got %+v, %v", opts, err)
+	}
+	for _, args := range [][]string{{"install", "--port", "9000"}, {"--port", "9000", "install"}} {
+		if _, err := parseArgs(args); err == nil {
+			t.Errorf("expected install combined with arguments %v to be rejected", args)
+		}
+	}
+}
+
 func TestParseArgsDefaultsToGeneralProfile(t *testing.T) {
 	opts, err := parseArgs([]string{})
 	if err != nil {

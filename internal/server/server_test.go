@@ -38,8 +38,8 @@ func TestBuildArgsCanDisableReasoning(t *testing.T) {
 func TestDeviceForOS(t *testing.T) {
 	tests := map[string]string{
 		"darwin":  "MTL0",
-		"linux":   "VULKAN0",
-		"windows": "VULKAN0",
+		"linux":   "CUDA0",
+		"windows": "CUDA0",
 	}
 	for goos, want := range tests {
 		if got := deviceForOS(goos); got != want {
@@ -48,74 +48,143 @@ func TestDeviceForOS(t *testing.T) {
 	}
 }
 
-func TestUpdatePlanForOS(t *testing.T) {
-	tests := []struct {
-		goos      string
-		want      updatePlan
-		supported bool
-	}{
-		{
-			goos: "windows",
-			want: updatePlan{
-				checkArgs:   []string{"winget", "upgrade"},
-				upgradeArgs: []string{"winget", "upgrade", "llama.cpp"},
-			},
-			supported: true,
-		},
-		{
-			goos: "darwin",
-			want: updatePlan{
-				checkArgs:   []string{"brew", "outdated", "--quiet", "llama.cpp"},
-				upgradeArgs: []string{"brew", "upgrade", "llama.cpp"},
-			},
-			supported: true,
-		},
-		{
-			goos: "linux",
-			want: updatePlan{
-				checkArgs:   []string{"brew", "outdated", "--quiet", "llama.cpp"},
-				upgradeArgs: []string{"brew", "upgrade", "llama.cpp"},
-			},
-			supported: true,
-		},
-		{goos: "freebsd"},
+func TestLlamaPathsForHome(t *testing.T) {
+	paths := llamaPathsForHome("/home/user", "linux")
+	if paths.repoDir != filepath.Join("/home/user", "workspace", "llama.cpp") {
+		t.Fatalf("unexpected repo path: %s", paths.repoDir)
 	}
-
-	for _, test := range tests {
-		t.Run(test.goos, func(t *testing.T) {
-			got, supported := updatePlanForOS(test.goos)
-			if supported != test.supported {
-				t.Fatalf("updatePlanForOS(%q) supported = %t, want %t", test.goos, supported, test.supported)
-			}
-			if !reflect.DeepEqual(got, test.want) {
-				t.Errorf("updatePlanForOS(%q) = %#v, want %#v", test.goos, got, test.want)
-			}
-		})
+	if paths.serverBinary != filepath.Join(paths.repoDir, "build", "bin", "llama-server") {
+		t.Fatalf("unexpected server path: %s", paths.serverBinary)
+	}
+	windowsPaths := llamaPathsForHome(`C:\Users\user`, "windows")
+	if filepath.Base(windowsPaths.serverBinary) != "llama-server.exe" {
+		t.Fatalf("unexpected Windows server name: %s", windowsPaths.serverBinary)
 	}
 }
 
-func TestUpdateAvailable(t *testing.T) {
+func TestSourceBuildPlanForOS(t *testing.T) {
 	tests := []struct {
-		name   string
-		goos   string
-		output string
-		want   bool
+		goos        string
+		backendFlag string
 	}{
-		{name: "windows-outdated", goos: "windows", output: "llama.cpp available", want: true},
-		{name: "windows-current", goos: "windows", output: "another package available", want: false},
-		{name: "darwin-outdated", goos: "darwin", output: "llama.cpp", want: true},
-		{name: "darwin-current", goos: "darwin", output: "  \n", want: false},
-		{name: "linux-outdated", goos: "linux", output: "llama.cpp", want: true},
-		{name: "linux-current", goos: "linux", output: "  \n", want: false},
-		{name: "unsupported", goos: "freebsd", output: "llama.cpp", want: false},
+		{goos: "darwin", backendFlag: "-DGGML_METAL=ON"},
+		{goos: "linux", backendFlag: "-DGGML_CUDA=ON"},
+		{goos: "windows", backendFlag: "-DGGML_CUDA=ON"},
 	}
-
 	for _, test := range tests {
-		t.Run(test.name, func(t *testing.T) {
-			if got := updateAvailable(test.goos, []byte(test.output)); got != test.want {
-				t.Errorf("updateAvailable(%q, %q) = %t, want %t", test.goos, test.output, got, test.want)
+		t.Run(test.goos, func(t *testing.T) {
+			paths := llamaPathsForHome(t.TempDir(), test.goos)
+			plan, err := sourceBuildPlanForOS(test.goos, paths)
+			if err != nil {
+				t.Fatal(err)
+			}
+			foundBackend := false
+			for _, arg := range plan.configureArgs {
+				if arg == test.backendFlag {
+					foundBackend = true
+				}
+			}
+			if !foundBackend {
+				t.Fatalf("configure args %v do not include %s", plan.configureArgs, test.backendFlag)
+			}
+			if !reflect.DeepEqual(plan.buildArgs, []string{"--build", paths.buildDir, "--config", "Release", "--target", "llama-server", "--parallel"}) {
+				t.Fatalf("unexpected build args: %v", plan.buildArgs)
 			}
 		})
+	}
+	if _, err := sourceBuildPlanForOS("freebsd", llamaPaths{}); err == nil {
+		t.Fatal("expected unsupported OS to be rejected")
+	}
+}
+
+type commandInvocation struct {
+	name string
+	args []string
+}
+
+func TestInstallLlamaCPPClonesAndBuilds(t *testing.T) {
+	paths := llamaPathsForHome(t.TempDir(), "linux")
+	var commands []commandInvocation
+	runner := func(name string, args ...string) error {
+		commands = append(commands, commandInvocation{name: name, args: append([]string(nil), args...)})
+		if name == "git" && len(args) > 0 && args[0] == "clone" {
+			return os.MkdirAll(filepath.Join(paths.repoDir, ".git"), 0755)
+		}
+		if name == "cmake" && len(args) > 0 && args[0] == "--build" {
+			if err := os.MkdirAll(paths.binDir, 0755); err != nil {
+				return err
+			}
+			return os.WriteFile(paths.serverBinary, []byte("binary"), 0755)
+		}
+		return nil
+	}
+	if err := installLlamaCPP(paths, "linux", runner); err != nil {
+		t.Fatal(err)
+	}
+	plan, err := sourceBuildPlanForOS("linux", paths)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []commandInvocation{
+		{name: "git", args: []string{"clone", "--branch", "main", "--single-branch", llamaCppRepositoryURL, paths.repoDir}},
+		{name: "git", args: []string{"-C", paths.repoDir, "switch", "main"}},
+		{name: "cmake", args: plan.configureArgs},
+		{name: "cmake", args: plan.buildArgs},
+	}
+	if !reflect.DeepEqual(commands, want) {
+		t.Fatalf("commands = %#v, want %#v", commands, want)
+	}
+}
+
+func TestUpdateLlamaCPPPullsMainAndRebuilds(t *testing.T) {
+	paths := llamaPathsForHome(t.TempDir(), "darwin")
+	if err := os.MkdirAll(filepath.Join(paths.repoDir, ".git"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(paths.binDir, 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(paths.serverBinary, []byte("binary"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	var commands []commandInvocation
+	runner := func(name string, args ...string) error {
+		commands = append(commands, commandInvocation{name: name, args: append([]string(nil), args...)})
+		return nil
+	}
+	if err := updateLlamaCPP(paths, "darwin", runner); err != nil {
+		t.Fatal(err)
+	}
+	plan, err := sourceBuildPlanForOS("darwin", paths)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []commandInvocation{
+		{name: "git", args: []string{"-C", paths.repoDir, "switch", "main"}},
+		{name: "git", args: []string{"-C", paths.repoDir, "pull", "--ff-only", "origin", "main"}},
+		{name: "cmake", args: plan.configureArgs},
+		{name: "cmake", args: plan.buildArgs},
+	}
+	if !reflect.DeepEqual(commands, want) {
+		t.Fatalf("commands = %#v, want %#v", commands, want)
+	}
+}
+
+func TestUpdateLlamaCPPRequiresManagedServer(t *testing.T) {
+	paths := llamaPathsForHome(t.TempDir(), "linux")
+	if err := os.MkdirAll(filepath.Join(paths.repoDir, ".git"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	var commandCount int
+	runner := func(string, ...string) error {
+		commandCount++
+		return nil
+	}
+	if err := updateLlamaCPP(paths, "linux", runner); err == nil || !strings.Contains(err.Error(), "llama-server is not installed") {
+		t.Fatalf("expected missing server error, got %v", err)
+	}
+	if commandCount != 0 {
+		t.Fatalf("expected no commands before missing-server error, got %d", commandCount)
 	}
 }
 

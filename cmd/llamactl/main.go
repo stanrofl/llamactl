@@ -20,12 +20,14 @@ const defaultProfile = "general"
 func printUsage() {
 	fmt.Println(`Usage: llamactl [<type>] [options]
     	llamactl stop
+	llamactl install
 	llamactl update
 
 Commands:
 	<type>    Start a preset model server (general, agentic, thinking, creative, rp)
 	stop      Terminate a running background server
-	update    Check for and install llama.cpp updates
+	install   Clone and build llama.cpp from source
+	update    Update and rebuild the managed llama.cpp checkout
 
 Options:
 	--model <name>       Hugging Face model name using generic server defaults
@@ -69,6 +71,13 @@ func parseArgs(args []string) (cliOptions, error) {
 		opts.profile = "stop"
 		return opts, nil
 	}
+	if len(args) > 0 && args[0] == "install" {
+		if len(args) > 1 {
+			return opts, errors.New("'install' cannot be combined with other arguments")
+		}
+		opts.profile = "install"
+		return opts, nil
+	}
 	if len(args) > 0 && args[0] == "update" {
 		if len(args) > 1 {
 			return opts, errors.New("'update' cannot be combined with other arguments")
@@ -103,6 +112,9 @@ func parseArgs(args []string) (cliOptions, error) {
 		}
 		if rest[0] == "stop" {
 			return opts, errors.New("'stop' cannot be combined with other arguments")
+		}
+		if rest[0] == "install" {
+			return opts, errors.New("'install' cannot be combined with other arguments")
 		}
 		if rest[0] == "update" {
 			return opts, errors.New("'update' cannot be combined with other arguments")
@@ -167,8 +179,19 @@ func main() {
 		os.Exit(1)
 	}
 
+	if opts.profile == "install" {
+		if err := server.Install(); err != nil {
+			fmt.Fprintf(os.Stderr, "Error: %v\n", err)
+			os.Exit(1)
+		}
+		return
+	}
+
 	if opts.profile == "update" {
-		server.Update()
+		if err := server.Update(); err != nil {
+			fmt.Fprintf(os.Stderr, "Error: %v\n", err)
+			os.Exit(1)
+		}
 		return
 	}
 

@@ -64,31 +64,19 @@ The GPU device is fixed per platform: `MTL0` on macOS and `VULKAN0` elsewhere.
 ### Windows (PowerShell)
 
 ```powershell
-# Debug build
+# Build the binary
 .\build.ps1
-
-# Release build (stripped binary)
-.\build.ps1 -release
 
 # Build to a custom output directory
 .\build.ps1 -OutDir .\bin
-
-# Clean build artifacts
-.\build.ps1 -clean
 ```
 
 ### Linux and macOS (POSIX shell)
 
 ```sh
-# Debug build
+# Build the binary
 ./build.sh
-
-# Release build (stripped binary)
-./build.sh --release
 
 # Build to a custom output directory
 ./build.sh --out-dir ./bin
-
-# Clean build artifacts
-./build.sh --clean
 ```

@@ -1,13 +1,9 @@
 # Build script for llamactl Go project
 # Usage:
-#   .\build.ps1              - Build debug binary
-#   .\build.ps1 -release     - Build release binary (stripped)
-#   .\build.ps1 -clean       - Remove all build artifacts
+#   .\build.ps1              - Build binary
 #   .\build.ps1 -OutDir .\bin - Build binary to a custom directory
 
 param (
-    [switch]$Release,
-    [switch]$Clean,
     [string]$OutDir
 )
 
@@ -45,23 +41,6 @@ if ($LASTEXITCODE -ne 0) {
 }
 Write-Host "Go: $goVersion" -ForegroundColor Green
 
-# Handle clean action
-if ($Clean) {
-    Write-Host "Cleaning build artifacts..." -ForegroundColor Yellow
-    $cleanPaths = @(
-        $OutputPath,
-        (Join-Path $ProjectRoot $BinaryName)
-    )
-    foreach ($path in $cleanPaths) {
-        if (Test-Path $path) {
-            Remove-Item -Path $path -Force
-            Write-Host "Removed: $path" -ForegroundColor DarkYellow
-        }
-    }
-    Write-Host "Clean complete." -ForegroundColor Green
-    exit 0
-}
-
 # Build flags
 $buildFlags = @("-o=$OutputPath")
 
@@ -80,13 +59,7 @@ if (-not $version) {
     $version = Get-Date -Format "yyMMddHHmm"
 }
 $ldflags = "-X main.version=$version"
-if ($Release) {
-    $ldflags += " -s -w"
-    Write-Host "Building release binary (stripped)..." -ForegroundColor Yellow
-}
-else {
-    Write-Host "Building debug binary..." -ForegroundColor Yellow
-}
+Write-Host "Building binary..." -ForegroundColor Yellow
 $buildFlags += "-ldflags=$ldflags"
 
 # Build

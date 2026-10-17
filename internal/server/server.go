@@ -351,6 +351,7 @@ func sourceBuildPlanForOS(goos string, paths llamaPaths) (sourceBuildPlan, error
 			"-B", paths.buildDir,
 			"-DCMAKE_BUILD_TYPE=Release",
 			"-DLLAMA_BUILD_SERVER=ON",
+			"-DLLAMA_OPENSSL=ON",
 			"-DCMAKE_RUNTIME_OUTPUT_DIRECTORY=" + paths.binDir,
 			"-DCMAKE_RUNTIME_OUTPUT_DIRECTORY_RELEASE=" + paths.binDir,
 			backendFlag,
@@ -365,6 +366,32 @@ func sourceBuildPlanForOS(goos string, paths llamaPaths) (sourceBuildPlan, error
 }
 
 type commandRunner func(name string, args ...string) error
+
+const opensslCheckCMakeLists = `cmake_minimum_required(VERSION 3.14)
+project(llamactl_openssl_check NONE)
+find_package(OpenSSL 3.0 QUIET COMPONENTS SSL)
+if(NOT OpenSSL_FOUND)
+    message(FATAL_ERROR "OpenSSL 3.0+ development files not found")
+endif()
+`
+
+func checkOpenSSLDevelopmentFiles(runner commandRunner) error {
+	dir, err := os.MkdirTemp("", "llamactl-openssl-check-")
+	if err != nil {
+		return fmt.Errorf("prepare OpenSSL check: %w", err)
+	}
+	defer os.RemoveAll(dir)
+
+	projectPath := filepath.Join(dir, "CMakeLists.txt")
+	if err := os.WriteFile(projectPath, []byte(opensslCheckCMakeLists), 0600); err != nil {
+		return fmt.Errorf("write OpenSSL check project: %w", err)
+	}
+
+	if err := runCommand(runner, "cmake", "-S", dir, "-B", filepath.Join(dir, "build")); err != nil {
+		return fmt.Errorf("OpenSSL 3.0 or newer development files are required for llama.cpp HTTPS support; install them or make them discoverable to CMake: %w", err)
+	}
+	return nil
+}
 
 func executeCommand(name string, args ...string) error {
 	cmd := exec.Command(name, args...)
@@ -413,6 +440,9 @@ func installLlamaCPP(paths llamaPaths, goos string, runner commandRunner) error 
 	if _, err := sourceBuildPlanForOS(goos, paths); err != nil {
 		return err
 	}
+	if err := checkOpenSSLDevelopmentFiles(runner); err != nil {
+		return err
+	}
 	if err := os.MkdirAll(paths.workspaceDir, 0755); err != nil {
 		return fmt.Errorf("create workspace directory %s: %w", paths.workspaceDir, err)
 	}
@@ -456,6 +486,9 @@ func updateLlamaCPP(paths llamaPaths, goos string, runner commandRunner) error {
 	}
 	if err := validateServerBinary(paths.serverBinary); err != nil {
 		return fmt.Errorf("llama-server is not installed at %s; run 'llamactl install': %w", paths.serverBinary, err)
+	}
+	if err := checkOpenSSLDevelopmentFiles(runner); err != nil {
+		return err
 	}
 
 	fmt.Printf("%sUpdating llama.cpp on %s...%s\n", ColorBlue, llamaCppBranch, ColorReset)

@@ -40,7 +40,7 @@ Run `llamactl --help` for the full option list.
 
 `llamactl install` clones llama.cpp to `~/workspace/llama.cpp` and builds its managed `llama-server`. `llamactl update` requires that managed server to exist, fast-forwards the checkout's `master` branch, and rebuilds it. Server launches use this managed binary; a system-wide `llama-server` installation is not required.
 
-The build enables Metal on macOS and CUDA on Windows and Linux. Install Git, CMake, and the platform's C/C++ build tools first. Windows and Linux also require the CUDA toolkit; macOS requires the Xcode command-line tools.
+The build enables Metal on macOS and CUDA on Windows and Linux. Install Git, CMake, and the platform's C/C++ build tools first. Windows and Linux also require the CUDA toolkit; macOS requires the Xcode command-line tools. OpenSSL 3.0+ development files are required for Hugging Face HTTPS access; `install` and `update` check that CMake can find them before changing the llama.cpp checkout. If OpenSSL is installed outside the default search paths, set `CMAKE_PREFIX_PATH` for the command.
 
 ### Background mode
 

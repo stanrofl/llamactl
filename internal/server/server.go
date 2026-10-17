@@ -48,6 +48,7 @@ const pidFileName = "llama-server.pid"
 const logFileName = "llama-server.log"
 
 const llamaCppRepositoryURL = "https://github.com/ggerganov/llama.cpp.git"
+const llamaCppBranch = "master"
 
 // ModelConfig holds the configuration for a model type
 type ModelConfig struct {
@@ -418,7 +419,7 @@ func installLlamaCPP(paths llamaPaths, goos string, runner commandRunner) error 
 
 	if _, err := os.Stat(paths.repoDir); errors.Is(err, os.ErrNotExist) {
 		fmt.Printf("%sCloning llama.cpp into %s...%s\n", ColorBlue, paths.repoDir, ColorReset)
-		if err := runCommand(runner, "git", "clone", "--branch", "main", "--single-branch", llamaCppRepositoryURL, paths.repoDir); err != nil {
+		if err := runCommand(runner, "git", "clone", "--branch", llamaCppBranch, "--single-branch", llamaCppRepositoryURL, paths.repoDir); err != nil {
 			return fmt.Errorf("clone llama.cpp: %w", err)
 		}
 	} else if err != nil {
@@ -427,8 +428,8 @@ func installLlamaCPP(paths llamaPaths, goos string, runner commandRunner) error 
 	if err := validateLlamaCheckout(paths.repoDir); err != nil {
 		return err
 	}
-	if err := runCommand(runner, "git", "-C", paths.repoDir, "switch", "main"); err != nil {
-		return fmt.Errorf("switch llama.cpp to main: %w", err)
+	if err := runCommand(runner, "git", "-C", paths.repoDir, "switch", llamaCppBranch); err != nil {
+		return fmt.Errorf("switch llama.cpp to %s: %w", llamaCppBranch, err)
 	}
 	if err := buildLlamaServer(paths, goos, runner); err != nil {
 		return err
@@ -437,7 +438,7 @@ func installLlamaCPP(paths llamaPaths, goos string, runner commandRunner) error 
 	return nil
 }
 
-// Update fast-forwards the managed main branch and rebuilds llama-server.
+// Update fast-forwards the managed master branch and rebuilds llama-server.
 func Update() error {
 	paths, err := currentLlamaPaths()
 	if err != nil {
@@ -457,12 +458,12 @@ func updateLlamaCPP(paths llamaPaths, goos string, runner commandRunner) error {
 		return fmt.Errorf("llama-server is not installed at %s; run 'llamactl install': %w", paths.serverBinary, err)
 	}
 
-	fmt.Printf("%sUpdating llama.cpp on main...%s\n", ColorBlue, ColorReset)
-	if err := runCommand(runner, "git", "-C", paths.repoDir, "switch", "main"); err != nil {
-		return fmt.Errorf("switch llama.cpp to main: %w", err)
+	fmt.Printf("%sUpdating llama.cpp on %s...%s\n", ColorBlue, llamaCppBranch, ColorReset)
+	if err := runCommand(runner, "git", "-C", paths.repoDir, "switch", llamaCppBranch); err != nil {
+		return fmt.Errorf("switch llama.cpp to %s: %w", llamaCppBranch, err)
 	}
-	if err := runCommand(runner, "git", "-C", paths.repoDir, "pull", "--ff-only", "origin", "main"); err != nil {
-		return fmt.Errorf("pull llama.cpp main: %w", err)
+	if err := runCommand(runner, "git", "-C", paths.repoDir, "pull", "--ff-only", "origin", llamaCppBranch); err != nil {
+		return fmt.Errorf("pull llama.cpp %s: %w", llamaCppBranch, err)
 	}
 	if err := buildLlamaServer(paths, goos, runner); err != nil {
 		return err

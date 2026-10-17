@@ -126,8 +126,8 @@ func TestInstallLlamaCPPClonesAndBuilds(t *testing.T) {
 		t.Fatal(err)
 	}
 	want := []commandInvocation{
-		{name: "git", args: []string{"clone", "--branch", "main", "--single-branch", llamaCppRepositoryURL, paths.repoDir}},
-		{name: "git", args: []string{"-C", paths.repoDir, "switch", "main"}},
+		{name: "git", args: []string{"clone", "--branch", "master", "--single-branch", llamaCppRepositoryURL, paths.repoDir}},
+		{name: "git", args: []string{"-C", paths.repoDir, "switch", "master"}},
 		{name: "cmake", args: plan.configureArgs},
 		{name: "cmake", args: plan.buildArgs},
 	}
@@ -136,7 +136,7 @@ func TestInstallLlamaCPPClonesAndBuilds(t *testing.T) {
 	}
 }
 
-func TestUpdateLlamaCPPPullsMainAndRebuilds(t *testing.T) {
+func TestUpdateLlamaCPPPullsMasterAndRebuilds(t *testing.T) {
 	paths := llamaPathsForHome(t.TempDir(), "darwin")
 	if err := os.MkdirAll(filepath.Join(paths.repoDir, ".git"), 0755); err != nil {
 		t.Fatal(err)
@@ -160,8 +160,8 @@ func TestUpdateLlamaCPPPullsMainAndRebuilds(t *testing.T) {
 		t.Fatal(err)
 	}
 	want := []commandInvocation{
-		{name: "git", args: []string{"-C", paths.repoDir, "switch", "main"}},
-		{name: "git", args: []string{"-C", paths.repoDir, "pull", "--ff-only", "origin", "main"}},
+		{name: "git", args: []string{"-C", paths.repoDir, "switch", "master"}},
+		{name: "git", args: []string{"-C", paths.repoDir, "pull", "--ff-only", "origin", "master"}},
 		{name: "cmake", args: plan.configureArgs},
 		{name: "cmake", args: plan.buildArgs},
 	}

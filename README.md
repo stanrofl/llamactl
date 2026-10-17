@@ -38,7 +38,7 @@ Run `llamactl --help` for the full option list.
 
 ### llama.cpp installation
 
-`llamactl install` clones llama.cpp to `~/workspace/llama.cpp` and builds its managed `llama-server`. `llamactl update` requires that managed server to exist, fast-forwards the checkout's `main` branch, and rebuilds it. Server launches use this managed binary; a system-wide `llama-server` installation is not required.
+`llamactl install` clones llama.cpp to `~/workspace/llama.cpp` and builds its managed `llama-server`. `llamactl update` requires that managed server to exist, fast-forwards the checkout's `master` branch, and rebuilds it. Server launches use this managed binary; a system-wide `llama-server` installation is not required.
 
 The build enables Metal on macOS and CUDA on Windows and Linux. Install Git, CMake, and the platform's C/C++ build tools first. Windows and Linux also require the CUDA toolkit; macOS requires the Xcode command-line tools.
 

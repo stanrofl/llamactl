@@ -87,6 +87,9 @@ func TestSourceBuildPlanForOS(t *testing.T) {
 			if !foundBackend {
 				t.Fatalf("configure args %v do not include %s", plan.configureArgs, test.backendFlag)
 			}
+			if !hasArg(plan.configureArgs, "-DLLAMA_OPENSSL=ON") {
+				t.Fatalf("configure args %v do not enable OpenSSL", plan.configureArgs)
+			}
 			if !reflect.DeepEqual(plan.buildArgs, []string{"--build", paths.buildDir, "--config", "Release", "--target", "llama-server", "--parallel"}) {
 				t.Fatalf("unexpected build args: %v", plan.buildArgs)
 			}
@@ -100,6 +103,13 @@ func TestSourceBuildPlanForOS(t *testing.T) {
 type commandInvocation struct {
 	name string
 	args []string
+}
+
+func assertOpenSSLProbe(t *testing.T, command commandInvocation) {
+	t.Helper()
+	if command.name != "cmake" || len(command.args) != 4 || command.args[0] != "-S" || command.args[2] != "-B" || filepath.Dir(command.args[3]) != command.args[1] {
+		t.Fatalf("unexpected OpenSSL check command: %#v", command)
+	}
 }
 
 func TestInstallLlamaCPPClonesAndBuilds(t *testing.T) {
@@ -131,8 +141,12 @@ func TestInstallLlamaCPPClonesAndBuilds(t *testing.T) {
 		{name: "cmake", args: plan.configureArgs},
 		{name: "cmake", args: plan.buildArgs},
 	}
-	if !reflect.DeepEqual(commands, want) {
-		t.Fatalf("commands = %#v, want %#v", commands, want)
+	if len(commands) != len(want)+1 {
+		t.Fatalf("commands = %#v, want OpenSSL check followed by %#v", commands, want)
+	}
+	assertOpenSSLProbe(t, commands[0])
+	if !reflect.DeepEqual(commands[1:], want) {
+		t.Fatalf("commands after OpenSSL check = %#v, want %#v", commands[1:], want)
 	}
 }
 
@@ -165,8 +179,61 @@ func TestUpdateLlamaCPPPullsMasterAndRebuilds(t *testing.T) {
 		{name: "cmake", args: plan.configureArgs},
 		{name: "cmake", args: plan.buildArgs},
 	}
-	if !reflect.DeepEqual(commands, want) {
-		t.Fatalf("commands = %#v, want %#v", commands, want)
+	if len(commands) != len(want)+1 {
+		t.Fatalf("commands = %#v, want OpenSSL check followed by %#v", commands, want)
+	}
+	assertOpenSSLProbe(t, commands[0])
+	if !reflect.DeepEqual(commands[1:], want) {
+		t.Fatalf("commands after OpenSSL check = %#v, want %#v", commands[1:], want)
+	}
+}
+
+func TestInstallAndUpdateCheckOpenSSLBeforeGit(t *testing.T) {
+	tests := []struct {
+		name    string
+		prepare func(*testing.T, llamaPaths)
+		run     func(llamaPaths, string, commandRunner) error
+	}{
+		{name: "install", run: installLlamaCPP},
+		{
+			name: "update",
+			prepare: func(t *testing.T, paths llamaPaths) {
+				t.Helper()
+				if err := os.MkdirAll(filepath.Join(paths.repoDir, ".git"), 0755); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.MkdirAll(paths.binDir, 0755); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(paths.serverBinary, []byte("binary"), 0755); err != nil {
+					t.Fatal(err)
+				}
+			},
+			run: updateLlamaCPP,
+		},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			paths := llamaPathsForHome(t.TempDir(), "linux")
+			if test.prepare != nil {
+				test.prepare(t, paths)
+			}
+			var commands []commandInvocation
+			runner := func(name string, args ...string) error {
+				commands = append(commands, commandInvocation{name: name, args: append([]string(nil), args...)})
+				return errors.New("OpenSSL unavailable")
+			}
+
+			err := test.run(paths, "linux", runner)
+			if err == nil || !strings.Contains(err.Error(), "OpenSSL 3.0 or newer development files are required") {
+				t.Fatalf("expected missing OpenSSL error, got %v", err)
+			}
+			if len(commands) != 1 {
+				t.Fatalf("expected only the OpenSSL check before failure, got %#v", commands)
+			}
+			assertOpenSSLProbe(t, commands[0])
+		})
 	}
 }
 

@@ -17,6 +17,7 @@ Thumbs.db
 # Distribution / Packaging
 dist/
 build/
+/CMakeFiles/
 *.egg-info/
 
 # Artifacts

@@ -48,7 +48,7 @@ llamactl update
 ```sh
 llamactl <profile> [options]
 llamactl --model <org/model[:quant]> [options]
-llamactl stop
+llamactl stop [--port <number>]
 llamactl install
 llamactl update
 ```
@@ -74,29 +74,67 @@ llamactl general
 # Start a specific profile on a custom port
 llamactl creative --port 9000
 
+# Both instances can run at the same time; stop only the one on port 9000
+llamactl stop --port 9000
+
 # Run in the foreground with console output
 llamactl thinking --verbose
 
 # Launch a custom Hugging Face model with generic server defaults
 llamactl --model unsloth/gemma-4-26B-A4B-it-qat-GGUF:UD-Q4_K_XL --ctx 32768 --temp 0.7
 
-# Stop the running background server
+# Stop the background server on the default port (8888)
 llamactl stop
 ```
 
 Options can appear before or after the profile name, and `--flag=value` syntax is supported. A profile name cannot be combined with `--model`.
+
+### Multiple instances
+
+Each background instance is managed by its port. Start multiple instances on
+different ports, subject to available GPU and system memory. Starting another
+managed instance on an occupied port fails without changing its state or log.
+All instances continue to listen on `0.0.0.0` for network-wide access.
+
+Use `llamactl stop --port 9000` (or `llamactl --port 9000 stop`) to stop only that
+instance. Bare `llamactl stop` always targets port `8888`; it does not select an
+arbitrary instance or stop every instance. Only `--port` is accepted with `stop`.
+Foreground instances started with `--verbose` remain terminal-managed and
+should be stopped from their terminal.
+
+Background state and logs are stored separately for each port:
+
+- `~/.llamactl/llama-server-<port>.json`: process identity and lifecycle state.
+- `~/.llamactl/llama-server-<port>.log`: server output.
+- `~/.llamactl/state.lock`: shared metadata lock; do not delete this file while
+  commands are running.
+
+Logs are retained after stopping and truncated when a new instance starts on
+the same port. State changes are protected by a cross-process lock. New
+instances record their executable and process creation identity so stale PID
+files do not identify an unrelated process merely because its name matches.
+Inspection errors and corrupt or conflicting state are reported rather than
+silently discarded.
+
+Instances started by older versions using `~/.llamactl/llama-server.pid` remain
+stoppable by their recorded port. Their shared `llama-server.log` is preserved.
+Stopping a legacy instance prints a warning: its original creation identity was
+not recorded, so it cannot receive the same PID-reuse verification as a new
+instance. A stop in progress may upgrade the legacy record's representation
+while retaining its weaker-verification marker. Use the new version for all
+start/stop commands; do not mix old and new versions concurrently.
 
 ### Options
 
 | Option | Description |
 | :--- | :--- |
 | `--model <name>` | Hugging Face model (`org/repo` or `org/repo:quant`) using generic server defaults |
-| `--port <number>` | Server port (default: `8888`, listens on `0.0.0.0`) |
+| `--port <number>` | Port to start or stop (default: `8888`, servers listen on `0.0.0.0`) |
 | `--ctx <number>` | Override context size |
 | `--temp <number>` | Override sampling temperature |
 | `--template <path>` | Path to a custom Jinja chat template file |
 | `--multimodal` | Enable multimodal projection (`mmproj` is disabled by default) |
 | `--disable-reasoning` | Disable model reasoning (`--reasoning off`) |
-| `--verbose` | Run in the foreground with console output instead of background mode (logs to `~/.llamactl/llama-server.log` in background mode) |
+| `--verbose` | Run in the foreground with console output instead of background mode (background logs: `~/.llamactl/llama-server-<port>.log`) |
 | `--help`, `-h` | Show help |
 | `--version` | Show version information |

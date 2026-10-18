@@ -505,40 +505,6 @@ func useTempHome(t *testing.T) string {
 	return home
 }
 
-func TestReservePIDFileReplacesStaleState(t *testing.T) {
-	path := filepath.Join(t.TempDir(), pidFileName)
-	// The current test process is not llama-server, so its PID counts as stale state.
-	if err := os.WriteFile(path, []byte(strconv.Itoa(os.Getpid())+"\n8888"), 0600); err != nil {
-		t.Fatal(err)
-	}
-
-	if err := reservePIDFile(path); err != nil {
-		t.Fatalf("expected stale PID file to be replaced: %v", err)
-	}
-	data, err := os.ReadFile(path)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(data) != 0 {
-		t.Fatalf("expected freshly reserved PID file to be empty, got %q", data)
-	}
-}
-
-func TestWritePIDFileRoundTrip(t *testing.T) {
-	path := filepath.Join(t.TempDir(), pidFileName)
-	if err := writePIDFile(path, 4242, 9001); err != nil {
-		t.Fatal(err)
-	}
-	data, err := os.ReadFile(path)
-	if err != nil {
-		t.Fatal(err)
-	}
-	pid, port, err := parsePIDFile(data)
-	if err != nil || pid != 4242 || port != 9001 {
-		t.Fatalf("unexpected round trip result pid=%d port=%d err=%v", pid, port, err)
-	}
-}
-
 func TestStopRemovesStalePIDFile(t *testing.T) {
 	home := useTempHome(t)
 	dir := filepath.Join(home, ".llamactl")
@@ -546,11 +512,11 @@ func TestStopRemovesStalePIDFile(t *testing.T) {
 		t.Fatal(err)
 	}
 	path := filepath.Join(dir, pidFileName)
-	if err := writePIDFile(path, os.Getpid(), 8888); err != nil {
+	if err := os.WriteFile(path, []byte(strconv.Itoa(os.Getpid())+"\n8888"), 0600); err != nil {
 		t.Fatal(err)
 	}
 
-	if err := Stop(); err == nil {
+	if err := Stop(8888); err == nil {
 		t.Fatal("expected Stop to report a stale PID")
 	}
 	if _, err := os.Stat(path); !errors.Is(err, os.ErrNotExist) {
@@ -560,7 +526,7 @@ func TestStopRemovesStalePIDFile(t *testing.T) {
 
 func TestStopWithoutStateReportsMissingInstance(t *testing.T) {
 	useTempHome(t)
-	if err := Stop(); err == nil {
+	if err := Stop(8888); err == nil {
 		t.Fatal("expected Stop to fail when no PID file exists")
 	}
 }

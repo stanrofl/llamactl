@@ -1,0 +1,557 @@
+package server
+
+import (
+	"bytes"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"os"
+	"os/exec"
+	"os/signal"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"syscall"
+	"testing"
+	"time"
+)
+
+func helperArgs(mode string, port int, marker string) []string {
+	return []string{"-test.run=^TestLifecycleHelperProcess$", "--", mode, strconv.Itoa(port), marker}
+}
+
+func TestLifecycleHelperProcess(t *testing.T) {
+	var args []string
+	for index, arg := range os.Args {
+		if arg == "--" {
+			args = os.Args[index+1:]
+			break
+		}
+	}
+	if len(args) == 0 {
+		return
+	}
+	if len(args) != 3 {
+		os.Exit(2)
+	}
+	port, err := strconv.Atoi(args[1])
+	if err != nil {
+		os.Exit(2)
+	}
+	switch args[0] {
+	case "server", "loading", "resist":
+		if args[0] == "resist" {
+			signal.Ignore(syscall.SIGTERM)
+		}
+		listener, err := net.Listen("tcp4", fmt.Sprintf("127.0.0.1:%d", port))
+		if err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
+		}
+		fmt.Println(args[2])
+		handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path != "/health" {
+				http.NotFound(w, r)
+			} else if args[0] == "loading" {
+				w.WriteHeader(http.StatusServiceUnavailable)
+			} else {
+				w.WriteHeader(http.StatusOK)
+			}
+		})
+		if err := http.Serve(listener, handler); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
+		}
+	case "launch":
+		binary, err := os.Executable()
+		if err != nil {
+			os.Exit(1)
+		}
+		launch, err := startBackground(binary, helperArgs("server", port, args[2]), port)
+		if err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
+		}
+		if err := json.NewEncoder(os.Stdout).Encode(launch.state); err != nil {
+			os.Exit(1)
+		}
+		ready, err := waitUntilReady(clientURL(port), launch.exited, 10*time.Second)
+		if err != nil || !ready {
+			fmt.Fprintf(os.Stderr, "startup failed: ready=%t err=%v\n", ready, err)
+			os.Exit(1)
+		}
+		os.Exit(0)
+	case "stop":
+		if err := Stop(port); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
+		}
+		os.Exit(0)
+	case "exit":
+		fmt.Println("early exit diagnostic")
+		os.Exit(12)
+	default:
+		os.Exit(2)
+	}
+}
+
+func freeTestPort(t *testing.T) int {
+	t.Helper()
+	listener, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	port := listener.Addr().(*net.TCPAddr).Port
+	if err := listener.Close(); err != nil {
+		t.Fatal(err)
+	}
+	return port
+}
+
+func testBinary(t *testing.T) string {
+	t.Helper()
+	binary, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	return binary
+}
+
+func registerProcessCleanup(t *testing.T, state instanceState) {
+	t.Helper()
+	t.Cleanup(func() {
+		if err := terminateProcess(state.PID, state.Identity, true); err != nil && !errors.Is(err, errProcessNotFound) {
+			t.Errorf("clean up helper PID %d: %v", state.PID, err)
+		}
+		if gone, err := waitForInstanceExit(state, 5*time.Second); err != nil || !gone {
+			t.Errorf("helper PID %d still running: gone=%t err=%v", state.PID, gone, err)
+		}
+	})
+}
+
+func startTestServer(t *testing.T, binary, mode string, port int, marker string) backgroundLaunch {
+	t.Helper()
+	launch, err := startBackground(binary, helperArgs(mode, port, marker), port)
+	if err != nil {
+		t.Fatal(err)
+	}
+	registerProcessCleanup(t, launch.state)
+	if mode == "server" {
+		ready, err := waitUntilReady(clientURL(port), launch.exited, 10*time.Second)
+		if err != nil || !ready {
+			t.Fatalf("helper did not start: ready=%t err=%v\n%s", ready, err, tailFile(launch.logPath, 20))
+		}
+	}
+	return launch
+}
+
+func readTestInstance(t *testing.T, port int) *instanceRef {
+	t.Helper()
+	var ref *instanceRef
+	if err := withStateLock(func(dir string) (err error) {
+		ref, err = findInstance(dir, port)
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	return ref
+}
+
+func TestBackgroundInstancesHaveIndependentStateAndLogs(t *testing.T) {
+	useTempHome(t)
+	firstPort := freeTestPort(t)
+	first := startTestServer(t, testBinary(t), "server", firstPort, "first-instance")
+	secondPort := freeTestPort(t)
+	second := startTestServer(t, testBinary(t), "server", secondPort, "second-instance")
+	if first.path == second.path || first.logPath == second.logPath {
+		t.Fatal("instances share state or log paths")
+	}
+	for _, launch := range []backgroundLaunch{first, second} {
+		if got := readTestInstance(t, launch.state.Port); got == nil || got.state.Token != launch.state.Token {
+			t.Fatalf("missing independent state for port %d: %+v", launch.state.Port, got)
+		}
+	}
+	if got := tailFile(first.logPath, 20); !strings.Contains(got, "first-instance") || strings.Contains(got, "second-instance") {
+		t.Fatalf("first log is not isolated: %q", got)
+	}
+	if got := tailFile(second.logPath, 20); !strings.Contains(got, "second-instance") || strings.Contains(got, "first-instance") {
+		t.Fatalf("second log is not isolated: %q", got)
+	}
+	if err := Stop(firstPort); err != nil {
+		t.Fatal(err)
+	}
+	if ref := readTestInstance(t, firstPort); ref != nil {
+		t.Fatal("stopped instance retained state")
+	}
+	if _, err := matchingProcess(second.state); err != nil {
+		t.Fatalf("stopping first instance affected second: %v", err)
+	}
+	if err := Stop(freeTestPort(t)); err == nil {
+		t.Fatal("stop for an unmanaged port should fail")
+	}
+	if _, err := matchingProcess(second.state); err != nil {
+		t.Fatalf("missing-port stop affected second instance: %v", err)
+	}
+	if err := Stop(secondPort); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(first.logPath); err != nil {
+		t.Fatalf("stop should preserve logs: %v", err)
+	}
+}
+
+func TestConcurrentBackgroundLaunchesAcrossProcesses(t *testing.T) {
+	for _, samePort := range []bool{false, true} {
+		t.Run(fmt.Sprintf("same-port=%t", samePort), func(t *testing.T) {
+			useTempHome(t)
+			firstPort := freeTestPort(t)
+			secondPort := firstPort
+			if !samePort {
+				for secondPort == firstPort {
+					secondPort = freeTestPort(t)
+				}
+			}
+			ports := []int{firstPort, secondPort}
+			markers := []string{"alpha", "beta"}
+			commands := make([]*exec.Cmd, 2)
+			stdout := make([]bytes.Buffer, 2)
+			stderr := make([]bytes.Buffer, 2)
+			for index := range commands {
+				command := exec.Command(testBinary(t), helperArgs("launch", ports[index], markers[index])...)
+				command.Stdout, command.Stderr = &stdout[index], &stderr[index]
+				if err := command.Start(); err != nil {
+					t.Fatal(err)
+				}
+				commands[index] = command
+				t.Cleanup(func() {
+					if command.ProcessState == nil {
+						if err := command.Process.Kill(); err != nil && !errors.Is(err, os.ErrProcessDone) {
+							t.Errorf("terminate launcher helper: %v", err)
+						}
+						_ = command.Wait()
+					}
+				})
+			}
+			var successes int
+			var winner int
+			for index, command := range commands {
+				err := command.Wait()
+				if stdout[index].Len() > 0 {
+					var state instanceState
+					if decodeErr := json.Unmarshal(stdout[index].Bytes(), &state); decodeErr != nil {
+						t.Fatalf("invalid helper state: %s: %v", stdout[index].String(), decodeErr)
+					}
+					registerProcessCleanup(t, state)
+				}
+				if err == nil {
+					successes++
+					winner = index
+				} else if !samePort || !strings.Contains(stderr[index].String(), "already running") {
+					t.Fatalf("unexpected helper failure: %v\n%s", err, stderr[index].String())
+				}
+			}
+			wantSuccesses := 2
+			if samePort {
+				wantSuccesses = 1
+			}
+			if successes != wantSuccesses {
+				t.Fatalf("got %d successful launches, want %d", successes, wantSuccesses)
+			}
+			if samePort {
+				ref := readTestInstance(t, firstPort)
+				if ref == nil {
+					t.Fatal("winner is untracked")
+				}
+				_, logPath := instancePaths(filepath.Dir(ref.path), firstPort)
+				if got := tailFile(logPath, 20); !strings.Contains(got, markers[winner]) || strings.Contains(got, markers[1-winner]) {
+					t.Fatalf("loser truncated or mixed winner's log: %q", got)
+				}
+				if err := Stop(firstPort); err != nil {
+					t.Fatal(err)
+				}
+			} else {
+				for _, port := range ports {
+					if ref := readTestInstance(t, port); ref == nil {
+						t.Fatalf("port %d is untracked", port)
+					}
+					if err := Stop(port); err != nil {
+						t.Fatal(err)
+					}
+				}
+			}
+		})
+	}
+}
+
+func TestStopDuringStartupAndOldWaiterCannotRemoveReplacement(t *testing.T) {
+	useTempHome(t)
+	port := freeTestPort(t)
+	first := startTestServer(t, testBinary(t), "loading", port, "loading")
+	if err := Stop(port); err != nil {
+		t.Fatal(err)
+	}
+	if ready, err := waitUntilReady(clientURL(port), first.exited, 5*time.Second); err == nil || ready {
+		t.Fatalf("startup waiter should observe the stopped child: ready=%t err=%v", ready, err)
+	}
+	replacement := startTestServer(t, testBinary(t), "server", port, "replacement")
+	if err := cleanupInstance(first.ref()); err != nil {
+		t.Fatal(err)
+	}
+	if ref := readTestInstance(t, port); ref == nil || ref.state.Token != replacement.state.Token {
+		t.Fatal("old waiter deleted replacement state")
+	}
+	if err := verifyLaunch(first.ref()); err == nil {
+		t.Fatal("old launch should not report the replacement as ready")
+	}
+	if err := Stop(port); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestStopIdentityMismatchDoesNotSignalReplacement(t *testing.T) {
+	useTempHome(t)
+	port := freeTestPort(t)
+	launch := startTestServer(t, testBinary(t), "server", port, "keep-alive")
+	stale := launch.ref()
+	stale.state.Identity.Started += "-different"
+	if err := withStateLock(func(string) error { return saveState(stale) }); err != nil {
+		t.Fatal(err)
+	}
+	if err := Stop(port); err == nil {
+		t.Fatal("stale identity should report a missing managed process")
+	}
+	if _, err := matchingProcess(launch.state); err != nil {
+		t.Fatalf("identity mismatch signaled replacement: %v", err)
+	}
+	if ref := readTestInstance(t, port); ref != nil {
+		t.Fatal("confirmed stale state should be removed")
+	}
+}
+
+func TestFailedBackgroundLaunchAndEarlyExitPreserveDiagnostics(t *testing.T) {
+	useTempHome(t)
+	port := freeTestPort(t)
+	if _, err := startBackground(filepath.Join(t.TempDir(), "missing"), nil, port); err == nil {
+		t.Fatal("missing executable should fail")
+	}
+	if ref := readTestInstance(t, port); ref != nil {
+		t.Fatal("failed spawn left state")
+	}
+	err := launchBackground(testBinary(t), helperArgs("exit", port, ""), "test", 0, port)
+	if err == nil || !strings.Contains(err.Error(), "early exit diagnostic") {
+		t.Fatalf("expected early-exit log diagnostic, got %v", err)
+	}
+	if ref := readTestInstance(t, port); ref != nil {
+		t.Fatal("early exit left state")
+	}
+}
+
+func TestLegacyInstanceIsPortMatchedAndLogsArePreserved(t *testing.T) {
+	for _, legacyPort := range []int{8888, freeTestPort(t)} {
+		t.Run(strconv.Itoa(legacyPort), func(t *testing.T) {
+			home := useTempHome(t)
+			binary := filepath.Join(t.TempDir(), "llama-server")
+			if os.PathSeparator == '\\' {
+				binary += ".exe"
+			}
+			source, err := os.Open(testBinary(t))
+			if err != nil {
+				t.Fatal(err)
+			}
+			target, err := os.OpenFile(binary, os.O_CREATE|os.O_WRONLY|os.O_EXCL, 0700)
+			if err != nil {
+				source.Close()
+				t.Fatal(err)
+			}
+			_, copyErr := io.Copy(target, source)
+			if err := errors.Join(copyErr, source.Close(), target.Close()); err != nil {
+				t.Fatal(err)
+			}
+			// An unused legacy port avoids depending on port 8888 being free on
+			// a shared host; legacy routing uses the stored port, not a listener.
+			actualPort := freeTestPort(t)
+			cmd := exec.Command(binary, helperArgs("server", actualPort, "legacy")...)
+			if err := cmd.Start(); err != nil {
+				t.Fatal(err)
+			}
+			go func() { _ = cmd.Wait() }()
+			identity, err := inspectProcess(cmd.Process.Pid)
+			if err != nil {
+				t.Fatal(err)
+			}
+			legacyState := instanceState{Version: 1, PID: cmd.Process.Pid, Identity: identity}
+			registerProcessCleanup(t, legacyState)
+			dir := filepath.Join(home, ".llamactl")
+			if err := os.MkdirAll(dir, 0700); err != nil {
+				t.Fatal(err)
+			}
+			legacyPath := filepath.Join(dir, pidFileName)
+			if err := os.WriteFile(legacyPath, []byte(fmt.Sprintf("%d\n%d", cmd.Process.Pid, legacyPort)), 0600); err != nil {
+				t.Fatal(err)
+			}
+			logPath := filepath.Join(dir, logFileName)
+			if err := os.WriteFile(logPath, []byte("preserve legacy log"), 0600); err != nil {
+				t.Fatal(err)
+			}
+			otherPort := freeTestPort(t)
+			for otherPort == legacyPort || otherPort == actualPort {
+				otherPort = freeTestPort(t)
+			}
+			modern := startTestServer(t, testBinary(t), "server", otherPort, "modern")
+			wrongPort := freeTestPort(t)
+			for wrongPort == legacyPort || wrongPort == otherPort {
+				wrongPort = freeTestPort(t)
+			}
+			if err := Stop(wrongPort); err == nil {
+				t.Fatal("wrong-port stop should not select legacy instance")
+			}
+			if _, err := matchingProcess(legacyState); err != nil {
+				t.Fatalf("wrong-port stop affected legacy instance: %v", err)
+			}
+			stop := exec.Command(testBinary(t), helperArgs("stop", legacyPort, "")...)
+			output, err := stop.CombinedOutput()
+			if err != nil || !strings.Contains(string(output), "weaker PID-reuse verification") {
+				t.Fatalf("legacy stop should warn and succeed: %v\n%s", err, output)
+			}
+			if _, err := os.Stat(legacyPath); !errors.Is(err, os.ErrNotExist) {
+				t.Fatalf("legacy state not removed: %v", err)
+			}
+			if got := tailFile(logPath, 20); got != "preserve legacy log" {
+				t.Fatalf("legacy log changed: %q", got)
+			}
+			if _, err := matchingProcess(modern.state); err != nil {
+				t.Fatalf("legacy stop affected modern instance: %v", err)
+			}
+			if err := Stop(otherPort); err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
+}
+
+func TestStoppingStateAndAbandonedStopRecovery(t *testing.T) {
+	useTempHome(t)
+	port := freeTestPort(t)
+	launch := startTestServer(t, testBinary(t), "server", port, "stopping")
+	ownerIdentity, err := inspectProcess(os.Getpid())
+	if err != nil {
+		t.Fatal(err)
+	}
+	ref := launch.ref()
+	ref.state.Status = "stopping"
+	ref.state.Stopper = &processOwner{PID: os.Getpid(), Identity: ownerIdentity}
+	if err := withStateLock(func(string) error { return saveState(ref) }); err != nil {
+		t.Fatal(err)
+	}
+	if err := Stop(port); err == nil || !strings.Contains(err.Error(), "already stopping") {
+		t.Fatalf("simultaneous stop must report in progress: %v", err)
+	}
+	ref.state.Stopper.Identity.Started += "-previous-process"
+	if err := withStateLock(func(string) error { return saveState(ref) }); err != nil {
+		t.Fatal(err)
+	}
+	if err := Stop(port); err != nil {
+		t.Fatalf("abandoned stop should be recoverable: %v", err)
+	}
+}
+
+func TestSimultaneousStopsAcrossProcesses(t *testing.T) {
+	useTempHome(t)
+	port := freeTestPort(t)
+	launch := startTestServer(t, testBinary(t), "server", port, "simultaneous-stop")
+	var commands [2]*exec.Cmd
+	var output [2]bytes.Buffer
+	for index := range commands {
+		command := exec.Command(testBinary(t), helperArgs("stop", port, "")...)
+		command.Stdout, command.Stderr = &output[index], &output[index]
+		if err := command.Start(); err != nil {
+			t.Fatal(err)
+		}
+		commands[index] = command
+	}
+	successes := 0
+	for index, command := range commands {
+		if err := command.Wait(); err == nil {
+			successes++
+		} else {
+			text := output[index].String()
+			if !strings.Contains(text, "already stopping") &&
+				!strings.Contains(text, "no running managed instance") &&
+				!strings.Contains(text, "no managed background instance") {
+				t.Fatalf("unexpected simultaneous stop failure: %v\n%s", err, text)
+			}
+		}
+	}
+	if successes != 1 {
+		t.Fatalf("expected exactly one completed stop, got %d", successes)
+	}
+	if _, err := matchingProcess(launch.state); !errors.Is(err, errProcessNotFound) {
+		t.Fatalf("instance survived simultaneous stops: %v", err)
+	}
+	if ref := readTestInstance(t, port); ref != nil {
+		t.Fatal("simultaneous stops left state")
+	}
+}
+
+func TestStaleStateRecoveryAndLogFailureIsolation(t *testing.T) {
+	useTempHome(t)
+	port := freeTestPort(t)
+	first := startTestServer(t, testBinary(t), "server", port, "old-log")
+	if err := terminateProcess(first.state.PID, first.state.Identity, true); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-first.exited:
+	case <-time.After(5 * time.Second):
+		t.Fatal("helper was not reaped")
+	}
+	if gone, err := waitForInstanceExit(first.state, 5*time.Second); err != nil || !gone {
+		t.Fatalf("helper did not exit: gone=%t err=%v", gone, err)
+	}
+	replacement := startTestServer(t, testBinary(t), "server", port, "new-log")
+	if replacement.state.Token == first.state.Token {
+		t.Fatal("replacement reused old launch identity")
+	}
+	if got := tailFile(replacement.logPath, 20); !strings.Contains(got, "new-log") || strings.Contains(got, "old-log") {
+		t.Fatalf("same-port restart did not truncate only its log: %q", got)
+	}
+	otherPort := freeTestPort(t)
+	dir := filepath.Dir(replacement.path)
+	otherPath, otherLog := instancePaths(dir, otherPort)
+	if err := os.Mkdir(otherLog, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := startBackground(testBinary(t), helperArgs("server", otherPort, "never-started"), otherPort); err == nil {
+		t.Fatal("log creation failure should fail launch")
+	}
+	if _, err := os.Stat(otherPath); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("log failure left state: %v", err)
+	}
+	if _, err := matchingProcess(replacement.state); err != nil {
+		t.Fatalf("another port's log failure affected running instance: %v", err)
+	}
+	if err := Stop(port); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestStopForcesTerminationWhenGracefulSignalIsIgnored(t *testing.T) {
+	useTempHome(t)
+	port := freeTestPort(t)
+	launch := startTestServer(t, testBinary(t), "resist", port, "ignore-graceful-stop")
+	if ready, err := waitUntilReady(clientURL(port), launch.exited, 10*time.Second); err != nil || !ready {
+		t.Fatalf("helper did not become ready: ready=%t err=%v", ready, err)
+	}
+	if err := Stop(port); err != nil {
+		t.Fatalf("forced termination failed: %v", err)
+	}
+	if _, err := matchingProcess(launch.state); !errors.Is(err, errProcessNotFound) {
+		t.Fatalf("helper survived forced termination: %v", err)
+	}
+	if ref := readTestInstance(t, port); ref != nil {
+		t.Fatal("forced termination left state")
+	}
+}

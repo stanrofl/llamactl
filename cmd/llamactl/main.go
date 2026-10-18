@@ -19,20 +19,20 @@ const defaultProfile = "general"
 
 func printUsage() {
 	fmt.Println(`Usage: llamactl [<type>] [options]
-    	llamactl stop
+	llamactl stop [--port <number>]
 	llamactl install
 	llamactl update
 
 Commands:
 	<type>    Start a preset model server (general, agentic, thinking, creative, rp)
-	stop      Terminate a running background server
+	stop      Terminate the background server on --port (default: 8888)
 	install   Clone and build llama.cpp from source
 	update    Update and rebuild the managed llama.cpp checkout
 
 Options:
 	--model <name>       Hugging Face model name using generic server defaults
 	--template <path>    Path to custom Jinja chat template
-	--port <number>      Port to run the server on (default: 8888)
+	--port <number>      Port to start or stop (default: 8888)
 	--ctx <number>       Context size to override the default
 	--temp <number>      Sampling temperature
 	--multimodal         Enable multimodal model support
@@ -64,13 +64,6 @@ func (o cliOptions) isSet(name string) bool {
 // parseArgs parses and validates the command line, accepting the profile before or after options.
 func parseArgs(args []string) (cliOptions, error) {
 	var opts cliOptions
-	if len(args) > 0 && args[0] == "stop" {
-		if len(args) > 1 {
-			return opts, errors.New("'stop' cannot be combined with other arguments")
-		}
-		opts.profile = "stop"
-		return opts, nil
-	}
 	if len(args) > 0 && args[0] == "install" {
 		if len(args) > 1 {
 			return opts, errors.New("'install' cannot be combined with other arguments")
@@ -110,9 +103,6 @@ func parseArgs(args []string) (cliOptions, error) {
 		if opts.profileGiven {
 			return opts, fmt.Errorf("unexpected argument '%s'", rest[0])
 		}
-		if rest[0] == "stop" {
-			return opts, errors.New("'stop' cannot be combined with other arguments")
-		}
 		if rest[0] == "install" {
 			return opts, errors.New("'install' cannot be combined with other arguments")
 		}
@@ -129,6 +119,17 @@ func parseArgs(args []string) (cliOptions, error) {
 	if !opts.profileGiven {
 		opts.profile = defaultProfile
 	}
+	if opts.port < 1 || opts.port > 65535 {
+		return opts, errors.New("--port must be between 1 and 65535")
+	}
+	if opts.profile == "stop" {
+		for name := range opts.explicit {
+			if name != "port" {
+				return opts, fmt.Errorf("'stop' cannot be combined with --%s", name)
+			}
+		}
+		return opts, nil
+	}
 	opts.model = strings.TrimSpace(opts.model)
 	if opts.isSet("model") && opts.model == "" {
 		return opts, errors.New("--model requires a name argument")
@@ -138,9 +139,6 @@ func parseArgs(args []string) (cliOptions, error) {
 	}
 	if !server.IsSupportedModelType(opts.profile) {
 		return opts, fmt.Errorf("invalid model type '%s'. Must be one of: %s", opts.profile, strings.Join(server.SupportedModelTypes(), ", "))
-	}
-	if opts.port < 1 || opts.port > 65535 {
-		return opts, errors.New("--port must be between 1 and 65535")
 	}
 	if opts.isSet("ctx") && opts.ctxSize < 1 {
 		return opts, errors.New("--ctx must be greater than zero")
@@ -196,7 +194,7 @@ func main() {
 	}
 
 	if opts.profile == "stop" {
-		if err := server.Stop(); err != nil {
+		if err := server.Stop(opts.port); err != nil {
 			fmt.Fprintf(os.Stderr, "Error: %v\n", err)
 			os.Exit(1)
 		}

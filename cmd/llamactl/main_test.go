@@ -87,10 +87,35 @@ func TestParseArgsRejectsExtraPositionalArguments(t *testing.T) {
 
 func TestParseArgsStopCommand(t *testing.T) {
 	opts, err := parseArgs([]string{"stop"})
-	if err != nil || opts.profile != "stop" {
+	if err != nil || opts.profile != "stop" || opts.port != 8888 {
 		t.Fatalf("expected standalone stop, got %+v, %v", opts, err)
 	}
-	for _, args := range [][]string{{"stop", "--port", "9000"}, {"--port", "9000", "stop"}} {
+	for _, args := range [][]string{
+		{"stop", "--port", "9000"},
+		{"--port", "9000", "stop"},
+		{"stop", "--port=9000"},
+		{"--port=9000", "stop"},
+	} {
+		opts, err := parseArgs(args)
+		if err != nil || opts.profile != "stop" || opts.port != 9000 {
+			t.Errorf("expected port-targeted stop for %v, got %+v, %v", args, opts, err)
+		}
+	}
+	for _, args := range [][]string{
+		{"stop", "--port", "0"},
+		{"stop", "--port", "65536"},
+		{"stop", "--port", "abc"},
+		{"stop", "--port"},
+		{"stop", "--verbose"},
+		{"stop", "--verbose=false"},
+		{"stop", "--ctx=4096"},
+		{"--temp=0.7", "stop"},
+		{"stop", "--model", "org/model"},
+		{"stop", "--template", "missing"},
+		{"stop", "--multimodal"},
+		{"stop", "--disable-reasoning"},
+		{"stop", "general"},
+	} {
 		if _, err := parseArgs(args); err == nil {
 			t.Errorf("expected stop combined with arguments %v to be rejected", args)
 		}

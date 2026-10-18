@@ -110,7 +110,7 @@ func TestCorruptAndConflictingStateIsNotDiscarded(t *testing.T) {
 		t.Fatal(err)
 	}
 	legacyPath := filepath.Join(dir, pidFileName)
-	if err := os.WriteFile(legacyPath, []byte(fmt.Sprintf("123\n%d", port)), 0600); err != nil {
+	if err := os.WriteFile(legacyPath, fmt.Appendf(nil, "123\n%d", port), 0600); err != nil {
 		t.Fatal(err)
 	}
 	if err := Stop(port); err == nil || !strings.Contains(err.Error(), "conflicting") {

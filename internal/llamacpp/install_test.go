@@ -1,0 +1,226 @@
+package llamacpp
+
+import (
+	"errors"
+	"os"
+	"path/filepath"
+	"reflect"
+	"strings"
+	"testing"
+)
+
+func TestLlamaPathsForHome(t *testing.T) {
+	paths := llamaPathsForHome("/home/user", "linux")
+	if paths.repoDir != filepath.Join("/home/user", "workspace", "llama.cpp") {
+		t.Fatalf("unexpected repo path: %s", paths.repoDir)
+	}
+	if paths.serverBinary != filepath.Join(paths.repoDir, "build", "bin", "llama-server") {
+		t.Fatalf("unexpected server path: %s", paths.serverBinary)
+	}
+	windowsPaths := llamaPathsForHome(`C:\Users\user`, "windows")
+	if filepath.Base(windowsPaths.serverBinary) != "llama-server.exe" {
+		t.Fatalf("unexpected Windows server name: %s", windowsPaths.serverBinary)
+	}
+}
+
+func TestSourceBuildPlanForOS(t *testing.T) {
+	tests := []struct {
+		goos        string
+		backendFlag string
+	}{
+		{goos: "darwin", backendFlag: "-DGGML_METAL=ON"},
+		{goos: "linux", backendFlag: "-DGGML_CUDA=ON"},
+		{goos: "windows", backendFlag: "-DGGML_CUDA=ON"},
+	}
+	for _, test := range tests {
+		t.Run(test.goos, func(t *testing.T) {
+			paths := llamaPathsForHome(t.TempDir(), test.goos)
+			plan, err := sourceBuildPlanForOS(test.goos, paths)
+			if err != nil {
+				t.Fatal(err)
+			}
+			foundBackend := false
+			for _, arg := range plan.configureArgs {
+				if arg == test.backendFlag {
+					foundBackend = true
+				}
+			}
+			if !foundBackend {
+				t.Fatalf("configure args %v do not include %s", plan.configureArgs, test.backendFlag)
+			}
+			if !hasArg(plan.configureArgs, "-DLLAMA_OPENSSL=ON") {
+				t.Fatalf("configure args %v do not enable OpenSSL", plan.configureArgs)
+			}
+			if !reflect.DeepEqual(plan.buildArgs, []string{"--build", paths.buildDir, "--config", "Release", "--target", "llama-server", "--parallel"}) {
+				t.Fatalf("unexpected build args: %v", plan.buildArgs)
+			}
+		})
+	}
+	if _, err := sourceBuildPlanForOS("freebsd", llamaPaths{}); err == nil {
+		t.Fatal("expected unsupported OS to be rejected")
+	}
+}
+
+type commandInvocation struct {
+	name string
+	args []string
+}
+
+func assertOpenSSLProbe(t *testing.T, command commandInvocation) {
+	t.Helper()
+	if command.name != "cmake" || len(command.args) != 4 || command.args[0] != "-S" || command.args[2] != "-B" || filepath.Dir(command.args[3]) != command.args[1] {
+		t.Fatalf("unexpected OpenSSL check command: %#v", command)
+	}
+}
+
+func TestInstallLlamaCPPClonesAndBuilds(t *testing.T) {
+	paths := llamaPathsForHome(t.TempDir(), "linux")
+	var commands []commandInvocation
+	runner := func(name string, args ...string) error {
+		commands = append(commands, commandInvocation{name: name, args: append([]string(nil), args...)})
+		if name == "git" && len(args) > 0 && args[0] == "clone" {
+			return os.MkdirAll(filepath.Join(paths.repoDir, ".git"), 0755)
+		}
+		if name == "cmake" && len(args) > 0 && args[0] == "--build" {
+			if err := os.MkdirAll(paths.binDir, 0755); err != nil {
+				return err
+			}
+			return os.WriteFile(paths.serverBinary, []byte("binary"), 0755)
+		}
+		return nil
+	}
+	if err := installLlamaCPP(paths, "linux", runner); err != nil {
+		t.Fatal(err)
+	}
+	plan, err := sourceBuildPlanForOS("linux", paths)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []commandInvocation{
+		{name: "git", args: []string{"clone", "--branch", "master", "--single-branch", llamaCppRepositoryURL, paths.repoDir}},
+		{name: "git", args: []string{"-C", paths.repoDir, "switch", "master"}},
+		{name: "cmake", args: plan.configureArgs},
+		{name: "cmake", args: plan.buildArgs},
+	}
+	if len(commands) != len(want)+1 {
+		t.Fatalf("commands = %#v, want OpenSSL check followed by %#v", commands, want)
+	}
+	assertOpenSSLProbe(t, commands[0])
+	if !reflect.DeepEqual(commands[1:], want) {
+		t.Fatalf("commands after OpenSSL check = %#v, want %#v", commands[1:], want)
+	}
+}
+
+func TestUpdateLlamaCPPPullsMasterAndRebuilds(t *testing.T) {
+	paths := llamaPathsForHome(t.TempDir(), "darwin")
+	if err := os.MkdirAll(filepath.Join(paths.repoDir, ".git"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(paths.binDir, 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(paths.serverBinary, []byte("binary"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	var commands []commandInvocation
+	runner := func(name string, args ...string) error {
+		commands = append(commands, commandInvocation{name: name, args: append([]string(nil), args...)})
+		return nil
+	}
+	if err := updateLlamaCPP(paths, "darwin", runner); err != nil {
+		t.Fatal(err)
+	}
+	plan, err := sourceBuildPlanForOS("darwin", paths)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []commandInvocation{
+		{name: "git", args: []string{"-C", paths.repoDir, "switch", "master"}},
+		{name: "git", args: []string{"-C", paths.repoDir, "pull", "--ff-only", "origin", "master"}},
+		{name: "cmake", args: plan.configureArgs},
+		{name: "cmake", args: plan.buildArgs},
+	}
+	if len(commands) != len(want)+1 {
+		t.Fatalf("commands = %#v, want OpenSSL check followed by %#v", commands, want)
+	}
+	assertOpenSSLProbe(t, commands[0])
+	if !reflect.DeepEqual(commands[1:], want) {
+		t.Fatalf("commands after OpenSSL check = %#v, want %#v", commands[1:], want)
+	}
+}
+
+func TestInstallAndUpdateCheckOpenSSLBeforeGit(t *testing.T) {
+	tests := []struct {
+		name    string
+		prepare func(*testing.T, llamaPaths)
+		run     func(llamaPaths, string, commandRunner) error
+	}{
+		{name: "install", run: installLlamaCPP},
+		{
+			name: "update",
+			prepare: func(t *testing.T, paths llamaPaths) {
+				t.Helper()
+				if err := os.MkdirAll(filepath.Join(paths.repoDir, ".git"), 0755); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.MkdirAll(paths.binDir, 0755); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(paths.serverBinary, []byte("binary"), 0755); err != nil {
+					t.Fatal(err)
+				}
+			},
+			run: updateLlamaCPP,
+		},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			paths := llamaPathsForHome(t.TempDir(), "linux")
+			if test.prepare != nil {
+				test.prepare(t, paths)
+			}
+			var commands []commandInvocation
+			runner := func(name string, args ...string) error {
+				commands = append(commands, commandInvocation{name: name, args: append([]string(nil), args...)})
+				return errors.New("OpenSSL unavailable")
+			}
+
+			err := test.run(paths, "linux", runner)
+			if err == nil || !strings.Contains(err.Error(), "OpenSSL 3.0 or newer development files are required") {
+				t.Fatalf("expected missing OpenSSL error, got %v", err)
+			}
+			if len(commands) != 1 {
+				t.Fatalf("expected only the OpenSSL check before failure, got %#v", commands)
+			}
+			assertOpenSSLProbe(t, commands[0])
+		})
+	}
+}
+
+func TestUpdateLlamaCPPRequiresManagedServer(t *testing.T) {
+	paths := llamaPathsForHome(t.TempDir(), "linux")
+	if err := os.MkdirAll(filepath.Join(paths.repoDir, ".git"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	var commandCount int
+	runner := func(string, ...string) error {
+		commandCount++
+		return nil
+	}
+	if err := updateLlamaCPP(paths, "linux", runner); err == nil || !strings.Contains(err.Error(), "llama-server is not installed") {
+		t.Fatalf("expected missing server error, got %v", err)
+	}
+	if commandCount != 0 {
+		t.Fatalf("expected no commands before missing-server error, got %d", commandCount)
+	}
+}
+
+func hasArg(args []string, expected string) bool {
+	for _, arg := range args {
+		if arg == expected {
+			return true
+		}
+	}
+	return false
+}

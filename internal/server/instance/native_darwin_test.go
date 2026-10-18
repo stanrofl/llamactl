@@ -1,9 +1,11 @@
-package server
+package instance
 
 import (
 	"bufio"
 	"errors"
+	"os"
 	"os/exec"
+	"path/filepath"
 	"testing"
 	"time"
 )
@@ -45,5 +47,38 @@ func TestNativeDarwinExitedProcess(t *testing.T) {
 			}
 			t.Error("exited child was not detected")
 		}()
+	}
+}
+
+func TestNativeDarwinRelativeSelfExecutable(t *testing.T) {
+	if os.Getenv("LLAMACTL_TEST_RELATIVE_SELF") != "" {
+		identity, err := inspectProcess(os.Getpid())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !filepath.IsAbs(identity.Executable) {
+			t.Fatalf("relative executable identity: %q", identity.Executable)
+		}
+		return
+	}
+
+	dir, err := os.MkdirTemp(".", ".llamactl-relative-executable-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer os.RemoveAll(dir)
+	executable, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	link := filepath.Join(dir, "llamactl")
+	if err := os.Symlink(executable, link); err != nil {
+		t.Fatal(err)
+	}
+
+	cmd := exec.Command("./"+filepath.Join(filepath.Base(dir), "llamactl"), "-test.run=^TestNativeDarwinRelativeSelfExecutable$")
+	cmd.Env = append(os.Environ(), "LLAMACTL_TEST_RELATIVE_SELF=1")
+	if output, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("inspect self when launched via relative path: %v\n%s", err, output)
 	}
 }

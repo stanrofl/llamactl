@@ -1,4 +1,4 @@
-package server
+package instance
 
 import (
 	"bytes"
@@ -340,7 +340,7 @@ func TestFailedBackgroundLaunchAndEarlyExitPreserveDiagnostics(t *testing.T) {
 	if ref := readTestInstance(t, port); ref != nil {
 		t.Fatal("failed spawn left state")
 	}
-	err := launchBackground(testBinary(t), helperArgs("exit", port, ""), "test", 0, port)
+	err := LaunchBackground(testBinary(t), helperArgs("exit", port, ""), "test", 0, port)
 	if err == nil || !strings.Contains(err.Error(), "early exit diagnostic") {
 		t.Fatalf("expected early-exit log diagnostic, got %v", err)
 	}

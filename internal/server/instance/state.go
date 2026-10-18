@@ -1,4 +1,4 @@
-package server
+package instance
 
 import (
 	"bytes"
@@ -10,6 +10,13 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"strconv"
+	"strings"
+)
+
+const (
+	pidFileName = "llama-server.pid"
+	logFileName = "llama-server.log"
 )
 
 var errProcessNotFound = errors.New("process no longer exists or identity has changed")
@@ -245,4 +252,40 @@ func matchingProcess(state instanceState) (processIdentity, error) {
 		return processIdentity{}, errProcessNotFound
 	}
 	return identity, nil
+}
+
+func stateDir() (string, error) {
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return "", fmt.Errorf("could not locate home directory: %w", err)
+	}
+	return filepath.Join(home, ".llamactl"), nil
+}
+
+func isLlamaServerProcessName(name string) bool {
+	name = filepath.Base(strings.TrimSpace(name))
+	return strings.EqualFold(name, "llama-server.exe") || strings.EqualFold(name, "llama-server")
+}
+
+// parsePIDFile reads the two-line state written before multi-instance support.
+func parsePIDFile(data []byte) (int, int, error) {
+	lines := strings.Split(strings.TrimSpace(string(data)), "\n")
+	if len(lines) != 2 {
+		return 0, 0, fmt.Errorf("invalid PID file format")
+	}
+	pid, err := strconv.Atoi(strings.TrimSpace(lines[0]))
+	if err != nil {
+		return 0, 0, fmt.Errorf("invalid PID in file: %w", err)
+	}
+	if pid < 1 {
+		return 0, 0, fmt.Errorf("invalid PID in file: must be greater than zero")
+	}
+	port, err := strconv.Atoi(strings.TrimSpace(lines[1]))
+	if err != nil {
+		return 0, 0, fmt.Errorf("invalid port in PID file: %w", err)
+	}
+	if port < 1 || port > 65535 {
+		return 0, 0, fmt.Errorf("invalid port in PID file: must be between 1 and 65535")
+	}
+	return pid, port, nil
 }

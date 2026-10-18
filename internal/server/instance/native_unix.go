@@ -1,6 +1,6 @@
 //go:build darwin || linux
 
-package server
+package instance
 
 import (
 	"errors"

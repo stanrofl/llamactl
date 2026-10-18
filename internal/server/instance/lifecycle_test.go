@@ -389,7 +389,7 @@ func TestLegacyInstanceIsPortMatchedAndLogsArePreserved(t *testing.T) {
 				t.Fatal(err)
 			}
 			legacyPath := filepath.Join(dir, pidFileName)
-			if err := os.WriteFile(legacyPath, []byte(fmt.Sprintf("%d\n%d", cmd.Process.Pid, legacyPort)), 0600); err != nil {
+			if err := os.WriteFile(legacyPath, fmt.Appendf(nil, "%d\n%d", cmd.Process.Pid, legacyPort), 0600); err != nil {
 				t.Fatal(err)
 			}
 			logPath := filepath.Join(dir, logFileName)

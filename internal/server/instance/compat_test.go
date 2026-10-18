@@ -1,0 +1,130 @@
+package instance
+
+import (
+	"errors"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strconv"
+	"testing"
+	"time"
+)
+
+func TestCheckPortAvailableRejectsInvalidPort(t *testing.T) {
+	for _, port := range []int{0, 65536} {
+		if err := CheckPortAvailable(port); err == nil {
+			t.Errorf("expected invalid port %d to be rejected", port)
+		}
+	}
+}
+
+func TestParsePIDFileValidatesState(t *testing.T) {
+	pid, port, err := parsePIDFile([]byte("123\n8888"))
+	if err != nil || pid != 123 || port != 8888 {
+		t.Fatalf("expected valid PID state, got pid=%d port=%d err=%v", pid, port, err)
+	}
+
+	for _, data := range []string{"0\n8888", "123\n0", "123\n65536", "123\n8888\nextra"} {
+		if _, _, err := parsePIDFile([]byte(data)); err == nil {
+			t.Errorf("expected invalid PID state %q to be rejected", data)
+		}
+	}
+}
+
+func TestIsLlamaServerProcessName(t *testing.T) {
+	for _, name := range []string{"llama-server", "llama-server.exe", "LLAMA-SERVER.EXE"} {
+		if !isLlamaServerProcessName(name) {
+			t.Errorf("expected process name %q to be recognized", name)
+		}
+	}
+	if isLlamaServerProcessName("other-process") {
+		t.Fatal("unexpected process name match")
+	}
+}
+
+// useTempHome points the home directory at a temporary folder so tests never touch the real state directory.
+func useTempHome(t *testing.T) string {
+	t.Helper()
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
+	return home
+}
+
+func TestStopRemovesStalePIDFile(t *testing.T) {
+	home := useTempHome(t)
+	dir := filepath.Join(home, ".llamactl")
+	if err := os.MkdirAll(dir, 0755); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(dir, pidFileName)
+	if err := os.WriteFile(path, []byte(strconv.Itoa(os.Getpid())+"\n8888"), 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := Stop(8888); err == nil {
+		t.Fatal("expected Stop to report a stale PID")
+	}
+	if _, err := os.Stat(path); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("expected stale PID file to be removed, stat err=%v", err)
+	}
+}
+
+func TestStopWithoutStateReportsMissingInstance(t *testing.T) {
+	useTempHome(t)
+	if err := Stop(8888); err == nil {
+		t.Fatal("expected Stop to fail when no PID file exists")
+	}
+}
+
+func TestWaitUntilReadySucceedsOnHealthyServer(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/health" {
+			http.NotFound(w, r)
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer server.Close()
+
+	ready, err := waitUntilReady(server.URL, make(chan error), 5*time.Second)
+	if err != nil || !ready {
+		t.Fatalf("expected ready server, got ready=%t err=%v", ready, err)
+	}
+}
+
+func TestWaitUntilReadyReportsEarlyExit(t *testing.T) {
+	exited := make(chan error, 1)
+	exited <- errors.New("boom")
+
+	ready, err := waitUntilReady("http://127.0.0.1:1", exited, 5*time.Second)
+	if err == nil || ready {
+		t.Fatalf("expected early exit to be reported, got ready=%t err=%v", ready, err)
+	}
+}
+
+func TestWaitUntilReadyTimesOut(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusServiceUnavailable)
+	}))
+	defer server.Close()
+
+	ready, err := waitUntilReady(server.URL, make(chan error), 100*time.Millisecond)
+	if err != nil || ready {
+		t.Fatalf("expected timeout without error, got ready=%t err=%v", ready, err)
+	}
+}
+
+func TestTailFileReturnsLastLines(t *testing.T) {
+	path := filepath.Join(t.TempDir(), logFileName)
+	if err := os.WriteFile(path, []byte("1\n2\n3\n4\n5\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if got := tailFile(path, 2); got != "4\n5" {
+		t.Fatalf("tailFile returned %q", got)
+	}
+	if got := tailFile(filepath.Join(t.TempDir(), "missing.log"), 2); got != "(log unavailable)" {
+		t.Fatalf("expected placeholder for missing log, got %q", got)
+	}
+}

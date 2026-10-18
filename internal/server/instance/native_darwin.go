@@ -1,9 +1,10 @@
-package server
+package instance
 
 import (
 	"bytes"
 	"errors"
 	"fmt"
+	"os"
 	"path/filepath"
 
 	"golang.org/x/sys/unix"
@@ -17,19 +18,30 @@ func inspectProcess(pid int) (processIdentity, error) {
 	if err != nil {
 		return processIdentity{}, err
 	}
-	args, err := unix.SysctlRaw("kern.procargs2", pid)
-	if err != nil {
-		return processIdentity{}, processExecutableQueryError(pid, started, err, darwinProcessStart)
+	var executable string
+	if pid == os.Getpid() {
+		// kern.procargs2 can preserve the relative path used to invoke this
+		// process (for example, "./llamactl"). Go resolves it against the
+		// process's initial working directory in os.Executable.
+		executable, err = os.Executable()
+		if err != nil {
+			return processIdentity{}, fmt.Errorf("query executable for current process: %w", err)
+		}
+	} else {
+		args, err := unix.SysctlRaw("kern.procargs2", pid)
+		if err != nil {
+			return processIdentity{}, processExecutableQueryError(pid, started, err, darwinProcessStart)
+		}
+		// KERN_PROCARGS2 starts with an int32 argc followed by the executable path.
+		if len(args) < 5 {
+			return processIdentity{}, fmt.Errorf("short executable query for process %d", pid)
+		}
+		end := bytes.IndexByte(args[4:], 0)
+		if end <= 0 {
+			return processIdentity{}, fmt.Errorf("invalid executable query for process %d", pid)
+		}
+		executable = string(args[4 : 4+end])
 	}
-	// KERN_PROCARGS2 starts with an int32 argc followed by the executable path.
-	if len(args) < 5 {
-		return processIdentity{}, fmt.Errorf("short executable query for process %d", pid)
-	}
-	end := bytes.IndexByte(args[4:], 0)
-	if end <= 0 {
-		return processIdentity{}, fmt.Errorf("invalid executable query for process %d", pid)
-	}
-	executable := string(args[4 : 4+end])
 	if !filepath.IsAbs(executable) {
 		return processIdentity{}, fmt.Errorf("non-absolute executable for process %d: %q", pid, executable)
 	}

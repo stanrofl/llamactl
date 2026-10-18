@@ -1,4 +1,4 @@
-package server
+package instance
 
 import (
 	"errors"
@@ -6,6 +6,8 @@ import (
 	"os"
 	"os/exec"
 	"time"
+
+	"llamactl/internal/terminal"
 )
 
 type backgroundLaunch struct {
@@ -153,7 +155,7 @@ func Stop(port int) (err error) {
 			}
 		}
 		if existing.state.Legacy {
-			fmt.Printf("%sWarning: legacy instance on port %d has weaker PID-reuse verification; its original creation identity was not recorded.%s\n", ColorYellow, port, ColorReset)
+			fmt.Printf("%sWarning: legacy instance on port %d has weaker PID-reuse verification; its original creation identity was not recorded.%s\n", terminal.ColorYellow, port, terminal.ColorReset)
 		}
 		if existing.state.Version == 0 {
 			token, err := newLaunchToken()
@@ -174,7 +176,7 @@ func Stop(port int) (err error) {
 			return err
 		}
 		ref = *existing
-		fmt.Printf("%sTerminating llama-server (PID: %d, Port: %d)...%s\n", ColorYellow, ref.state.PID, port, ColorReset)
+		fmt.Printf("%sTerminating llama-server (PID: %d, Port: %d)...%s\n", terminal.ColorYellow, ref.state.PID, port, terminal.ColorReset)
 		if err := terminateProcess(ref.state.PID, ref.state.Identity, false); err != nil && !errors.Is(err, errProcessNotFound) {
 			existing.state.Status, existing.state.Stopper = "running", nil
 			return errors.Join(fmt.Errorf("terminate instance: %w", err), saveState(*existing))
@@ -194,7 +196,7 @@ func Stop(port int) (err error) {
 		return err
 	}
 	if !exited {
-		fmt.Printf("%sllama-server did not exit within %s, forcing termination.%s\n", ColorYellow, stopGracePeriod, ColorReset)
+		fmt.Printf("%sllama-server did not exit within %s, forcing termination.%s\n", terminal.ColorYellow, stopGracePeriod, terminal.ColorReset)
 		if err := withStateLock(func(string) error {
 			current, err := ownedState(ref)
 			if err != nil || current == nil {
@@ -219,7 +221,7 @@ func Stop(port int) (err error) {
 	if err := cleanupInstance(ref); err != nil {
 		return err
 	}
-	fmt.Printf("%sllama-server (PID: %d, Port: %d) terminated.%s\n", ColorGreen, ref.state.PID, port, ColorReset)
+	fmt.Printf("%sllama-server (PID: %d, Port: %d) terminated.%s\n", terminal.ColorGreen, ref.state.PID, port, terminal.ColorReset)
 	return nil
 }
 

@@ -1,6 +1,6 @@
 //go:build darwin || linux || windows
 
-package server
+package instance
 
 import (
 	"bufio"

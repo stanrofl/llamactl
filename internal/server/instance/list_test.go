@@ -1,0 +1,119 @@
+package instance
+
+import (
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+)
+
+func TestListManagedInstancesByPortAndStatus(t *testing.T) {
+	home := useTempHome(t)
+	dir := filepath.Join(home, ".llamactl")
+	if err := os.MkdirAll(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+
+	stale := testState(t, 7000)
+	stale.Identity.Started += "-replaced"
+	running := testState(t, 9000)
+	stopping := testState(t, 12000)
+	stopping.Status = "stopping"
+	ownerIdentity, err := inspectProcess(os.Getpid())
+	if err != nil {
+		t.Fatal(err)
+	}
+	stopping.Stopper = &processOwner{PID: os.Getpid(), Identity: ownerIdentity}
+	for _, state := range []instanceState{stale, running, stopping} {
+		path, _ := instancePaths(dir, state.Port)
+		if err := saveState(instanceRef{path: path, state: state}); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	legacyPath := filepath.Join(dir, pidFileName)
+	legacyData := []byte("123\n8000")
+	if err := os.WriteFile(legacyPath, legacyData, 0600); err != nil {
+		t.Fatal(err)
+	}
+	corruptPath, _ := instancePaths(dir, 6000)
+	corruptData := []byte("not-json")
+	if err := os.WriteFile(corruptPath, corruptData, 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	instances, err := List()
+	if err == nil || !strings.Contains(err.Error(), corruptPath) {
+		t.Fatalf("corrupt state should be reported: %v", err)
+	}
+	if len(instances) != 5 {
+		t.Fatalf("expected five state records, got %+v", instances)
+	}
+
+	want := []struct {
+		port   int
+		status string
+		legacy bool
+	}{
+		{port: 6000, status: "unknown"},
+		{port: 7000, status: "stale"},
+		{port: 8000, status: "stale", legacy: true},
+		{port: 9000, status: "running"},
+		{port: 12000, status: "stopping"},
+	}
+	for index, expected := range want {
+		actual := instances[index]
+		if actual.Port != expected.port || actual.Status != expected.status || actual.Legacy != expected.legacy {
+			t.Errorf("instance %d = %+v, want port=%d status=%s legacy=%t", index, actual, expected.port, expected.status, expected.legacy)
+		}
+		if expected.status == "unknown" && actual.Problem == "" {
+			t.Errorf("unknown instance %d has no diagnostic: %+v", index, actual)
+		}
+	}
+
+	if got, err := os.ReadFile(legacyPath); err != nil || string(got) != string(legacyData) {
+		t.Fatalf("list changed legacy state: %q, %v", got, err)
+	}
+	if got, err := os.ReadFile(corruptPath); err != nil || string(got) != string(corruptData) {
+		t.Fatalf("list changed corrupt state: %q, %v", got, err)
+	}
+}
+
+func TestListReportsConflictingState(t *testing.T) {
+	home := useTempHome(t)
+	dir := filepath.Join(home, ".llamactl")
+	if err := os.MkdirAll(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	const port = 9100
+	statePath, _ := instancePaths(dir, port)
+	state := testState(t, port)
+	if err := saveState(instanceRef{path: statePath, state: state}); err != nil {
+		t.Fatal(err)
+	}
+	legacyPath := filepath.Join(dir, pidFileName)
+	if err := os.WriteFile(legacyPath, []byte("123\n9100"), 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	instances, err := List()
+	if err == nil || !strings.Contains(err.Error(), "conflicting state") {
+		t.Fatalf("conflicting records should be reported: %v", err)
+	}
+	if len(instances) != 2 {
+		t.Fatalf("expected both conflicting records, got %+v", instances)
+	}
+	for _, instance := range instances {
+		if instance.Status != "unknown" || !strings.Contains(instance.Problem, "conflicting state") {
+			t.Errorf("conflict was not reflected in entry: %+v", instance)
+		}
+	}
+}
+
+func TestListWithNoInstances(t *testing.T) {
+	useTempHome(t)
+	instances, err := List()
+	if err != nil || len(instances) != 0 {
+		t.Fatalf("expected an empty successful listing, got %+v, %v", instances, err)
+	}
+}

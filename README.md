@@ -49,6 +49,7 @@ llamactl update
 llamactl <profile> [options]
 llamactl --model <org/model[:quant]> [options]
 llamactl stop [--port <number>]
+llamactl list
 llamactl install
 llamactl update
 ```
@@ -85,6 +86,9 @@ llamactl --model unsloth/gemma-4-26B-A4B-it-qat-GGUF:UD-Q4_K_XL --ctx 32768 --te
 
 # Stop the background server on the default port (8888)
 llamactl stop
+
+# List tracked background servers
+llamactl list
 ```
 
 Options can appear before or after the profile name, and `--flag=value` syntax is supported. A profile name cannot be combined with `--model`.
@@ -99,8 +103,13 @@ All instances continue to listen on `0.0.0.0` for network-wide access.
 Use `llamactl stop --port 9000` (or `llamactl --port 9000 stop`) to stop only that
 instance. Bare `llamactl stop` always targets port `8888`; it does not select an
 arbitrary instance or stop every instance. Only `--port` is accepted with `stop`.
+Use `llamactl list` to show tracked background instances in port order, with
+their PID, running/stopping/stale/unknown status, and log path. Legacy instances
+are marked as such. Corrupt state and process-inspection errors are displayed
+and cause the command to return an error rather than silently omit a record.
 Foreground instances started with `--verbose` remain terminal-managed and
-should be stopped from their terminal.
+are not included in the list; they should be stopped from their terminal.
+Instances started outside llamactl are not listed.
 
 Background state and logs are stored separately for each port:
 

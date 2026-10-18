@@ -20,12 +20,14 @@ const defaultProfile = "general"
 func printUsage() {
 	fmt.Println(`Usage: llamactl [<type>] [options]
 	llamactl stop [--port <number>]
+	llamactl list
 	llamactl install
 	llamactl update
 
 Commands:
 	<type>    Start a preset model server (general, agentic, thinking, creative, rp)
 	stop      Terminate the background server on --port (default: 8888)
+	list      List tracked background server instances
 	install   Clone and build llama.cpp from source
 	update    Update and rebuild the managed llama.cpp checkout
 
@@ -64,6 +66,13 @@ func (o cliOptions) isSet(name string) bool {
 // parseArgs parses and validates the command line, accepting the profile before or after options.
 func parseArgs(args []string) (cliOptions, error) {
 	var opts cliOptions
+	if len(args) > 0 && args[0] == "list" {
+		if len(args) > 1 {
+			return opts, errors.New("'list' cannot be combined with other arguments")
+		}
+		opts.profile = "list"
+		return opts, nil
+	}
 	if len(args) > 0 && args[0] == "install" {
 		if len(args) > 1 {
 			return opts, errors.New("'install' cannot be combined with other arguments")
@@ -108,6 +117,9 @@ func parseArgs(args []string) (cliOptions, error) {
 		}
 		if rest[0] == "update" {
 			return opts, errors.New("'update' cannot be combined with other arguments")
+		}
+		if rest[0] == "list" {
+			return opts, errors.New("'list' cannot be combined with other arguments")
 		}
 		opts.profile, opts.profileGiven = rest[0], true
 		remaining = rest[1:]
@@ -193,6 +205,23 @@ func main() {
 		return
 	}
 
+	if opts.profile == "list" {
+		instances, err := server.List()
+		if len(instances) > 0 {
+			if printErr := printInstanceList(os.Stdout, instances); printErr != nil {
+				fmt.Fprintf(os.Stderr, "Error: could not print instance list: %v\n", printErr)
+				os.Exit(1)
+			}
+		} else if err == nil {
+			fmt.Println("No managed background instances.")
+		}
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "Error: %v\n", err)
+			os.Exit(1)
+		}
+		return
+	}
+
 	if opts.profile == "stop" {
 		if err := server.Stop(opts.port); err != nil {
 			fmt.Fprintf(os.Stderr, "Error: %v\n", err)
@@ -236,4 +265,28 @@ func main() {
 func fileExists(path string) bool {
 	info, err := os.Stat(path)
 	return err == nil && info.Mode().IsRegular()
+}
+
+func printInstanceList(output io.Writer, instances []server.InstanceInfo) error {
+	if len(instances) == 0 {
+		return nil
+	}
+	if _, err := fmt.Fprintln(output, "PORT\tPID\tSTATUS\tLOG"); err != nil {
+		return err
+	}
+	for _, instance := range instances {
+		status := instance.Status
+		if instance.Legacy {
+			status += " (legacy)"
+		}
+		if _, err := fmt.Fprintf(output, "%d\t%d\t%s\t%s\n", instance.Port, instance.PID, status, instance.LogPath); err != nil {
+			return err
+		}
+		if instance.Problem != "" {
+			if _, err := fmt.Fprintf(output, "  ! %s\n", instance.Problem); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
 }

@@ -1,10 +1,54 @@
 package main
 
 import (
+	"bytes"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
+
+	"llamactl/internal/server"
 )
+
+func TestParseArgsListCommand(t *testing.T) {
+	opts, err := parseArgs([]string{"list"})
+	if err != nil || opts.profile != "list" {
+		t.Fatalf("expected standalone list, got %+v, %v", opts, err)
+	}
+	for _, args := range [][]string{
+		{"list", "--port", "9000"},
+		{"list", "--verbose"},
+		{"list", "general"},
+		{"--port", "9000", "list"},
+		{"--temp=0.7", "list"},
+	} {
+		if _, err := parseArgs(args); err == nil {
+			t.Errorf("expected list command arguments %v to be rejected", args)
+		}
+	}
+}
+
+func TestPrintInstanceList(t *testing.T) {
+	var output bytes.Buffer
+	instances := []server.InstanceInfo{
+		{Port: 9000, PID: 123, Status: "running", LogPath: "/tmp/llama-server-9000.log"},
+		{Port: 8888, PID: 456, Status: "stale", Legacy: true, Problem: "process identity changed"},
+	}
+	if err := printInstanceList(&output, instances); err != nil {
+		t.Fatal(err)
+	}
+	text := output.String()
+	for _, want := range []string{
+		"PORT\tPID\tSTATUS\tLOG",
+		"9000\t123\trunning\t/tmp/llama-server-9000.log",
+		"8888\t456\tstale (legacy)",
+		"process identity changed",
+	} {
+		if !strings.Contains(text, want) {
+			t.Errorf("list output does not contain %q: %q", want, text)
+		}
+	}
+}
 
 func TestParseArgsUpdateCommand(t *testing.T) {
 	opts, err := parseArgs([]string{"update"})

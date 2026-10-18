@@ -291,3 +291,10 @@ func Update() error {
 func Stop(port int) error {
 	return instance.Stop(port)
 }
+
+type InstanceInfo = instance.InstanceInfo
+
+// List returns managed background instances ordered by port.
+func List() ([]InstanceInfo, error) {
+	return instance.List()
+}

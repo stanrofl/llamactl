@@ -41,10 +41,9 @@ func isTerminal(file *os.File) bool {
 	return err == nil && info.Mode()&os.ModeCharDevice != 0
 }
 
-// pidFileName is the name of the file used to store the llama-server PID
+// pidFileName and logFileName identify the pre-multi-instance state and log.
 const pidFileName = "llama-server.pid"
 
-// logFileName is the name of the file that receives background llama-server output
 const logFileName = "llama-server.log"
 
 const llamaCppRepositoryURL = "https://github.com/ggerganov/llama.cpp.git"
@@ -610,56 +609,26 @@ func clientURL(port int) string {
 
 // launchBackground starts llama-server detached from llamactl and waits until it is ready or has failed.
 func launchBackground(binary string, args []string, model string, ctxSize, port int) error {
-	dir, err := stateDir()
+	launch, err := startBackground(binary, args, port)
 	if err != nil {
 		return err
 	}
-	if err := os.MkdirAll(dir, 0755); err != nil {
-		return fmt.Errorf("could not create state directory: %w", err)
-	}
+	fmt.Printf("%sllama-server started (PID: %d), waiting for it to become ready...%s\n", ColorGray, launch.state.PID, ColorReset)
 
-	pidPath := filepath.Join(dir, pidFileName)
-	if err := reservePIDFile(pidPath); err != nil {
-		return err
-	}
-
-	logPath := filepath.Join(dir, logFileName)
-	logFile, err := os.Create(logPath)
+	ready, err := waitUntilReady(clientURL(port), launch.exited, readyTimeout)
 	if err != nil {
-		_ = removePIDFile(pidPath)
-		return fmt.Errorf("could not create log file: %w", err)
+		return errors.Join(
+			fmt.Errorf("%w\nLast log lines (%s):\n%s", err, launch.logPath, tailFile(launch.logPath, 20)),
+			cleanupInstance(launch.ref()),
+		)
 	}
-	defer logFile.Close()
-
-	fmt.Printf("%sLaunching llama-server (background)...%s\n", ColorGray, ColorReset)
-
-	cmd := exec.Command(binary, args...)
-	configureBackgroundCommand(cmd, logFile)
-	if err := cmd.Start(); err != nil {
-		_ = removePIDFile(pidPath)
-		return fmt.Errorf("failed to launch llama-server in background: %w", err)
-	}
-
-	// Waiting on the child (rather than Release) lets startup detect that it exited.
-	exited := make(chan error, 1)
-	go func() { exited <- cmd.Wait() }()
-
-	if err := writePIDFile(pidPath, cmd.Process.Pid, port); err != nil {
-		_ = cmd.Process.Kill()
-		_ = removePIDFile(pidPath)
+	if err := verifyLaunch(launch.ref()); err != nil {
 		return err
-	}
-	fmt.Printf("%sllama-server started (PID: %d), waiting for it to become ready...%s\n", ColorGray, cmd.Process.Pid, ColorReset)
-
-	ready, err := waitUntilReady(clientURL(port), exited, readyTimeout)
-	if err != nil {
-		_ = removePIDFile(pidPath)
-		return fmt.Errorf("%w\nLast log lines (%s):\n%s", err, logPath, tailFile(logPath, 20))
 	}
 	if ready {
 		fmt.Printf("%sllama-server is ready.%s\n", ColorGreen, ColorReset)
 	} else {
-		fmt.Printf("%sllama-server is still loading after %s; progress is in %s%s\n", ColorYellow, readyTimeout, logPath, ColorReset)
+		fmt.Printf("%sllama-server is still loading after %s; progress is in %s%s\n", ColorYellow, readyTimeout, launch.logPath, ColorReset)
 	}
 
 	// Print summary info
@@ -671,7 +640,7 @@ func launchBackground(binary string, args []string, model string, ctxSize, port 
 	}
 	fmt.Printf("%s  Port:        %d%s\n", ColorCyan, port, ColorReset)
 	fmt.Printf("%s  Client:      %s%s\n", ColorCyan, clientURL(port), ColorReset)
-	fmt.Printf("%s  Log:         %s%s\n", ColorCyan, logPath, ColorReset)
+	fmt.Printf("%s  Log:         %s%s\n", ColorCyan, launch.logPath, ColorReset)
 
 	return nil
 }
@@ -746,38 +715,6 @@ func launchForeground(binary string, args []string) error {
 	return nil
 }
 
-// isLlamaServerProcess reports whether pid currently belongs to a llama-server process.
-func isLlamaServerProcess(pid int) bool {
-	if runtime.GOOS == "windows" {
-		cmd := exec.Command("tasklist", "/FI", "PID eq "+strconv.Itoa(pid), "/FO", "CSV", "/NH")
-		output, err := cmd.Output()
-		if err != nil {
-			return false
-		}
-		fields := strings.SplitN(strings.TrimSpace(string(output)), ",", 2)
-		if len(fields) == 0 {
-			return false
-		}
-		imageName := strings.Trim(strings.TrimSpace(fields[0]), "\"")
-		return isLlamaServerProcessName(imageName)
-	}
-
-	// ps is available on Unix systems that do not expose Linux's /proc filesystem.
-	processInfo := exec.Command("ps", "-p", strconv.Itoa(pid), "-o", "comm=")
-	output, err := processInfo.Output()
-	if err == nil {
-		processName := strings.TrimSpace(strings.SplitN(string(output), "\n", 2)[0])
-		return isLlamaServerProcessName(processName)
-	}
-
-	// Fall back to /proc when ps is unavailable.
-	executable, err := os.Readlink(filepath.Join("/proc", strconv.Itoa(pid), "exe"))
-	if err != nil {
-		return false
-	}
-	return isLlamaServerProcessName(filepath.Base(executable))
-}
-
 func isLlamaServerProcessName(name string) bool {
 	name = filepath.Base(strings.TrimSpace(name))
 	return strings.EqualFold(name, "llama-server.exe") || strings.EqualFold(name, "llama-server")
@@ -792,43 +729,7 @@ func stateDir() (string, error) {
 	return filepath.Join(home, ".llamactl"), nil
 }
 
-// reservePIDFile claims the PID file exclusively so two launches cannot both start a server.
-func reservePIDFile(path string) error {
-	for attempt := 0; attempt < 3; attempt++ {
-		file, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
-		if err == nil {
-			return file.Close()
-		}
-		if !errors.Is(err, os.ErrExist) {
-			return fmt.Errorf("could not create PID file: %w", err)
-		}
-
-		data, err := os.ReadFile(path)
-		if errors.Is(err, os.ErrNotExist) {
-			continue
-		}
-		if err != nil {
-			return fmt.Errorf("could not inspect existing PID file: %w", err)
-		}
-		if pid, _, parseErr := parsePIDFile(data); parseErr == nil && isLlamaServerProcess(pid) {
-			return fmt.Errorf("another llamactl-managed llama-server is already running (PID %d)", pid)
-		}
-		if err := removePIDFile(path); err != nil {
-			return fmt.Errorf("could not remove stale PID file: %w", err)
-		}
-	}
-	return fmt.Errorf("could not claim PID file %s", path)
-}
-
-// writePIDFile records the PID and port of a launched server.
-func writePIDFile(path string, pid, port int) error {
-	content := fmt.Sprintf("%d\n%d", pid, port)
-	if err := os.WriteFile(path, []byte(content), 0600); err != nil {
-		return fmt.Errorf("could not save PID file: %w", err)
-	}
-	return nil
-}
-
+// parsePIDFile reads the two-line state written before multi-instance support.
 func parsePIDFile(data []byte) (int, int, error) {
 	lines := strings.Split(strings.TrimSpace(string(data)), "\n")
 	if len(lines) != 2 {
@@ -851,88 +752,4 @@ func parsePIDFile(data []byte) (int, int, error) {
 		return 0, 0, fmt.Errorf("invalid port in PID file: must be between 1 and 65535")
 	}
 	return pid, port, nil
-}
-
-func removePIDFile(filePath string) error {
-	err := os.Remove(filePath)
-	if errors.Is(err, os.ErrNotExist) {
-		return nil
-	}
-	return err
-}
-
-// Stop terminates the running llama-server background instance
-func Stop() error {
-	dir, err := stateDir()
-	if err != nil {
-		return err
-	}
-	filePath := filepath.Join(dir, pidFileName)
-
-	data, err := os.ReadFile(filePath)
-	if err != nil {
-		return fmt.Errorf("no running instance found (PID file not found): %w", err)
-	}
-
-	pid, port, err := parsePIDFile(data)
-	if err != nil {
-		return err
-	}
-
-	// Check if the process is still running
-	if !isLlamaServerProcess(pid) {
-		fmt.Printf("%sNo running instance found (PID %d is not active).%s\n", ColorYellow, pid, ColorReset)
-		if err := removePIDFile(filePath); err != nil {
-			return fmt.Errorf("could not remove stale PID file: %w", err)
-		}
-		return fmt.Errorf("no llamactl-managed llama-server found for PID %d", pid)
-	}
-
-	// Process is running — terminate it
-	fmt.Printf("%sTerminating llama-server (PID: %d, Port: %d)...%s\n", ColorYellow, pid, port, ColorReset)
-
-	if runtime.GOOS == "windows" {
-		// taskkill cannot signal a console process gracefully, so termination is always forced
-		killCmd := exec.Command("taskkill", "/F", "/T", "/PID", strconv.Itoa(pid))
-		if err := killCmd.Run(); err != nil {
-			return fmt.Errorf("failed to terminate process %d: %w", pid, err)
-		}
-	} else {
-		process, err := os.FindProcess(pid)
-		if err != nil {
-			return fmt.Errorf("could not find process %d: %w", pid, err)
-		}
-		if err := process.Signal(syscall.SIGTERM); err != nil {
-			return fmt.Errorf("failed to send SIGTERM to process %d: %w", pid, err)
-		}
-		if !waitForExit(pid, stopGracePeriod) {
-			fmt.Printf("%sllama-server did not exit within %s, sending SIGKILL.%s\n", ColorYellow, stopGracePeriod, ColorReset)
-			if err := process.Signal(syscall.SIGKILL); err != nil && isLlamaServerProcess(pid) {
-				return fmt.Errorf("failed to send SIGKILL to process %d: %w", pid, err)
-			}
-			if !waitForExit(pid, stopGracePeriod) {
-				return fmt.Errorf("process %d did not exit after SIGKILL", pid)
-			}
-		}
-	}
-
-	// Remove PID file
-	if err := removePIDFile(filePath); err != nil {
-		return fmt.Errorf("llama-server terminated but could not remove PID file: %w", err)
-	}
-
-	fmt.Printf("%sllama-server (PID: %d) terminated.%s\n", ColorGreen, pid, ColorReset)
-	return nil
-}
-
-// waitForExit reports whether pid stopped being a llama-server process within the timeout.
-func waitForExit(pid int, timeout time.Duration) bool {
-	deadline := time.Now().Add(timeout)
-	for isLlamaServerProcess(pid) {
-		if time.Now().After(deadline) {
-			return false
-		}
-		time.Sleep(250 * time.Millisecond)
-	}
-	return true
 }

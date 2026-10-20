@@ -199,6 +199,7 @@ func buildArgsWithReasoning(template string, disableReasoning bool) []string {
 		"--cache-type-v", "q8_0",
 		"--no-warmup",
 		"--parallel", "1",
+		"--fit", "off",
 	}
 
 	if disableReasoning {

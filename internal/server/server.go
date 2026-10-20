@@ -61,7 +61,7 @@ var modelConfigs = map[string]ModelConfig{
 		SpecDecode:  "MTP",
 	},
 	"thinking": {
-		Model:       "huihui-ai/Huihui-Qwen3.8-27B-abliterated-GGUF:UD-IQ4_XS",
+		Model:       "SC117/Qwen3.8-Flash-Next-GSQ-RCO-abliterated-GGUF:IQ3_XXS",
 		ContextSize: 262144,
 		Temperature: 0.5,
 		TopK:        0,

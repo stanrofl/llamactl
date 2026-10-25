@@ -21,7 +21,7 @@ func TestBuildArgsBindsToAllInterfaces(t *testing.T) {
 }
 
 func TestBuildArgsCanDisableReasoning(t *testing.T) {
-	args := buildArgsWithReasoning("", true)
+	args := buildArgsWithReasoning("", true, "mlock")
 	for index := range args {
 		if args[index] == "--reasoning" && index+1 < len(args) && args[index+1] == "off" {
 			return
@@ -44,7 +44,7 @@ func TestDeviceForOS(t *testing.T) {
 }
 
 func TestBuildArgsUsesHostDevice(t *testing.T) {
-	args := buildArgsWithReasoning("", false)
+	args := buildArgsWithReasoning("", false, "mlock")
 	if !hasArgPair(args, "--device", deviceForOS(runtime.GOOS)) {
 		t.Fatalf("expected device %q in args: %v", deviceForOS(runtime.GOOS), args)
 	}
@@ -86,8 +86,23 @@ func TestBuildArgsDefaultsReasoningOnForAllProfiles(t *testing.T) {
 	}
 }
 
+func TestBuildArgsUsesConfiguredLoadMode(t *testing.T) {
+	for modelType, want := range map[string]string{
+		"general":  "mlock",
+		"agentic":  "mmap",
+		"thinking": "mlock",
+		"creative": "mlock",
+		"rp":       "mlock",
+	} {
+		args := buildArgsForConfig(modelConfigs[modelType], 4096, 0.7, 9000, "", false, false)
+		if !hasArgPair(args, "--load-mode", want) {
+			t.Errorf("expected --load-mode %s for %s profile: %v", want, modelType, args)
+		}
+	}
+}
+
 func TestBuildArgsUsesTemplateFileFlag(t *testing.T) {
-	args := buildArgsWithReasoning("template.jinja", false)
+	args := buildArgsWithReasoning("template.jinja", false, "mlock")
 	if !hasArgPair(args, "--chat-template-file", "template.jinja") {
 		t.Fatalf("expected chat template file argument: %v", args)
 	}
@@ -158,6 +173,9 @@ func TestBuildArgsForCustomModelUsesGenericDefaults(t *testing.T) {
 	}
 	if !hasArg(args, "--no-mmproj") || !hasArgPair(args, "--port", "9000") {
 		t.Fatalf("expected generic runtime defaults in args: %v", args)
+	}
+	if !hasArgPair(args, "--load-mode", "mlock") {
+		t.Fatalf("expected default load mode for custom model: %v", args)
 	}
 	for _, flag := range []string{"--spec-type", "--spec-draft-n-max", "--ctx-size", "--top-k", "--top-p", "--min-p", "--repeat-penalty", "--dry-base", "--dry-multiplier"} {
 		if hasArg(args, flag) {

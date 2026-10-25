@@ -24,6 +24,7 @@ type ModelConfig struct {
 	DryMulti    float64
 	RepeatPen   float64
 	SpecDecode  string
+	LoadMode    string
 }
 
 // CLIParams holds the command-line parameters
@@ -50,6 +51,7 @@ var modelConfigs = map[string]ModelConfig{
 		TopP:        0.95,
 		MinP:        0.0,
 		SpecDecode:  "MTP",
+		LoadMode:    "mlock",
 	},
 	"agentic": {
 		Model:       "unsloth/Qwen3.8-Flash-Next-GGUF:UD-IQ4_XS",
@@ -59,6 +61,7 @@ var modelConfigs = map[string]ModelConfig{
 		TopP:        0.95,
 		MinP:        0.0,
 		SpecDecode:  "MTP",
+		LoadMode:    "mmap",
 	},
 	"thinking": {
 		Model:       "huihui-ai/Huihui-Qwen3.8-27B-abliterated-GGUF:UD-IQ4_XS",
@@ -71,6 +74,7 @@ var modelConfigs = map[string]ModelConfig{
 		DryBase:     2.0,
 		DryMulti:    0.8,
 		SpecDecode:  "MTP",
+		LoadMode:    "mlock",
 	},
 	"creative": {
 		Model:       "llmfan46/gemma-4-Ortenzya-The-Creative-Wordsmith-31B-it-uncensored-heretic-GGUF:Q4_K_M",
@@ -83,6 +87,7 @@ var modelConfigs = map[string]ModelConfig{
 		DryBase:     2.0,
 		DryMulti:    0.8,
 		SpecDecode:  "none",
+		LoadMode:    "mlock",
 	},
 	"rp": {
 		Model:       "huihui-ai/Huihui-gemma-4-26B-A4B-it-qat-q4_0-unquantized-abliterated-GGUF:Q4_0",
@@ -95,6 +100,7 @@ var modelConfigs = map[string]ModelConfig{
 		DryBase:     2.0,
 		DryMulti:    0.8,
 		SpecDecode:  "MTP",
+		LoadMode:    "mlock",
 	},
 }
 
@@ -186,9 +192,12 @@ func deviceForOS(goos string) string {
 	}
 }
 
-func buildArgsWithReasoning(template string, disableReasoning bool) []string {
+func buildArgsWithReasoning(template string, disableReasoning bool, loadMode string) []string {
+	if loadMode == "" {
+		loadMode = "mlock"
+	}
 	args := []string{
-		"--load-mode", "mlock",
+		"--load-mode", loadMode,
 		"--batch-size", "512",
 		"--ubatch-size", "512",
 		"--device", deviceForOS(runtime.GOOS),
@@ -214,13 +223,13 @@ func buildArgsWithReasoning(template string, disableReasoning bool) []string {
 	return args
 }
 
-func buildArgsForModel(model, template string, disableReasoning bool) []string {
+func buildArgsForModel(model, template string, disableReasoning bool, loadMode string) []string {
 	args := []string{"-hf", model}
-	return append(args, buildArgsWithReasoning(template, disableReasoning)...)
+	return append(args, buildArgsWithReasoning(template, disableReasoning, loadMode)...)
 }
 
 func buildArgsForCustomModel(model string, ctxSize *int, temp *float64, port int, template string, disableReasoning, multimodal bool) []string {
-	args := buildArgsForModel(model, template, disableReasoning)
+	args := buildArgsForModel(model, template, disableReasoning, "")
 	if !multimodal {
 		args = append(args, "--no-mmproj")
 	}
@@ -234,7 +243,7 @@ func buildArgsForCustomModel(model string, ctxSize *int, temp *float64, port int
 }
 
 func buildArgsForConfig(config ModelConfig, ctxSize int, temp float64, port int, template string, disableReasoning, multimodal bool) []string {
-	args := buildArgsForModel(config.Model, template, disableReasoning)
+	args := buildArgsForModel(config.Model, template, disableReasoning, config.LoadMode)
 	if !multimodal {
 		args = append(args, "--no-mmproj")
 	}

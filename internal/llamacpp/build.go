@@ -32,6 +32,10 @@ func sourceBuildPlanForOS(goos string, paths llamaPaths) (sourceBuildPlan, error
 	}
 	return sourceBuildPlan{
 		configureArgs: []string{
+			"-U", "OPENSSL_INCLUDE_DIR",
+			"-U", "OPENSSL_*_LIBRARY",
+			"-U", "LIB_EAY_LIBRARY_*",
+			"-U", "SSL_EAY_LIBRARY_*",
 			"-S", paths.repoDir,
 			"-B", paths.buildDir,
 			"-DCMAKE_BUILD_TYPE=Release",

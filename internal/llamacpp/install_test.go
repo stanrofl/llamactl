@@ -51,6 +51,16 @@ func TestSourceBuildPlanForOS(t *testing.T) {
 			if !hasArg(plan.configureArgs, "-DLLAMA_OPENSSL=ON") {
 				t.Fatalf("configure args %v do not enable OpenSSL", plan.configureArgs)
 			}
+	for _, cacheVariable := range []string{
+				"OPENSSL_INCLUDE_DIR",
+				"OPENSSL_*_LIBRARY",
+				"LIB_EAY_LIBRARY_*",
+				"SSL_EAY_LIBRARY_*",
+			} {
+				if !hasArgPair(plan.configureArgs, "-U", cacheVariable) {
+					t.Errorf("configure args %v do not refresh cached OpenSSL variable %s", plan.configureArgs, cacheVariable)
+				}
+			}
 			if !reflect.DeepEqual(plan.buildArgs, []string{"--build", paths.buildDir, "--config", "Release", "--target", "llama-server", "--parallel"}) {
 				t.Fatalf("unexpected build args: %v", plan.buildArgs)
 			}
@@ -219,6 +229,15 @@ func TestUpdateLlamaCPPRequiresManagedServer(t *testing.T) {
 func hasArg(args []string, expected string) bool {
 	for _, arg := range args {
 		if arg == expected {
+			return true
+		}
+	}
+	return false
+}
+
+func hasArgPair(args []string, expectedFlag, expectedValue string) bool {
+	for index := 0; index+1 < len(args); index++ {
+		if args[index] == expectedFlag && args[index+1] == expectedValue {
 			return true
 		}
 	}

@@ -25,6 +25,7 @@ type ModelConfig struct {
 	RepeatPen   float64
 	SpecDecode  string
 	LoadMode    string
+	LazyMode    string
 }
 
 // CLIParams holds the command-line parameters
@@ -52,6 +53,7 @@ var modelConfigs = map[string]ModelConfig{
 		MinP:        0.0,
 		SpecDecode:  "MTP",
 		LoadMode:    "mlock",
+		LazyMode:    "off",
 	},
 	"agentic": {
 		Model:       "unsloth/Qwen3.8-Flash-Next-GGUF:UD-IQ4_XS",
@@ -62,6 +64,7 @@ var modelConfigs = map[string]ModelConfig{
 		MinP:        0.0,
 		SpecDecode:  "MTP",
 		LoadMode:    "mmap",
+		LazyMode:    "on",
 	},
 	"thinking": {
 		Model:       "huihui-ai/Huihui-Qwen3.8-27B-abliterated-GGUF:UD-IQ4_XS",
@@ -75,6 +78,7 @@ var modelConfigs = map[string]ModelConfig{
 		DryMulti:    0.8,
 		SpecDecode:  "MTP",
 		LoadMode:    "mlock",
+		LazyMode:    "off",
 	},
 	"creative": {
 		Model:       "llmfan46/gemma-4-Ortenzya-The-Creative-Wordsmith-31B-it-uncensored-heretic-GGUF:Q4_K_M",
@@ -88,6 +92,7 @@ var modelConfigs = map[string]ModelConfig{
 		DryMulti:    0.8,
 		SpecDecode:  "none",
 		LoadMode:    "mlock",
+		LazyMode:    "off",
 	},
 	"rp": {
 		Model:       "huihui-ai/Huihui-gemma-4-26B-A4B-it-qat-q4_0-unquantized-abliterated-GGUF:Q4_0",
@@ -101,6 +106,7 @@ var modelConfigs = map[string]ModelConfig{
 		DryMulti:    0.8,
 		SpecDecode:  "MTP",
 		LoadMode:    "mlock",
+		LazyMode:    "off",
 	},
 }
 
@@ -244,6 +250,9 @@ func buildArgsForCustomModel(model string, ctxSize *int, temp *float64, port int
 
 func buildArgsForConfig(config ModelConfig, ctxSize int, temp float64, port int, template string, disableReasoning, multimodal bool) []string {
 	args := buildArgsForModel(config.Model, template, disableReasoning, config.LoadMode)
+	if config.LazyMode != "" {
+		args = append(args, "--lazy-mode", config.LazyMode)
+	}
 	if !multimodal {
 		args = append(args, "--no-mmproj")
 	}

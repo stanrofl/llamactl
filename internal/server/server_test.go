@@ -101,6 +101,21 @@ func TestBuildArgsUsesConfiguredLoadMode(t *testing.T) {
 	}
 }
 
+func TestBuildArgsUsesConfiguredLazyMode(t *testing.T) {
+	for modelType, want := range map[string]string{
+		"general":  "off",
+		"agentic":  "on",
+		"thinking": "off",
+		"creative": "off",
+		"rp":       "off",
+	} {
+		args := buildArgsForConfig(modelConfigs[modelType], 4096, 0.7, 9000, "", false, false)
+		if !hasArgPair(args, "--lazy-mode", want) {
+			t.Errorf("expected --lazy-mode %s for %s profile: %v", want, modelType, args)
+		}
+	}
+}
+
 func TestBuildArgsUsesTemplateFileFlag(t *testing.T) {
 	args := buildArgsWithReasoning("template.jinja", false, "mlock")
 	if !hasArgPair(args, "--chat-template-file", "template.jinja") {
@@ -177,7 +192,7 @@ func TestBuildArgsForCustomModelUsesGenericDefaults(t *testing.T) {
 	if !hasArgPair(args, "--load-mode", "mlock") {
 		t.Fatalf("expected default load mode for custom model: %v", args)
 	}
-	for _, flag := range []string{"--spec-type", "--spec-draft-n-max", "--ctx-size", "--top-k", "--top-p", "--min-p", "--repeat-penalty", "--dry-base", "--dry-multiplier"} {
+	for _, flag := range []string{"--spec-type", "--spec-draft-n-max", "--ctx-size", "--top-k", "--top-p", "--min-p", "--repeat-penalty", "--dry-base", "--dry-multiplier", "--lazy-mode"} {
 		if hasArg(args, flag) {
 			t.Errorf("did not expect preset-specific flag %s: %v", flag, args)
 		}
@@ -212,7 +227,7 @@ func TestBuildArgsOmitsUnsetOptionalModelConfigFlags(t *testing.T) {
 	config := ModelConfig{Model: "model", TopP: 1.0}
 	args := buildArgsForConfig(config, 4096, 0.7, 9000, "", false, false)
 
-	for _, flag := range []string{"--repeat-penalty", "--dry-base", "--dry-multiplier"} {
+	for _, flag := range []string{"--repeat-penalty", "--dry-base", "--dry-multiplier", "--lazy-mode"} {
 		for _, arg := range args {
 			if arg == flag {
 				t.Errorf("did not expect unset optional flag %s in args: %v", flag, args)

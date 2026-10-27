@@ -95,7 +95,7 @@ var modelConfigs = map[string]ModelConfig{
 		LazyMode:    "off",
 	},
 	"rp": {
-		Model:       "The-freezer/Muse-Glimmer-30B-Abliterated-GGUF:Q8_0",
+		Model:       "huihui-ai/Huihui-Qwen3.6-35B-A3B-abliterated-MTP-GGUF:Q8_0",
 		ContextSize: 262144,
 		Temperature: 0.5,
 		TopK:        0,
@@ -104,7 +104,7 @@ var modelConfigs = map[string]ModelConfig{
 		RepeatPen:   1.1,
 		DryBase:     2.0,
 		DryMulti:    0.8,
-		SpecDecode:  "DFlash",
+		SpecDecode:  "MTP",
 		LoadMode:    "mlock",
 		LazyMode:    "off",
 	},

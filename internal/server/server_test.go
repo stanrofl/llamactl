@@ -44,7 +44,12 @@ func TestDeviceForOS(t *testing.T) {
 }
 
 func TestBuildArgsUsesHostDevice(t *testing.T) {
-	args := buildArgsWithReasoning("", false)
+	commonArgs := buildArgsWithReasoning("", false)
+	if hasArg(commonArgs, "--device") {
+		t.Fatalf("did not expect host device in common flags: %v", commonArgs)
+	}
+
+	args := buildArgsForModel("model", "", false)
 	if !hasArgPair(args, "--device", deviceForOS(runtime.GOOS)) {
 		t.Fatalf("expected device %q in args: %v", deviceForOS(runtime.GOOS), args)
 	}
@@ -240,6 +245,11 @@ func TestBuildArgsScopesSpeculativeDecodingToProfiles(t *testing.T) {
 	mtpArgs := buildArgsForConfig(modelConfigs["general"], 4096, 0.7, 9000, "", false, false)
 	if !hasArgPair(mtpArgs, "--spec-type", "draft-mtp") || !hasArgPair(mtpArgs, "--spec-draft-n-max", "2") {
 		t.Fatalf("expected MTP flags for general profile: %v", mtpArgs)
+	}
+
+	dflashArgs := buildArgsForConfig(modelConfigs["rp"], 4096, 0.5, 9000, "", false, false)
+	if !hasArgPair(dflashArgs, "--spec-type", "draft-dflash") || !hasArgPair(dflashArgs, "--spec-draft-n-max", "15") {
+		t.Fatalf("expected DFlash flags for rp profile: %v", dflashArgs)
 	}
 
 	creativeArgs := buildArgsForConfig(modelConfigs["creative"], 4096, 1.0, 9000, "", false, false)

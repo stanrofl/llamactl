@@ -198,12 +198,8 @@ func deviceForOS(goos string) string {
 	}
 }
 
-func buildArgsWithReasoning(template string, disableReasoning bool, loadMode string) []string {
-	if loadMode == "" {
-		loadMode = "mlock"
-	}
+func buildArgsWithReasoning(template string, disableReasoning bool) []string {
 	args := []string{
-		"--load-mode", loadMode,
 		"--batch-size", "512",
 		"--ubatch-size", "512",
 		"--device", deviceForOS(runtime.GOOS),
@@ -229,13 +225,14 @@ func buildArgsWithReasoning(template string, disableReasoning bool, loadMode str
 	return args
 }
 
-func buildArgsForModel(model, template string, disableReasoning bool, loadMode string) []string {
+func buildArgsForModel(model, template string, disableReasoning bool) []string {
 	args := []string{"-hf", model}
-	return append(args, buildArgsWithReasoning(template, disableReasoning, loadMode)...)
+	return append(args, buildArgsWithReasoning(template, disableReasoning)...)
 }
 
 func buildArgsForCustomModel(model string, ctxSize *int, temp *float64, port int, template string, disableReasoning, multimodal bool) []string {
-	args := buildArgsForModel(model, template, disableReasoning, "")
+	args := buildArgsForModel(model, template, disableReasoning)
+	args = append(args, "--load-mode", "mlock")
 	if !multimodal {
 		args = append(args, "--no-mmproj")
 	}
@@ -249,7 +246,10 @@ func buildArgsForCustomModel(model string, ctxSize *int, temp *float64, port int
 }
 
 func buildArgsForConfig(config ModelConfig, ctxSize int, temp float64, port int, template string, disableReasoning, multimodal bool) []string {
-	args := buildArgsForModel(config.Model, template, disableReasoning, config.LoadMode)
+	args := buildArgsForModel(config.Model, template, disableReasoning)
+	if config.LoadMode != "" {
+		args = append(args, "--load-mode", config.LoadMode)
+	}
 	if config.LazyMode != "" {
 		args = append(args, "--lazy-mode", config.LazyMode)
 	}

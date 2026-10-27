@@ -95,7 +95,7 @@ var modelConfigs = map[string]ModelConfig{
 		LazyMode:    "off",
 	},
 	"rp": {
-		Model:       "huihui-ai/Huihui-gemma-4-26B-A4B-it-qat-q4_0-unquantized-abliterated-GGUF:Q4_0",
+		Model:       "The-freezer/Muse-Glimmer-30B-Abliterated-GGUF:Q8_0",
 		ContextSize: 262144,
 		Temperature: 0.5,
 		TopK:        0,
@@ -104,7 +104,7 @@ var modelConfigs = map[string]ModelConfig{
 		RepeatPen:   1.1,
 		DryBase:     2.0,
 		DryMulti:    0.8,
-		SpecDecode:  "MTP",
+		SpecDecode:  "DFlash",
 		LoadMode:    "mlock",
 		LazyMode:    "off",
 	},
@@ -202,7 +202,6 @@ func buildArgsWithReasoning(template string, disableReasoning bool) []string {
 	args := []string{
 		"--batch-size", "512",
 		"--ubatch-size", "512",
-		"--device", deviceForOS(runtime.GOOS),
 		"--gpu-layers", "all",
 		"--flash-attn", "on",
 		"--host", "0.0.0.0",
@@ -227,7 +226,8 @@ func buildArgsWithReasoning(template string, disableReasoning bool) []string {
 
 func buildArgsForModel(model, template string, disableReasoning bool) []string {
 	args := []string{"-hf", model}
-	return append(args, buildArgsWithReasoning(template, disableReasoning)...)
+	args = append(args, buildArgsWithReasoning(template, disableReasoning)...)
+	return append(args, "--device", deviceForOS(runtime.GOOS))
 }
 
 func buildArgsForCustomModel(model string, ctxSize *int, temp *float64, port int, template string, disableReasoning, multimodal bool) []string {
@@ -259,6 +259,8 @@ func buildArgsForConfig(config ModelConfig, ctxSize int, temp float64, port int,
 	switch config.SpecDecode {
 	case "MTP":
 		args = append(args, "--spec-type", "draft-mtp", "--spec-draft-n-max", "2")
+	case "DFlash":
+		args = append(args, "--spec-type", "draft-dflash", "--spec-draft-n-max", "15")
 	}
 	args = append(args,
 		"--top-k", strconv.Itoa(config.TopK),

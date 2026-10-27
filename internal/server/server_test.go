@@ -21,7 +21,7 @@ func TestBuildArgsBindsToAllInterfaces(t *testing.T) {
 }
 
 func TestBuildArgsCanDisableReasoning(t *testing.T) {
-	args := buildArgsWithReasoning("", true, "mlock")
+	args := buildArgsWithReasoning("", true)
 	for index := range args {
 		if args[index] == "--reasoning" && index+1 < len(args) && args[index+1] == "off" {
 			return
@@ -44,7 +44,7 @@ func TestDeviceForOS(t *testing.T) {
 }
 
 func TestBuildArgsUsesHostDevice(t *testing.T) {
-	args := buildArgsWithReasoning("", false, "mlock")
+	args := buildArgsWithReasoning("", false)
 	if !hasArgPair(args, "--device", deviceForOS(runtime.GOOS)) {
 		t.Fatalf("expected device %q in args: %v", deviceForOS(runtime.GOOS), args)
 	}
@@ -117,7 +117,7 @@ func TestBuildArgsUsesConfiguredLazyMode(t *testing.T) {
 }
 
 func TestBuildArgsUsesTemplateFileFlag(t *testing.T) {
-	args := buildArgsWithReasoning("template.jinja", false, "mlock")
+	args := buildArgsWithReasoning("template.jinja", false)
 	if !hasArgPair(args, "--chat-template-file", "template.jinja") {
 		t.Fatalf("expected chat template file argument: %v", args)
 	}
@@ -227,7 +227,7 @@ func TestBuildArgsOmitsUnsetOptionalModelConfigFlags(t *testing.T) {
 	config := ModelConfig{Model: "model", TopP: 1.0}
 	args := buildArgsForConfig(config, 4096, 0.7, 9000, "", false, false)
 
-	for _, flag := range []string{"--repeat-penalty", "--dry-base", "--dry-multiplier", "--lazy-mode"} {
+	for _, flag := range []string{"--load-mode", "--repeat-penalty", "--dry-base", "--dry-multiplier", "--lazy-mode"} {
 		for _, arg := range args {
 			if arg == flag {
 				t.Errorf("did not expect unset optional flag %s in args: %v", flag, args)

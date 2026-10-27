@@ -67,7 +67,7 @@ var modelConfigs = map[string]ModelConfig{
 		LazyMode:    "on",
 	},
 	"thinking": {
-		Model:       "huihui-ai/Huihui-Qwen3.8-27B-abliterated-GGUF:UD-IQ4_XS",
+		Model:       "huihui-ai/Huihui-Qwen3.8-27B-abliterated-GGUF:UD-Q8_K_XL",
 		ContextSize: 262144,
 		Temperature: 0.5,
 		TopK:        0,
@@ -95,7 +95,7 @@ var modelConfigs = map[string]ModelConfig{
 		LazyMode:    "off",
 	},
 	"rp": {
-		Model:       "huihui-ai/Huihui-Qwen3.6-35B-A3B-abliterated-MTP-GGUF:Q8_0",
+		Model:       "huihui-ai/Huihui-gemma-4-26B-A4B-it-qat-q4_0-unquantized-abliterated-GGUF:Q4_0",
 		ContextSize: 262144,
 		Temperature: 0.5,
 		TopK:        0,

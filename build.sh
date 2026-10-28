@@ -56,14 +56,18 @@ if ! go_version=$(go version 2>&1); then
 fi
 printf 'Go: %s\n' "$go_version"
 
-# Prefer the git tag/commit; fall back to a timestamp when git or the repository is unavailable.
-version=""
+# Identify the build by its local build time and the current commit.
+build_time=$(date +%m%d%Y-%H%M)
+commit_hash=""
 if command -v git >/dev/null 2>&1; then
-    version=$(cd "$project_root" && git describe --tags --always --dirty 2>/dev/null) || version=""
+    commit_hash=$(cd "$project_root" && git rev-parse --verify HEAD 2>/dev/null) || commit_hash=""
 fi
-if [ -z "$version" ]; then
-    version=$(date +%y%m%d%H%M)
+if [ -n "$commit_hash" ]; then
+    commit_hash=$(printf '%s\n' "$commit_hash" | cut -c 1-8)
+else
+    commit_hash=unknown
 fi
+version=$build_time-$commit_hash
 
 ldflags="-X main.version=$version"
 printf '%s\n' 'Building binary...'

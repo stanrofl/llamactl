@@ -45,17 +45,6 @@ type CLIParams struct {
 
 // modelConfigs maps model type to configuration
 var modelConfigs = map[string]ModelConfig{
-	"general": {
-		Model:       "unsloth/gemma-4-26B-A4B-it-qat-GGUF:UD-Q4_K_XL",
-		ContextSize: 262144,
-		Temperature: 0.7,
-		TopK:        64,
-		TopP:        0.95,
-		MinP:        0.0,
-		SpecDecode:  "MTP",
-		LoadMode:    "mlock",
-		LazyMode:    "off",
-	},
 	"agentic": {
 		Model:       "unsloth/Qwen3.8-Flash-Next-GGUF:UD-IQ4_XS",
 		ContextSize: 262144,
@@ -91,7 +80,7 @@ var modelConfigs = map[string]ModelConfig{
 		RepeatPen:   1.1,
 		DryBase:     2.0,
 		DryMulti:    0.8,
-		SpecDecode:  "MTP",
+		SpecDecode:  "none",
 		LoadMode:    "mlock",
 		LazyMode:    "off",
 	},
@@ -105,6 +94,17 @@ var modelConfigs = map[string]ModelConfig{
 		RepeatPen:   1.1,
 		DryBase:     2.0,
 		DryMulti:    0.8,
+		SpecDecode:  "MTP",
+		LoadMode:    "mlock",
+		LazyMode:    "off",
+	},
+	"assistant": {
+		Model:       "unsloth/gemma-4-26B-A4B-it-qat-GGUF:UD-Q4_K_XL",
+		ContextSize: 262144,
+		Temperature: 0.7,
+		TopK:        64,
+		TopP:        0.95,
+		MinP:        0.0,
 		SpecDecode:  "MTP",
 		LoadMode:    "mlock",
 		LazyMode:    "off",

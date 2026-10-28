@@ -44,20 +44,31 @@ Write-Host "Go: $goVersion" -ForegroundColor Green
 # Build flags
 $buildFlags = @("-o=$OutputPath")
 
-# Prefer the git tag/commit; fall back to a timestamp when git or the repository is unavailable.
-$version = $null
+# Identify the build by its local build time and the current commit.
+$buildTime = Get-Date -Format "MMddyyyy-HHmm"
+$commitHash = $null
 if (Get-Command git -ErrorAction SilentlyContinue) {
     try {
-        $version = git -C $ProjectRoot describe --tags --always --dirty 2>$null
-        if ($LASTEXITCODE -ne 0) { $version = $null }
+        $commitHash = git -C $ProjectRoot rev-parse --verify HEAD 2>$null
+        if ($LASTEXITCODE -ne 0) { $commitHash = $null }
     }
     catch {
-        $version = $null
+        $commitHash = $null
     }
 }
-if (-not $version) {
-    $version = Get-Date -Format "yyMMddHHmm"
+if ($commitHash) {
+    $commitHash = ([string]$commitHash).Trim()
+    if ($commitHash.Length -ge 8) {
+        $commitHash = $commitHash.Substring(0, 8)
+    }
+    else {
+        $commitHash = "unknown"
+    }
 }
+else {
+    $commitHash = "unknown"
+}
+$version = "$buildTime-$commitHash"
 $ldflags = "-X main.version=$version"
 Write-Host "Building binary..." -ForegroundColor Yellow
 $buildFlags += "-ldflags=$ldflags"

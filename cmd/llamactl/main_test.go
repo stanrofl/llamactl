@@ -10,6 +10,31 @@ import (
 	"llamactl/internal/server"
 )
 
+func TestPrintVersionIncludesFullLlamaServerOutput(t *testing.T) {
+	var output bytes.Buffer
+	serverVersion := "version: 1.2.3 (abc123)\nbuilt with Go 1.27.3"
+	printVersion(&output, func() (string, error) {
+		return serverVersion, nil
+	})
+
+	want := "llamactl version " + version + "\n\n" + "llama-server version: 1.2.3 (abc123)\nbuilt with Go 1.27.3\n"
+	if output.String() != want {
+		t.Fatalf("version output = %q, want %q", output.String(), want)
+	}
+}
+
+func TestPrintVersionReportsMissingLlamaServer(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
+
+	var output bytes.Buffer
+	printVersion(&output, server.LlamaServerVersion)
+	if !strings.Contains(output.String(), "llama-server is not installed") || !strings.Contains(output.String(), "run 'llamactl install'") {
+		t.Fatalf("version output does not report the missing server and install command: %q", output.String())
+	}
+}
+
 func TestParseArgsListCommand(t *testing.T) {
 	opts, err := parseArgs([]string{"list"})
 	if err != nil || opts.profile != "list" {

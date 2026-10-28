@@ -172,7 +172,7 @@ func main() {
 			printUsage()
 			os.Exit(0)
 		case "--version":
-			fmt.Printf("llamactl version %s\n", version)
+			printVersion(os.Stdout, server.LlamaServerVersion)
 			os.Exit(0)
 		}
 	}
@@ -259,6 +259,20 @@ func main() {
 	if err := server.Run(params); err != nil {
 		fmt.Fprintf(os.Stderr, "Error: %v\n", err)
 		os.Exit(1)
+	}
+}
+
+func printVersion(output io.Writer, getServerVersion func() (string, error)) {
+	fmt.Fprintf(output, "llamactl version %s\n\n", version)
+	serverVersion, err := getServerVersion()
+	if err != nil {
+		fmt.Fprintln(output, err)
+		return
+	}
+	lines := strings.SplitN(serverVersion, "\n", 2)
+	fmt.Fprintf(output, "llama-server version: %s\n", strings.TrimPrefix(lines[0], "version: "))
+	if len(lines) > 1 {
+		fmt.Fprintln(output, lines[1])
 	}
 }
 

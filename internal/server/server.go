@@ -297,6 +297,11 @@ func CheckServerInstalled() (string, error) {
 	return llamacpp.CheckServerInstalled()
 }
 
+// LlamaServerVersion returns the full output of the managed llama-server --version command.
+func LlamaServerVersion() (string, error) {
+	return llamacpp.LlamaServerVersion()
+}
+
 // CheckPortAvailable reports whether a port can be bound by llama-server.
 func CheckPortAvailable(port int) error {
 	return instance.CheckPortAvailable(port)

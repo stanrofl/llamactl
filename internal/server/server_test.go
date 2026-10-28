@@ -185,6 +185,15 @@ func TestBuildArgsUsesConfiguredModel(t *testing.T) {
 	}
 }
 
+func TestBuildArgsUsesConfiguredSpecDraftModel(t *testing.T) {
+	config := modelConfigs["creative"]
+	args := buildArgsForConfig(config, 4096, 1.0, 9000, "", false, false)
+
+	if !hasArgPair(args, "--spec-draft-hf", config.SDModel) {
+		t.Fatalf("expected configured speculative draft model in args: %v", args)
+	}
+}
+
 func TestBuildArgsForCustomModelUsesGenericDefaults(t *testing.T) {
 	args := buildArgsForCustomModel("bartowski/Ling-3.0-tiny-GGUF:Q8_0", nil, nil, 9000, "", false, false)
 
@@ -232,7 +241,7 @@ func TestBuildArgsOmitsUnsetOptionalModelConfigFlags(t *testing.T) {
 	config := ModelConfig{Model: "model", TopP: 1.0}
 	args := buildArgsForConfig(config, 4096, 0.7, 9000, "", false, false)
 
-	for _, flag := range []string{"--load-mode", "--repeat-penalty", "--dry-base", "--dry-multiplier", "--lazy-mode"} {
+	for _, flag := range []string{"--load-mode", "--repeat-penalty", "--dry-base", "--dry-multiplier", "--lazy-mode", "--spec-draft-hf"} {
 		for _, arg := range args {
 			if arg == flag {
 				t.Errorf("did not expect unset optional flag %s in args: %v", flag, args)

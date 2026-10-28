@@ -24,6 +24,7 @@ type ModelConfig struct {
 	DryMulti    float64
 	RepeatPen   float64
 	SpecDecode  string
+	SDModel     string
 	LoadMode    string
 	LazyMode    string
 }
@@ -90,7 +91,8 @@ var modelConfigs = map[string]ModelConfig{
 		RepeatPen:   1.1,
 		DryBase:     2.0,
 		DryMulti:    0.8,
-		SpecDecode:  "none",
+		SpecDecode:  "MTP",
+		SDModel:     "huihui-ai/Huihui-gemma-4-31B-it-qat-q4_0-unquantized-abliterated-GGUF",
 		LoadMode:    "mlock",
 		LazyMode:    "off",
 	},
@@ -261,6 +263,9 @@ func buildArgsForConfig(config ModelConfig, ctxSize int, temp float64, port int,
 		args = append(args, "--spec-type", "draft-mtp", "--spec-draft-n-max", "2")
 	case "DFlash":
 		args = append(args, "--spec-type", "draft-dflash", "--spec-draft-n-max", "15")
+	}
+	if config.SDModel != "" {
+		args = append(args, "--spec-draft-hf", config.SDModel)
 	}
 	args = append(args,
 		"--top-k", strconv.Itoa(config.TopK),

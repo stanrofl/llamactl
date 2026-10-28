@@ -92,7 +92,6 @@ var modelConfigs = map[string]ModelConfig{
 		DryBase:     2.0,
 		DryMulti:    0.8,
 		SpecDecode:  "MTP",
-		SDModel:     "huihui-ai/Huihui-gemma-4-31B-it-qat-q4_0-unquantized-abliterated-GGUF",
 		LoadMode:    "mlock",
 		LazyMode:    "off",
 	},

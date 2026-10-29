@@ -99,7 +99,7 @@ func TestParseArgsInstallCommand(t *testing.T) {
 	}
 }
 
-func TestParseArgsDefaultsToGeneralProfile(t *testing.T) {
+func TestParseArgsDefaultsToVAProfile(t *testing.T) {
 	opts, err := parseArgs([]string{})
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
@@ -110,11 +110,11 @@ func TestParseArgsDefaultsToGeneralProfile(t *testing.T) {
 }
 
 func TestParseArgsAcceptsProfileAfterOptions(t *testing.T) {
-	opts, err := parseArgs([]string{"--port", "9000", "creative", "--verbose"})
+	opts, err := parseArgs([]string{"--port", "9000", "writing", "--verbose"})
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
-	if opts.profile != "creative" || opts.port != 9000 || !opts.verbose {
+	if opts.profile != "writing" || opts.port != 9000 || !opts.verbose {
 		t.Fatalf("unexpected options: %+v", opts)
 	}
 }
@@ -204,6 +204,8 @@ func TestParseArgsRejectsInvalidValues(t *testing.T) {
 		{"--background"},
 		{"--update"},
 		{"--bogus"},
+		{"creative"},
+		{"assistant"},
 		{"unknown-profile"},
 		{"--template", filepath.Join(t.TempDir(), "missing.jinja")},
 	}

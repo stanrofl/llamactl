@@ -58,22 +58,22 @@ llamactl update
 
 Pass a preset profile name to start `llama-server` with pre-configured model and sampling settings:
 
-- `general`
 - `agentic`
-- `thinking`
-- `creative`
 - `rp`
+- `thinking`
+- `va`
+- `writing`
 
-If options are provided without a profile name (for example, `llamactl --port 9000`), `general` is used by default.
+If options are provided without a profile name (for example, `llamactl --port 9000`), `va` is used by default.
 
 ### Examples
 
 ```sh
-# Start the general profile in the background (default port: 8888)
-llamactl general
+# Start the va profile in the background (default port: 8888)
+llamactl va
 
 # Start a specific profile on a custom port
-llamactl creative --port 9000
+llamactl writing --port 9000
 
 # Both instances can run at the same time; stop only the one on port 9000
 llamactl stop --port 9000

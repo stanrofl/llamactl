@@ -15,7 +15,7 @@ import (
 // version is set at build time via -ldflags -X main.version=<value>
 var version = "dev"
 
-const defaultProfile = "general"
+const defaultProfile = "va"
 
 func printUsage() {
 	fmt.Println(`Usage: llamactl [<type>] [options]
@@ -25,7 +25,7 @@ func printUsage() {
 	llamactl update
 
 Commands:
-	<type>    Start a preset model server (general, agentic, thinking, creative, rp)
+	<type>    Start a preset model server (agentic, rp, thinking, va, writing)
 	stop      Terminate the background server on --port (default: 8888)
 	list      List tracked background server instances
 	install   Clone and build llama.cpp from source

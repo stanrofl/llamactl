@@ -70,7 +70,7 @@ var modelConfigs = map[string]ModelConfig{
 		LoadMode:    "mlock",
 		LazyMode:    "off",
 	},
-	"creative": {
+	"writing": {
 		Model:       "llmfan46/gemma-4-Ortenzya-The-Creative-Wordsmith-31B-it-uncensored-heretic-GGUF:Q4_K_M",
 		ContextSize: 262144,
 		Temperature: 1.0,
@@ -98,7 +98,7 @@ var modelConfigs = map[string]ModelConfig{
 		LoadMode:    "mlock",
 		LazyMode:    "off",
 	},
-	"assistant": {
+	"va": {
 		Model:       "unsloth/gemma-4-26B-A4B-it-qat-GGUF:UD-Q4_K_XL",
 		ContextSize: 262144,
 		Temperature: 0.7,

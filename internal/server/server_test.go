@@ -83,7 +83,7 @@ func TestBuildArgsDoesNotDuplicateReasoningOverride(t *testing.T) {
 }
 
 func TestBuildArgsDefaultsReasoningOnForAllProfiles(t *testing.T) {
-	for _, modelType := range []string{"general", "agentic", "thinking", "creative", "rp"} {
+	for _, modelType := range []string{"agentic", "rp", "thinking", "va", "writing"} {
 		args := buildArgsForConfig(modelConfigs[modelType], 4096, 0.7, 9000, "", false, false)
 		if hasArg(args, "--reasoning") {
 			t.Fatalf("did not expect reasoning override by default for %s: %v", modelType, args)
@@ -93,10 +93,10 @@ func TestBuildArgsDefaultsReasoningOnForAllProfiles(t *testing.T) {
 
 func TestBuildArgsUsesConfiguredLoadMode(t *testing.T) {
 	for modelType, want := range map[string]string{
-		"general":  "mlock",
+		"va":       "mlock",
 		"agentic":  "mmap",
 		"thinking": "mlock",
-		"creative": "mlock",
+		"writing":  "mlock",
 		"rp":       "mlock",
 	} {
 		args := buildArgsForConfig(modelConfigs[modelType], 4096, 0.7, 9000, "", false, false)
@@ -108,10 +108,10 @@ func TestBuildArgsUsesConfiguredLoadMode(t *testing.T) {
 
 func TestBuildArgsUsesConfiguredLazyMode(t *testing.T) {
 	for modelType, want := range map[string]string{
-		"general":  "off",
+		"va":       "off",
 		"agentic":  "on",
 		"thinking": "off",
-		"creative": "off",
+		"writing":  "off",
 		"rp":       "off",
 	} {
 		args := buildArgsForConfig(modelConfigs[modelType], 4096, 0.7, 9000, "", false, false)
@@ -132,7 +132,7 @@ func TestBuildArgsUsesTemplateFileFlag(t *testing.T) {
 }
 
 func TestSupportedModelTypesAreStable(t *testing.T) {
-	expected := []string{"agentic", "creative", "general", "rp", "thinking"}
+	expected := []string{"agentic", "rp", "thinking", "va", "writing"}
 	if actual := SupportedModelTypes(); !reflect.DeepEqual(actual, expected) {
 		t.Fatalf("expected model types %v, got %v", expected, actual)
 	}
@@ -186,7 +186,7 @@ func TestBuildArgsUsesConfiguredModel(t *testing.T) {
 }
 
 func TestBuildArgsUsesConfiguredSpecDraftModel(t *testing.T) {
-	config := modelConfigs["creative"]
+	config := modelConfigs["writing"]
 	args := buildArgsForConfig(config, 4096, 1.0, 9000, "", false, false)
 
 	if !hasArgPair(args, "--spec-draft-hf", config.SDModel) {
@@ -224,7 +224,7 @@ func TestBuildArgsForCustomModelUsesExplicitOverrides(t *testing.T) {
 }
 
 func TestBuildArgsControlsMultimodalAtRuntime(t *testing.T) {
-	for _, modelType := range []string{"general", "agentic", "thinking", "creative", "rp"} {
+	for _, modelType := range []string{"agentic", "rp", "thinking", "va", "writing"} {
 		config := modelConfigs[modelType]
 		args := buildArgsForConfig(config, 4096, 0.7, 9000, "", false, false)
 		if !hasArg(args, "--no-mmproj") {
@@ -251,9 +251,9 @@ func TestBuildArgsOmitsUnsetOptionalModelConfigFlags(t *testing.T) {
 }
 
 func TestBuildArgsScopesSpeculativeDecodingToProfiles(t *testing.T) {
-	mtpArgs := buildArgsForConfig(modelConfigs["general"], 4096, 0.7, 9000, "", false, false)
+	mtpArgs := buildArgsForConfig(modelConfigs["va"], 4096, 0.7, 9000, "", false, false)
 	if !hasArgPair(mtpArgs, "--spec-type", "draft-mtp") || !hasArgPair(mtpArgs, "--spec-draft-n-max", "2") {
-		t.Fatalf("expected MTP flags for general profile: %v", mtpArgs)
+		t.Fatalf("expected MTP flags for va profile: %v", mtpArgs)
 	}
 
 	dflashArgs := buildArgsForConfig(modelConfigs["rp"], 4096, 0.5, 9000, "", false, false)
@@ -261,11 +261,11 @@ func TestBuildArgsScopesSpeculativeDecodingToProfiles(t *testing.T) {
 		t.Fatalf("expected DFlash flags for rp profile: %v", dflashArgs)
 	}
 
-	creativeArgs := buildArgsForConfig(modelConfigs["creative"], 4096, 1.0, 9000, "", false, false)
+	writingArgs := buildArgsForConfig(modelConfigs["writing"], 4096, 1.0, 9000, "", false, false)
 	for _, flag := range []string{"--spec-type", "--spec-draft-n-max"} {
-		for _, arg := range creativeArgs {
+		for _, arg := range writingArgs {
 			if arg == flag {
-				t.Fatalf("did not expect MTP flag %s for creative profile: %v", flag, creativeArgs)
+				t.Fatalf("did not expect MTP flag %s for writing profile: %v", flag, writingArgs)
 			}
 		}
 	}

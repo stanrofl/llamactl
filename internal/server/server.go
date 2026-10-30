@@ -71,7 +71,7 @@ var modelConfigs = map[string]ModelConfig{
 		LazyMode:    "off",
 	},
 	"writing": {
-		Model:       "llmfan46/gemma-4-Ortenzya-The-Creative-Wordsmith-31B-it-uncensored-heretic-GGUF:Q4_K_M",
+		Model:       "llmfan46/gemma-4-Ortenzya-The-Creative-Wordsmith-31B-it-uncensored-heretic-GGUF:Q8_K_M",
 		ContextSize: 262144,
 		Temperature: 1.0,
 		TopK:        0,

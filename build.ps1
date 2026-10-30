@@ -1,10 +1,10 @@
 # Build script for llamactl Go project
 # Usage:
 #   .\build.ps1              - Build binary
-#   .\build.ps1 -OutDir .\bin - Build binary to a custom directory
+#   .\build.ps1 -Release     - Build binary to $HOME/bin
 
 param (
-    [string]$OutDir
+    [switch]$Release
 )
 
 $ErrorActionPreference = "Stop"
@@ -12,21 +12,14 @@ $ErrorActionPreference = "Stop"
 $ProjectRoot = (Resolve-Path -LiteralPath $PSScriptRoot).Path
 $BinaryName = "llamactl.exe"
 
-if ($OutDir) {
-    if ([System.IO.Path]::IsPathRooted($OutDir)) {
-        $ResolvedOutDir = [System.IO.Path]::GetFullPath($OutDir)
+$OutputDir = $ProjectRoot
+if ($Release) {
+    $OutputDir = Join-Path $HOME "bin"
+    if (-not (Test-Path -LiteralPath $OutputDir)) {
+        New-Item -ItemType Directory -Path $OutputDir -Force | Out-Null
     }
-    else {
-        $ResolvedOutDir = [System.IO.Path]::GetFullPath((Join-Path (Get-Location) $OutDir))
-    }
-    if (-not (Test-Path -LiteralPath $ResolvedOutDir)) {
-        New-Item -ItemType Directory -Path $ResolvedOutDir -Force | Out-Null
-    }
-    $OutputPath = Join-Path $ResolvedOutDir $BinaryName
 }
-else {
-    $OutputPath = Join-Path $ProjectRoot $BinaryName
-}
+$OutputPath = Join-Path $OutputDir $BinaryName
 
 Write-Host "========================================" -ForegroundColor Cyan
 Write-Host "  llamactl Build Script" -ForegroundColor Cyan

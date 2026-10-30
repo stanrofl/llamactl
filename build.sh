@@ -4,25 +4,16 @@ set -eu
 
 usage() {
     printf '%s\n' \
-        'Usage: ./build.sh [--out-dir DIR]' \
-        '  --out-dir DIR   Write the binary to DIR (relative to the current directory)'
+        'Usage: ./build.sh [--release]' \
+        '  --release   Write the binary to $HOME/bin'
 }
 
-out_dir=
+release=0
 
 while [ "$#" -gt 0 ]; do
     case "$1" in
-        --out-dir|-OutDir)
-            if [ "$#" -lt 2 ]; then
-                printf '%s\n' "Error: $1 requires a directory." >&2
-                usage >&2
-                exit 2
-            fi
-            out_dir=$2
-            shift
-            ;;
-        --out-dir=*)
-            out_dir=${1#*=}
+        --release)
+            release=1
             ;;
         --help|-h)
             usage
@@ -38,11 +29,12 @@ while [ "$#" -gt 0 ]; do
 done
 
 project_root=$(CDPATH= cd "$(dirname "$0")" && pwd)
-if [ -n "$out_dir" ]; then
-    case "$out_dir" in
-        /*) resolved_out_dir=$out_dir ;;
-        *) resolved_out_dir=$PWD/$out_dir ;;
-    esac
+if [ "$release" -eq 1 ]; then
+    if [ -z "${HOME:-}" ]; then
+        printf '%s\n' 'Error: HOME is not set; cannot determine the release directory.' >&2
+        exit 1
+    fi
+    resolved_out_dir=$HOME/bin
 else
     resolved_out_dir=$project_root
 fi

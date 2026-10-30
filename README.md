@@ -17,16 +17,16 @@ A CLI tool for installing, updating, and running [llama.cpp](https://github.com/
 
 ```sh
 ./build.sh
-# Or output to a specific directory (e.g. ~/.local/bin):
-./build.sh --out-dir ~/.local/bin
+# Or build for release to $HOME/bin:
+./build.sh --release
 ```
 
 **Windows (PowerShell):**
 
 ```powershell
 .\build.ps1
-# Or output to a specific directory:
-.\build.ps1 -OutDir .\bin
+# Or build for release to $HOME/bin:
+.\build.ps1 -Release
 ```
 
 ### 3. Install `llama-server`

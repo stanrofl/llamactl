@@ -46,13 +46,14 @@ type CLIParams struct {
 // modelConfigs maps model type to configuration
 var modelConfigs = map[string]ModelConfig{
 	"agentic": {
-		Model:       "unsloth/Qwen3.8-Flash-Next-GGUF:UD-IQ4_XS",
+		Model:       "AtomicChat/Qwen3.8-Flash-Next-GGUF:Q4_K_M",
 		ContextSize: 262144,
 		Temperature: 1.0,
 		TopK:        0,
 		TopP:        1.0,
 		MinP:        0.08,
 		SpecDecode:  "MTP",
+		SDModel:     "unsloth/Qwen3.8-Flash-Next-GGUF",
 		LoadMode:    "mmap",
 		LazyMode:    "on",
 	},

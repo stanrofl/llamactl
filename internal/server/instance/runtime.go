@@ -1,8 +1,10 @@
 package instance
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"os"
 	"os/exec"
@@ -16,16 +18,44 @@ const (
 	// readyTimeout bounds how long a background launch waits for the model to load.
 	readyTimeout = 5 * time.Minute
 	// stopGracePeriod is how long Stop waits after SIGTERM before sending SIGKILL.
-	stopGracePeriod = 10 * time.Second
+	stopGracePeriod    = 10 * time.Second
+	modelLookupTimeout = time.Second
 )
 
 func clientURL(port int) string {
 	return fmt.Sprintf("http://localhost:%d", port)
 }
 
+func lookupModelName(port int) string {
+	client := &http.Client{Timeout: modelLookupTimeout}
+	response, err := client.Get(clientURL(port) + "/v1/models")
+	if err != nil {
+		return ""
+	}
+	defer response.Body.Close()
+	if response.StatusCode != http.StatusOK {
+		return ""
+	}
+
+	var models struct {
+		Data []struct {
+			ID string `json:"id"`
+		} `json:"data"`
+	}
+	if err := json.NewDecoder(io.LimitReader(response.Body, 1<<20)).Decode(&models); err != nil {
+		return ""
+	}
+	for _, model := range models.Data {
+		if name := strings.TrimSpace(model.ID); name != "" {
+			return name
+		}
+	}
+	return ""
+}
+
 // launchBackground starts llama-server detached from llamactl and waits until it is ready or has failed.
 func LaunchBackground(binary string, args []string, model string, ctxSize, port int) error {
-	launch, err := startBackground(binary, args, port)
+	launch, err := startBackground(binary, args, model, port)
 	if err != nil {
 		return err
 	}

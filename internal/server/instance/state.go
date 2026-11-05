@@ -34,6 +34,7 @@ type processOwner struct {
 type instanceState struct {
 	Version  int             `json:"version"`
 	Port     int             `json:"port"`
+	Model    string          `json:"model,omitempty"`
 	PID      int             `json:"pid"`
 	Identity processIdentity `json:"identity"`
 	Token    string          `json:"token"`

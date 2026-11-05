@@ -70,7 +70,7 @@ func TestLifecycleHelperProcess(t *testing.T) {
 		if err != nil {
 			os.Exit(1)
 		}
-		launch, err := startBackground(binary, helperArgs("server", port, args[2]), port)
+		launch, err := startBackground(binary, helperArgs("server", port, args[2]), "", port)
 		if err != nil {
 			fmt.Fprintln(os.Stderr, err)
 			os.Exit(1)
@@ -134,7 +134,7 @@ func registerProcessCleanup(t *testing.T, state instanceState) {
 
 func startTestServer(t *testing.T, binary, mode string, port int, marker string) backgroundLaunch {
 	t.Helper()
-	launch, err := startBackground(binary, helperArgs(mode, port, marker), port)
+	launch, err := startBackground(binary, helperArgs(mode, port, marker), "", port)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -334,7 +334,7 @@ func TestStopIdentityMismatchDoesNotSignalReplacement(t *testing.T) {
 func TestFailedBackgroundLaunchAndEarlyExitPreserveDiagnostics(t *testing.T) {
 	useTempHome(t)
 	port := freeTestPort(t)
-	if _, err := startBackground(filepath.Join(t.TempDir(), "missing"), nil, port); err == nil {
+	if _, err := startBackground(filepath.Join(t.TempDir(), "missing"), nil, "", port); err == nil {
 		t.Fatal("missing executable should fail")
 	}
 	if ref := readTestInstance(t, port); ref != nil {
@@ -524,7 +524,7 @@ func TestStaleStateRecoveryAndLogFailureIsolation(t *testing.T) {
 	if err := os.Mkdir(otherLog, 0700); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := startBackground(testBinary(t), helperArgs("server", otherPort, "never-started"), otherPort); err == nil {
+	if _, err := startBackground(testBinary(t), helperArgs("server", otherPort, "never-started"), "", otherPort); err == nil {
 		t.Fatal("log creation failure should fail launch")
 	}
 	if _, err := os.Stat(otherPath); !errors.Is(err, os.ErrNotExist) {

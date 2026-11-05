@@ -21,7 +21,7 @@ func (launch backgroundLaunch) ref() instanceRef {
 	return instanceRef{path: launch.path, state: launch.state}
 }
 
-func startBackground(binary string, args []string, port int) (backgroundLaunch, error) {
+func startBackground(binary string, args []string, model string, port int) (backgroundLaunch, error) {
 	var launch backgroundLaunch
 	if err := validatePort(port); err != nil {
 		return launch, err
@@ -83,7 +83,7 @@ func startBackground(binary string, args []string, port int) (backgroundLaunch, 
 		}
 		launch = backgroundLaunch{
 			state: instanceState{
-				Version: 1, Port: port, PID: cmd.Process.Pid, Identity: identity,
+				Version: 1, Port: port, Model: model, PID: cmd.Process.Pid, Identity: identity,
 				Token: token, Status: "running",
 			},
 			path: path, logPath: logPath, exited: exited,

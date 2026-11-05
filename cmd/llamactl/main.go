@@ -285,15 +285,19 @@ func printInstanceList(output io.Writer, instances []server.InstanceInfo) error 
 	if len(instances) == 0 {
 		return nil
 	}
-	if _, err := fmt.Fprintln(output, "PORT\tPID\tSTATUS\tLOG"); err != nil {
+	if _, err := fmt.Fprintln(output, "PORT\tMODEL\tPID\tSTATUS\tLOG"); err != nil {
 		return err
 	}
 	for _, instance := range instances {
+		model := strings.Join(strings.Fields(instance.Model), " ")
+		if model == "" {
+			model = "-"
+		}
 		status := instance.Status
 		if instance.Legacy {
 			status += " (legacy)"
 		}
-		if _, err := fmt.Fprintf(output, "%d\t%d\t%s\t%s\n", instance.Port, instance.PID, status, instance.LogPath); err != nil {
+		if _, err := fmt.Fprintf(output, "%d\t%s\t%d\t%s\t%s\n", instance.Port, model, instance.PID, status, instance.LogPath); err != nil {
 			return err
 		}
 		if instance.Problem != "" {

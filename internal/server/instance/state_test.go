@@ -28,6 +28,7 @@ func testState(t *testing.T, port int) instanceState {
 
 func TestInstanceStateRoundTripAndValidation(t *testing.T) {
 	state := testState(t, 9000)
+	state.Model = "org/model:Q4_K_M"
 	path, logPath := instancePaths(t.TempDir(), 9000)
 	if filepath.Base(path) != "llama-server-9000.json" || filepath.Base(logPath) != "llama-server-9000.log" {
 		t.Fatalf("unexpected per-port paths: %s, %s", path, logPath)
@@ -37,7 +38,7 @@ func TestInstanceStateRoundTripAndValidation(t *testing.T) {
 		t.Fatal(err)
 	}
 	loaded, err := readState(path, 9000)
-	if err != nil || loaded == nil || loaded.state.Token != state.Token || loaded.state.Identity != state.Identity {
+	if err != nil || loaded == nil || loaded.state.Token != state.Token || loaded.state.Identity != state.Identity || loaded.state.Model != state.Model {
 		t.Fatalf("invalid state round trip: %+v, %v", loaded, err)
 	}
 	if _, err := readState(path, 9001); err == nil {
@@ -99,7 +100,7 @@ func TestCorruptAndConflictingStateIsNotDiscarded(t *testing.T) {
 	if err := Stop(port); err == nil {
 		t.Fatal("corrupt state should fail")
 	}
-	if _, err := startBackground(testBinary(t), nil, port); err == nil {
+	if _, err := startBackground(testBinary(t), nil, "", port); err == nil {
 		t.Fatal("launch should not overwrite corrupt state")
 	}
 	if got, err := os.ReadFile(path); err != nil || string(got) != string(data) {

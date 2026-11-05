@@ -56,7 +56,7 @@ func TestParseArgsListCommand(t *testing.T) {
 func TestPrintInstanceList(t *testing.T) {
 	var output bytes.Buffer
 	instances := []server.InstanceInfo{
-		{Port: 9000, PID: 123, Status: "running", LogPath: "/tmp/llama-server-9000.log"},
+		{Port: 9000, Model: "org/model:Q4_K_M", PID: 123, Status: "running", LogPath: "/tmp/llama-server-9000.log"},
 		{Port: 8888, PID: 456, Status: "stale", Legacy: true, Problem: "process identity changed"},
 	}
 	if err := printInstanceList(&output, instances); err != nil {
@@ -64,9 +64,9 @@ func TestPrintInstanceList(t *testing.T) {
 	}
 	text := output.String()
 	for _, want := range []string{
-		"PORT\tPID\tSTATUS\tLOG",
-		"9000\t123\trunning\t/tmp/llama-server-9000.log",
-		"8888\t456\tstale (legacy)",
+		"PORT\tMODEL\tPID\tSTATUS\tLOG",
+		"9000\torg/model:Q4_K_M\t123\trunning\t/tmp/llama-server-9000.log",
+		"8888\t-\t456\tstale (legacy)",
 		"process identity changed",
 	} {
 		if !strings.Contains(text, want) {

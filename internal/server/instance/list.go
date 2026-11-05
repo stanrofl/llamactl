@@ -12,6 +12,7 @@ import (
 
 type InstanceInfo struct {
 	Port      int
+	Model     string
 	PID       int
 	Status    string
 	LogPath   string
@@ -38,6 +39,7 @@ func List() ([]InstanceInfo, error) {
 			}
 			if ref != nil {
 				info.PID = ref.state.PID
+				info.Model = ref.state.Model
 				info.Legacy = ref.state.Legacy
 				_, processErr := matchingProcess(ref.state)
 				switch {
@@ -122,6 +124,12 @@ func List() ([]InstanceInfo, error) {
 	})
 	if err != nil {
 		return instances, err
+	}
+	for index := range instances {
+		if instances[index].Model != "" || (instances[index].Status != "running" && instances[index].Status != "stopping") {
+			continue
+		}
+		instances[index].Model = lookupModelName(instances[index].Port)
 	}
 
 	sort.Slice(instances, func(i, j int) bool {

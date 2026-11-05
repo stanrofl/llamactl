@@ -104,9 +104,11 @@ Use `llamactl stop --port 9000` (or `llamactl --port 9000 stop`) to stop only th
 instance. Bare `llamactl stop` always targets port `8888`; it does not select an
 arbitrary instance or stop every instance. Only `--port` is accepted with `stop`.
 Use `llamactl list` to show tracked background instances in port order, with
-their PID, running/stopping/stale/unknown status, and log path. Legacy instances
-are marked as such. Corrupt state and process-inspection errors are displayed
-and cause the command to return an error rather than silently omit a record.
+their model identifier, PID, running/stopping/stale/unknown status, and log path.
+For older live records without a stored model identifier, `list` queries the
+server endpoint when available. Legacy instances are marked as such. Corrupt
+state and process-inspection errors are displayed and cause the command to
+return an error rather than silently omit a record.
 Foreground instances started with `--verbose` remain terminal-managed and
 are not included in the list; they should be stopped from their terminal.
 Instances started outside llamactl are not listed.

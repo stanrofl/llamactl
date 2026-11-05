@@ -1,8 +1,12 @@
 package instance
 
 import (
+	"net"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 )
@@ -17,6 +21,7 @@ func TestListManagedInstancesByPortAndStatus(t *testing.T) {
 	stale := testState(t, 7000)
 	stale.Identity.Started += "-replaced"
 	running := testState(t, 9000)
+	running.Model = "org/running-model:Q4_K_M"
 	stopping := testState(t, 12000)
 	stopping.Status = "stopping"
 	ownerIdentity, err := inspectProcess(os.Getpid())
@@ -52,19 +57,20 @@ func TestListManagedInstancesByPortAndStatus(t *testing.T) {
 
 	want := []struct {
 		port   int
+		model  string
 		status string
 		legacy bool
 	}{
 		{port: 6000, status: "unknown"},
 		{port: 7000, status: "stale"},
 		{port: 8000, status: "stale", legacy: true},
-		{port: 9000, status: "running"},
+		{port: 9000, model: "org/running-model:Q4_K_M", status: "running"},
 		{port: 12000, status: "stopping"},
 	}
 	for index, expected := range want {
 		actual := instances[index]
-		if actual.Port != expected.port || actual.Status != expected.status || actual.Legacy != expected.legacy {
-			t.Errorf("instance %d = %+v, want port=%d status=%s legacy=%t", index, actual, expected.port, expected.status, expected.legacy)
+		if actual.Port != expected.port || actual.Model != expected.model || actual.Status != expected.status || actual.Legacy != expected.legacy {
+			t.Errorf("instance %d = %+v, want port=%d model=%q status=%s legacy=%t", index, actual, expected.port, expected.model, expected.status, expected.legacy)
 		}
 		if expected.status == "unknown" && actual.Problem == "" {
 			t.Errorf("unknown instance %d has no diagnostic: %+v", index, actual)
@@ -76,6 +82,43 @@ func TestListManagedInstancesByPortAndStatus(t *testing.T) {
 	}
 	if got, err := os.ReadFile(corruptPath); err != nil || string(got) != string(corruptData) {
 		t.Fatalf("list changed corrupt state: %q, %v", got, err)
+	}
+}
+
+func TestListResolvesModelFromServerForOldState(t *testing.T) {
+	home := useTempHome(t)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/v1/models" {
+			http.NotFound(w, r)
+			return
+		}
+		_, _ = w.Write([]byte(`{"data":[{"id":"org/model:Q4_K_M"}]}`))
+	}))
+	defer server.Close()
+
+	_, portText, err := net.SplitHostPort(server.Listener.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	port, err := strconv.Atoi(portText)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := filepath.Join(home, ".llamactl")
+	if err := os.MkdirAll(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	statePath, _ := instancePaths(dir, port)
+	if err := saveState(instanceRef{path: statePath, state: testState(t, port)}); err != nil {
+		t.Fatal(err)
+	}
+
+	instances, err := List()
+	if err != nil || len(instances) != 1 {
+		t.Fatalf("expected one listed instance, got %+v, %v", instances, err)
+	}
+	if instances[0].Model != "org/model:Q4_K_M" {
+		t.Fatalf("model = %q, want endpoint model name", instances[0].Model)
 	}
 }
 

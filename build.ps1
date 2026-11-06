@@ -38,7 +38,7 @@ Write-Host "Go: $goVersion" -ForegroundColor Green
 $buildFlags = @("-o=$OutputPath")
 
 # Identify the build by its local build time and the current commit.
-$buildTime = Get-Date -Format "MMddyyyy-HHmm"
+$buildTime = Get-Date -Format "yyyyMMddHHmm"
 $commitHash = $null
 if (Get-Command git -ErrorAction SilentlyContinue) {
     try {

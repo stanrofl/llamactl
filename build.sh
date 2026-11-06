@@ -49,7 +49,7 @@ fi
 printf 'Go: %s\n' "$go_version"
 
 # Identify the build by its local build time and the current commit.
-build_time=$(date +%m%d%Y-%H%M)
+build_time=$(date +%Y%m%d%H%M)
 commit_hash=""
 if command -v git >/dev/null 2>&1; then
     commit_hash=$(cd "$project_root" && git rev-parse --verify HEAD 2>/dev/null) || commit_hash=""

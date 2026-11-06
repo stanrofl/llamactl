@@ -52,6 +52,8 @@ llamactl stop [--port <number>]
 llamactl list
 llamactl install
 llamactl update
+llamactl help
+llamactl version
 ```
 
 ### Profiles
@@ -147,5 +149,3 @@ start/stop commands; do not mix old and new versions concurrently.
 | `--multimodal` | Enable multimodal projection (`mmproj` is disabled by default) |
 | `--disable-reasoning` | Disable model reasoning (`--reasoning off`) |
 | `--verbose` | Run in the foreground with console output instead of background mode (background logs: `~/.llamactl/llama-server-<port>.log`) |
-| `--help`, `-h` | Show help |
-| `--version` | Show version information |

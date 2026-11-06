@@ -19,12 +19,16 @@ const defaultProfile = "va"
 
 func printUsage() {
 	fmt.Println(`Usage: llamactl [<type>] [options]
+	llamactl help
+	llamactl version
 	llamactl stop [--port <number>]
 	llamactl list
 	llamactl install
 	llamactl update
 
 Commands:
+	help      Show this help message
+	version   Show version information
 	<type>    Start a preset model server (agentic, rp, thinking, va, writing)
 	stop      Terminate the background server on --port (default: 8888)
 	list      List tracked background server instances
@@ -39,9 +43,7 @@ Options:
 	--temp <number>      Sampling temperature
 	--multimodal         Enable multimodal model support
   	--disable-reasoning  Disable model reasoning
-	--verbose            Run llama-server with its default console output mode
-	--help               Show this help message
-	--version            Show version information`)
+	--verbose            Run llama-server with its default console output mode`)
 }
 
 type cliOptions struct {
@@ -66,6 +68,13 @@ func (o cliOptions) isSet(name string) bool {
 // parseArgs parses and validates the command line, accepting the profile before or after options.
 func parseArgs(args []string) (cliOptions, error) {
 	var opts cliOptions
+	if len(args) > 0 && (args[0] == "help" || args[0] == "version") {
+		if len(args) > 1 {
+			return opts, fmt.Errorf("'%s' cannot be combined with other arguments", args[0])
+		}
+		opts.profile = args[0]
+		return opts, nil
+	}
 	if len(args) > 0 && args[0] == "list" {
 		if len(args) > 1 {
 			return opts, errors.New("'list' cannot be combined with other arguments")
@@ -111,6 +120,9 @@ func parseArgs(args []string) (cliOptions, error) {
 		}
 		if opts.profileGiven {
 			return opts, fmt.Errorf("unexpected argument '%s'", rest[0])
+		}
+		if rest[0] == "help" || rest[0] == "version" {
+			return opts, fmt.Errorf("'%s' cannot be combined with other arguments", rest[0])
 		}
 		if rest[0] == "install" {
 			return opts, errors.New("'install' cannot be combined with other arguments")
@@ -166,17 +178,6 @@ func parseArgs(args []string) (cliOptions, error) {
 
 func main() {
 	args := os.Args[1:]
-	for _, arg := range args {
-		switch arg {
-		case "--help", "-h":
-			printUsage()
-			os.Exit(0)
-		case "--version":
-			printVersion(os.Stdout, server.LlamaServerVersion)
-			os.Exit(0)
-		}
-	}
-
 	if len(args) == 0 {
 		printUsage()
 		os.Exit(1)
@@ -185,8 +186,18 @@ func main() {
 	opts, err := parseArgs(args)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "Error: %v\n", err)
-		fmt.Fprintln(os.Stderr, "Run 'llamactl --help' for usage.")
+		fmt.Fprintln(os.Stderr, "Run 'llamactl help' for usage.")
 		os.Exit(1)
+	}
+
+	if opts.profile == "help" {
+		printUsage()
+		return
+	}
+
+	if opts.profile == "version" {
+		printVersion(os.Stdout, server.LlamaServerVersion)
+		return
 	}
 
 	if opts.profile == "install" {

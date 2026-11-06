@@ -53,6 +53,28 @@ func TestParseArgsListCommand(t *testing.T) {
 	}
 }
 
+func TestParseArgsHelpAndVersionCommands(t *testing.T) {
+	for _, command := range []string{"help", "version"} {
+		t.Run(command, func(t *testing.T) {
+			opts, err := parseArgs([]string{command})
+			if err != nil || opts.profile != command {
+				t.Fatalf("expected standalone %s command, got %+v, %v", command, opts, err)
+			}
+			for _, args := range [][]string{{command, "--port", "9000"}, {command, "va"}, {"--port", "9000", command}} {
+				if _, err := parseArgs(args); err == nil {
+					t.Errorf("expected %s command arguments %v to be rejected", command, args)
+				}
+			}
+		})
+	}
+
+	for _, args := range [][]string{{"--help"}, {"-h"}, {"--version"}} {
+		if _, err := parseArgs(args); err == nil {
+			t.Errorf("expected flag-style command %v to be rejected", args)
+		}
+	}
+}
+
 func TestPrintInstanceList(t *testing.T) {
 	var output bytes.Buffer
 	instances := []server.InstanceInfo{

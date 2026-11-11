@@ -51,7 +51,7 @@ func TestSourceBuildPlanForOS(t *testing.T) {
 			if !hasArg(plan.configureArgs, "-DLLAMA_OPENSSL=ON") {
 				t.Fatalf("configure args %v do not enable OpenSSL", plan.configureArgs)
 			}
-	for _, cacheVariable := range []string{
+			for _, cacheVariable := range []string{
 				"OPENSSL_INCLUDE_DIR",
 				"OPENSSL_*_LIBRARY",
 				"LIB_EAY_LIBRARY_*",
@@ -156,6 +156,120 @@ func TestUpdateLlamaCPPPullsMasterAndRebuilds(t *testing.T) {
 	assertOpenSSLProbe(t, commands[0])
 	if !reflect.DeepEqual(commands[1:], want) {
 		t.Fatalf("commands after OpenSSL check = %#v, want %#v", commands[1:], want)
+	}
+}
+
+func TestResolveBuildNumberCommit(t *testing.T) {
+	graph := "a\nb a\nc a\nd b c\ne d\n"
+	tests := []struct {
+		name        string
+		buildNumber int
+		wantCommit  string
+		wantError   string
+	}{
+		{name: "unique", buildNumber: 4, wantCommit: "d"},
+		{name: "missing", buildNumber: 3, wantError: "was not found"},
+		{name: "ambiguous", buildNumber: 2, wantError: "is ambiguous"},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			runner := func(name string, args ...string) (string, error) {
+				if name != "git" || !reflect.DeepEqual(args, []string{"-C", "/repo", "rev-list", "--parents", "--topo-order", "--reverse", "FETCH_HEAD"}) {
+					t.Fatalf("unexpected command: %s %v", name, args)
+				}
+				return graph, nil
+			}
+
+			commit, err := resolveBuildNumberCommit("/repo", test.buildNumber, runner)
+			if test.wantError != "" {
+				if err == nil || !strings.Contains(err.Error(), test.wantError) {
+					t.Fatalf("expected error containing %q, got %q", test.wantError, err)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			if commit != test.wantCommit {
+				t.Fatalf("commit = %q, want %q", commit, test.wantCommit)
+			}
+		})
+	}
+}
+
+func TestUpdateLlamaCPPSwitchesToSelectedRevisionAndRebuilds(t *testing.T) {
+	graph := "a\nb a\nc a\nd b c\ne d\n"
+	tests := []struct {
+		name           string
+		commit         string
+		buildNumber    int
+		useBuildNumber bool
+		resolvedCommit string
+	}{
+		{name: "commit", commit: "abc123", resolvedCommit: "resolved-sha"},
+		{name: "build", buildNumber: 4, useBuildNumber: true, resolvedCommit: "d"},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			paths := llamaPathsForHome(t.TempDir(), "darwin")
+			if err := os.MkdirAll(filepath.Join(paths.repoDir, ".git"), 0755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.MkdirAll(paths.binDir, 0755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(paths.serverBinary, []byte("binary"), 0755); err != nil {
+				t.Fatal(err)
+			}
+
+			var commands []commandInvocation
+			runner := func(name string, args ...string) error {
+				commands = append(commands, commandInvocation{name: name, args: append([]string(nil), args...)})
+				return nil
+			}
+			var outputCommands []commandInvocation
+			outputRunner := func(name string, args ...string) (string, error) {
+				outputCommands = append(outputCommands, commandInvocation{name: name, args: append([]string(nil), args...)})
+				if test.useBuildNumber {
+					return graph, nil
+				}
+				return test.resolvedCommit + "\n", nil
+			}
+
+			var buildNumber *int
+			if test.useBuildNumber {
+				buildNumber = &test.buildNumber
+			}
+			if err := updateLlamaCPPWithTarget(paths, "darwin", test.commit, buildNumber, runner, outputRunner); err != nil {
+				t.Fatal(err)
+			}
+
+			plan, err := sourceBuildPlanForOS("darwin", paths)
+			if err != nil {
+				t.Fatal(err)
+			}
+			wantCommands := []commandInvocation{
+				{name: "git", args: []string{"-C", paths.repoDir, "fetch", "--no-tags", "origin", "master"}},
+				{name: "git", args: []string{"-C", paths.repoDir, "switch", "--detach", test.resolvedCommit}},
+				{name: "cmake", args: plan.configureArgs},
+				{name: "cmake", args: plan.buildArgs},
+			}
+			if len(commands) != len(wantCommands)+1 {
+				t.Fatalf("commands = %#v, want OpenSSL check followed by %#v", commands, wantCommands)
+			}
+			assertOpenSSLProbe(t, commands[0])
+			if !reflect.DeepEqual(commands[1:], wantCommands) {
+				t.Fatalf("commands after OpenSSL check = %#v, want %#v", commands[1:], wantCommands)
+			}
+
+			wantOutputCommand := commandInvocation{name: "git", args: []string{"-C", paths.repoDir, "rev-parse", "--verify", "--end-of-options", test.commit + "^{commit}"}}
+			if test.useBuildNumber {
+				wantOutputCommand = commandInvocation{name: "git", args: []string{"-C", paths.repoDir, "rev-list", "--parents", "--topo-order", "--reverse", "FETCH_HEAD"}}
+			}
+			if !reflect.DeepEqual(outputCommands, []commandInvocation{wantOutputCommand}) {
+				t.Fatalf("output commands = %#v, want %#v", outputCommands, []commandInvocation{wantOutputCommand})
+			}
+		})
 	}
 }
 

@@ -186,7 +186,7 @@ func TestBuildArgsUsesConfiguredModel(t *testing.T) {
 }
 
 func TestBuildArgsUsesConfiguredSpecDraftModel(t *testing.T) {
-	config := modelConfigs["writing"]
+	config := modelConfigs["agentic"]
 	args := buildArgsForConfig(config, 4096, 1.0, 9000, "", false, false)
 
 	if !hasArgPair(args, "--spec-draft-hf", config.SDModel) {
@@ -256,16 +256,16 @@ func TestBuildArgsScopesSpeculativeDecodingToProfiles(t *testing.T) {
 		t.Fatalf("expected MTP flags for va profile: %v", mtpArgs)
 	}
 
-	dflashArgs := buildArgsForConfig(modelConfigs["rp"], 4096, 0.5, 9000, "", false, false)
-	if !hasArgPair(dflashArgs, "--spec-type", "draft-dflash") || !hasArgPair(dflashArgs, "--spec-draft-n-max", "15") {
-		t.Fatalf("expected DFlash flags for rp profile: %v", dflashArgs)
+	rpArgs := buildArgsForConfig(modelConfigs["rp"], 4096, 0.5, 9000, "", false, false)
+	if !hasArgPair(rpArgs, "--spec-type", "draft-mtp") || !hasArgPair(rpArgs, "--spec-draft-n-max", "2") {
+		t.Fatalf("expected MTP flags for rp profile: %v", rpArgs)
 	}
 
 	writingArgs := buildArgsForConfig(modelConfigs["writing"], 4096, 1.0, 9000, "", false, false)
-	for _, flag := range []string{"--spec-type", "--spec-draft-n-max"} {
+	for _, flag := range []string{"--spec-type", "--spec-draft-n-max", "--spec-draft-hf"} {
 		for _, arg := range writingArgs {
 			if arg == flag {
-				t.Fatalf("did not expect MTP flag %s for writing profile: %v", flag, writingArgs)
+				t.Fatalf("did not expect speculative decoding flag %s for writing profile: %v", flag, writingArgs)
 			}
 		}
 	}

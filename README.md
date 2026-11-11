@@ -43,6 +43,17 @@ To pull the latest `llama.cpp` `master` branch and rebuild:
 llamactl update
 ```
 
+To rebuild a specific revision, select its commit hash or llama.cpp build number:
+
+```sh
+llamactl update --commit 7aca0d2ea8d92b56911233b822db01f9fbb1ae50
+llamactl update --build 11913
+```
+
+These selectors apply to that update only. A later bare `llamactl update` returns
+to tracking `master`. Build numbers are resolved against all commits reachable
+from fetched `master` history; a missing or ambiguous number is rejected.
+
 ## Usage
 
 ```sh
@@ -51,7 +62,7 @@ llamactl --model <org/model[:quant]> [options]
 llamactl stop [--port <number>]
 llamactl list
 llamactl install
-llamactl update
+llamactl update [--commit <sha> | --build <number>]
 llamactl help
 llamactl version
 ```

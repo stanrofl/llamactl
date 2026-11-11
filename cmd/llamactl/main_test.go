@@ -109,6 +109,49 @@ func TestParseArgsUpdateCommand(t *testing.T) {
 	}
 }
 
+func TestParseArgsUpdateTarget(t *testing.T) {
+	tests := []struct {
+		args     []string
+		commit   string
+		build    int
+		buildSet bool
+	}{
+		{args: []string{"update", "--commit", "7aca0d2"}, commit: "7aca0d2"},
+		{args: []string{"update", "--commit=7aca0d2"}, commit: "7aca0d2"},
+		{args: []string{"update", "--build", "11913"}, build: 11913, buildSet: true},
+		{args: []string{"update", "--build=11913"}, build: 11913, buildSet: true},
+	}
+	for _, test := range tests {
+		t.Run(strings.Join(test.args, "_"), func(t *testing.T) {
+			opts, err := parseArgs(test.args)
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			if opts.profile != "update" || opts.updateCommit != test.commit || opts.updateBuild != test.build || opts.updateBuildSet != test.buildSet {
+				t.Fatalf("unexpected options: %+v", opts)
+			}
+		})
+	}
+}
+
+func TestParseArgsRejectsInvalidUpdateTargets(t *testing.T) {
+	for _, args := range [][]string{
+		{"update", "--commit"},
+		{"update", "--commit", "   "},
+		{"update", "--build"},
+		{"update", "--build", "0"},
+		{"update", "--build", "-1"},
+		{"update", "--build", "not-a-number"},
+		{"update", "--commit", "abc", "--build", "11913"},
+		{"update", "unexpected"},
+		{"update", "--port", "9000"},
+	} {
+		if _, err := parseArgs(args); err == nil {
+			t.Errorf("expected update arguments %v to be rejected", args)
+		}
+	}
+}
+
 func TestParseArgsInstallCommand(t *testing.T) {
 	opts, err := parseArgs([]string{"install"})
 	if err != nil || opts.profile != "install" {

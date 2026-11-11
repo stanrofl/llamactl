@@ -24,7 +24,7 @@ func printUsage() {
 	llamactl stop [--port <number>]
 	llamactl list
 	llamactl install
-	llamactl update
+	llamactl update [--commit <sha> | --build <number>]
 
 Commands:
 	help      Show this help message
@@ -33,7 +33,7 @@ Commands:
 	stop      Terminate the background server on --port (default: 8888)
 	list      List tracked background server instances
 	install   Clone and build llama.cpp from source
-	update    Update and rebuild the managed llama.cpp checkout
+	update    Update and rebuild llama.cpp from master or a specific revision
 
 Options:
 	--model <name>       Hugging Face model name using generic server defaults
@@ -50,6 +50,9 @@ type cliOptions struct {
 	profile          string
 	profileGiven     bool
 	model            string
+	updateCommit     string
+	updateBuild      int
+	updateBuildSet   bool
 	templatePath     string
 	port             int
 	ctxSize          int
@@ -90,11 +93,7 @@ func parseArgs(args []string) (cliOptions, error) {
 		return opts, nil
 	}
 	if len(args) > 0 && args[0] == "update" {
-		if len(args) > 1 {
-			return opts, errors.New("'update' cannot be combined with other arguments")
-		}
-		opts.profile = "update"
-		return opts, nil
+		return parseUpdateArgs(args[1:])
 	}
 
 	fs := flag.NewFlagSet("llamactl", flag.ContinueOnError)
@@ -176,6 +175,47 @@ func parseArgs(args []string) (cliOptions, error) {
 	return opts, nil
 }
 
+func parseUpdateArgs(args []string) (cliOptions, error) {
+	opts := cliOptions{profile: "update"}
+	fs := flag.NewFlagSet("llamactl update", flag.ContinueOnError)
+	fs.SetOutput(io.Discard)
+	fs.StringVar(&opts.updateCommit, "commit", "", "")
+	fs.IntVar(&opts.updateBuild, "build", 0, "")
+	if err := fs.Parse(args); err != nil {
+		return opts, err
+	}
+	if remaining := fs.Args(); len(remaining) > 0 {
+		return opts, fmt.Errorf("unexpected argument '%s' for update", remaining[0])
+	}
+
+	commitSet, buildSet := false, false
+	fs.Visit(func(f *flag.Flag) {
+		switch f.Name {
+		case "commit":
+			commitSet = true
+		case "build":
+			buildSet = true
+		}
+	})
+	if commitSet && buildSet {
+		return opts, errors.New("update accepts either --commit or --build, not both")
+	}
+	if commitSet {
+		opts.updateCommit = strings.TrimSpace(opts.updateCommit)
+		if opts.updateCommit == "" {
+			return opts, errors.New("--commit requires a commit hash")
+		}
+	}
+	if buildSet {
+		opts.updateBuildSet = true
+		if opts.updateBuild < 1 {
+			return opts, errors.New("--build must be greater than zero")
+		}
+	}
+
+	return opts, nil
+}
+
 func main() {
 	args := os.Args[1:]
 	if len(args) == 0 {
@@ -209,7 +249,11 @@ func main() {
 	}
 
 	if opts.profile == "update" {
-		if err := server.Update(); err != nil {
+		var buildNumber *int
+		if opts.updateBuildSet {
+			buildNumber = &opts.updateBuild
+		}
+		if err := server.Update(opts.updateCommit, buildNumber); err != nil {
 			fmt.Fprintf(os.Stderr, "Error: %v\n", err)
 			os.Exit(1)
 		}

@@ -310,9 +310,9 @@ func Install() error {
 	return llamacpp.Install()
 }
 
-// Update fast-forwards the managed llama.cpp checkout and rebuilds llama-server.
-func Update() error {
-	return llamacpp.Update()
+// Update rebuilds llama-server from master or the requested commit/build number.
+func Update(commit string, buildNumber *int) error {
+	return llamacpp.Update(commit, buildNumber)
 }
 
 // Stop terminates the managed background instance on port.

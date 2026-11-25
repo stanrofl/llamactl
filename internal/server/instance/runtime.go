@@ -18,9 +18,26 @@ const (
 	// readyTimeout bounds how long a background launch waits for the model to load.
 	readyTimeout = 5 * time.Minute
 	// stopGracePeriod is how long Stop waits after SIGTERM before sending SIGKILL.
-	stopGracePeriod    = 10 * time.Second
-	modelLookupTimeout = time.Second
+	stopGracePeriod       = 10 * time.Second
+	splashStopGracePeriod = 20 * time.Second
+	modelLookupTimeout    = time.Second
 )
+
+// LaunchOptions configures engine-specific background startup behavior.
+type LaunchOptions struct {
+	Engine     string
+	HealthPath string
+	Model      string
+	CtxSize    int
+	Port       int
+}
+
+func stopGracePeriodForEngine(engine string) time.Duration {
+	if normalizedEngine(engine) == "splash" {
+		return splashStopGracePeriod
+	}
+	return stopGracePeriod
+}
 
 func clientURL(port int) string {
 	return fmt.Sprintf("http://localhost:%d", port)
@@ -53,15 +70,33 @@ func lookupModelName(port int) string {
 	return ""
 }
 
-// launchBackground starts llama-server detached from llamactl and waits until it is ready or has failed.
+// LaunchBackground starts llama-server detached from llamactl and waits until it is ready or has failed.
 func LaunchBackground(binary string, args []string, model string, ctxSize, port int) error {
-	launch, err := startBackground(binary, args, model, port)
+	return LaunchBackgroundWithOptions(binary, args, LaunchOptions{
+		Engine:     "llama.cpp",
+		HealthPath: "/health",
+		Model:      model,
+		CtxSize:    ctxSize,
+		Port:       port,
+	})
+}
+
+// LaunchBackgroundWithOptions starts the configured engine detached from llamactl and waits until it is ready or has failed.
+func LaunchBackgroundWithOptions(binary string, args []string, opts LaunchOptions) error {
+	engine := normalizedEngine(opts.Engine)
+	label := serverLabel(engine)
+	healthPath := opts.HealthPath
+	if healthPath == "" {
+		healthPath = "/health"
+	}
+
+	launch, err := startBackgroundForEngine(binary, args, engine, opts.Model, opts.Port)
 	if err != nil {
 		return err
 	}
-	fmt.Printf("%sllama-server started (PID: %d), waiting for it to become ready...%s\n", terminal.ColorGray, launch.state.PID, terminal.ColorReset)
+	fmt.Printf("%s%s started (PID: %d), waiting for it to become ready...%s\n", terminal.ColorGray, label, launch.state.PID, terminal.ColorReset)
 
-	ready, err := waitUntilReady(clientURL(port), launch.exited, readyTimeout)
+	ready, err := waitUntilReadyAt(clientURL(opts.Port), healthPath, label, launch.exited, readyTimeout)
 	if err != nil {
 		return errors.Join(
 			fmt.Errorf("%w\nLast log lines (%s):\n%s", err, launch.logPath, tailFile(launch.logPath, 20)),
@@ -72,27 +107,33 @@ func LaunchBackground(binary string, args []string, model string, ctxSize, port 
 		return err
 	}
 	if ready {
-		fmt.Printf("%sllama-server is ready.%s\n", terminal.ColorGreen, terminal.ColorReset)
+		fmt.Printf("%s%s is ready.%s\n", terminal.ColorGreen, label, terminal.ColorReset)
 	} else {
-		fmt.Printf("%sllama-server is still loading after %s; progress is in %s%s\n", terminal.ColorYellow, readyTimeout, launch.logPath, terminal.ColorReset)
+		fmt.Printf("%s%s is still loading after %s; progress is in %s%s\n", terminal.ColorYellow, label, readyTimeout, launch.logPath, terminal.ColorReset)
 	}
 
 	// Print summary info
-	fmt.Printf("\n%s  Model:       %s%s\n", terminal.ColorCyan, model, terminal.ColorReset)
-	if ctxSize > 0 {
-		fmt.Printf("%s  ContextSize: %d%s\n", terminal.ColorCyan, ctxSize, terminal.ColorReset)
+	fmt.Printf("\n%s  Engine:      %s%s\n", terminal.ColorCyan, engine, terminal.ColorReset)
+	fmt.Printf("%s  Model:       %s%s\n", terminal.ColorCyan, opts.Model, terminal.ColorReset)
+	if opts.CtxSize > 0 {
+		fmt.Printf("%s  ContextSize: %d%s\n", terminal.ColorCyan, opts.CtxSize, terminal.ColorReset)
 	} else {
-		fmt.Printf("%s  ContextSize: llama-server default%s\n", terminal.ColorCyan, terminal.ColorReset)
+		fmt.Printf("%s  ContextSize: %s default%s\n", terminal.ColorCyan, label, terminal.ColorReset)
 	}
-	fmt.Printf("%s  Port:        %d%s\n", terminal.ColorCyan, port, terminal.ColorReset)
-	fmt.Printf("%s  Client:      %s%s\n", terminal.ColorCyan, clientURL(port), terminal.ColorReset)
+	fmt.Printf("%s  Port:        %d%s\n", terminal.ColorCyan, opts.Port, terminal.ColorReset)
+	fmt.Printf("%s  Client:      %s%s\n", terminal.ColorCyan, clientURL(opts.Port), terminal.ColorReset)
 	fmt.Printf("%s  Log:         %s%s\n", terminal.ColorCyan, launch.logPath, terminal.ColorReset)
 
 	return nil
 }
 
-// waitUntilReady polls the health endpoint until it returns OK, the process exits, or the timeout passes.
+// waitUntilReady polls the default health endpoint until it returns OK, the process exits, or the timeout passes.
 func waitUntilReady(baseURL string, exited <-chan error, timeout time.Duration) (bool, error) {
+	return waitUntilReadyAt(baseURL, "/health", "llama-server", exited, timeout)
+}
+
+// waitUntilReadyAt polls healthPath until it returns OK, the process exits, or the timeout passes.
+func waitUntilReadyAt(baseURL, healthPath, label string, exited <-chan error, timeout time.Duration) (bool, error) {
 	client := &http.Client{Timeout: 2 * time.Second}
 	deadline := time.Now().Add(timeout)
 	ticker := time.NewTicker(time.Second)
@@ -104,9 +145,9 @@ func waitUntilReady(baseURL string, exited <-chan error, timeout time.Duration) 
 			if err == nil {
 				err = errors.New("exit status 0")
 			}
-			return false, fmt.Errorf("llama-server exited during startup: %w", err)
+			return false, fmt.Errorf("%s exited during startup: %w", label, err)
 		case <-ticker.C:
-			if isHealthy(client, baseURL) {
+			if isHealthyAt(client, baseURL, healthPath) {
 				return true, nil
 			}
 			if time.Now().After(deadline) {
@@ -117,7 +158,11 @@ func waitUntilReady(baseURL string, exited <-chan error, timeout time.Duration) 
 }
 
 func isHealthy(client *http.Client, baseURL string) bool {
-	resp, err := client.Get(baseURL + "/health")
+	return isHealthyAt(client, baseURL, "/health")
+}
+
+func isHealthyAt(client *http.Client, baseURL, healthPath string) bool {
+	resp, err := client.Get(baseURL + healthPath)
 	if err != nil {
 		return false
 	}
@@ -138,9 +183,15 @@ func tailFile(path string, lines int) string {
 	return strings.Join(all, "\n")
 }
 
-// launchForeground launches llama-server in the foreground (blocking)
+// LaunchForeground launches llama-server in the foreground (blocking)
 func LaunchForeground(binary string, args []string) error {
-	fmt.Printf("%sLaunching llama-server (foreground)...%s\n", terminal.ColorGray, terminal.ColorReset)
+	return LaunchForegroundForEngine("llama.cpp", binary, args)
+}
+
+// LaunchForegroundForEngine launches the specified engine in the foreground (blocking).
+func LaunchForegroundForEngine(engine, binary string, args []string) error {
+	label := serverLabel(engine)
+	fmt.Printf("%sLaunching %s (foreground)...%s\n", terminal.ColorGray, label, terminal.ColorReset)
 
 	cmd := exec.Command(binary, args...)
 	cmd.Stdin = os.Stdin
@@ -150,12 +201,12 @@ func LaunchForeground(binary string, args []string) error {
 	if err := cmd.Run(); err != nil {
 		exitErr, ok := err.(*exec.ExitError)
 		if !ok {
-			return fmt.Errorf("failed to start llama-server: %w", err)
+			return fmt.Errorf("failed to start %s: %w", label, err)
 		}
 		if code := exitErr.ExitCode(); code >= 0 {
-			return fmt.Errorf("llama-server exited with code %d", code)
+			return fmt.Errorf("%s exited with code %d", label, code)
 		}
-		return errors.New("llama-server was terminated by a signal")
+		return fmt.Errorf("%s was terminated by a signal", label)
 	}
 
 	return nil

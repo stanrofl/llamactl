@@ -306,15 +306,31 @@ func TestPrintRuntimeInfoIncludesVersionAndFlags(t *testing.T) {
 
 func TestPresetEngineAssignments(t *testing.T) {
 	want := map[string]string{
-		"agentic":  EngineSplash,
-		"thinking": EngineSplash,
-		"writing":  EngineLlamaCPP,
-		"rp":       EngineLlamaCPP,
-		"va":       EngineLlamaCPP,
+		"agentic":  "splash",
+		"thinking": "splash",
+		"writing":  "llama.cpp",
+		"rp":       "llama.cpp",
+		"va":       "llama.cpp",
 	}
-	for profile, expectedEngine := range want {
-		if got := modelConfigs[profile].Engine; got != expectedEngine {
-			t.Errorf("modelConfigs[%q].Engine = %q, want %q", profile, got, expectedEngine)
+	for _, profile := range SupportedModelTypes() {
+		config := modelConfigs[profile]
+		if got := config.Engine; got != want[profile] {
+			t.Errorf("modelConfigs[%q].Engine = %q, want %q", profile, got, want[profile])
+		}
+		appleEngine, appleFallback, err := resolveEngine(config.Engine, "", "darwin", "arm64")
+		if err != nil {
+			t.Fatalf("resolveEngine(%q) on darwin/arm64 failed: %v", profile, err)
+		}
+		if appleEngine != want[profile] || appleFallback {
+			t.Errorf("resolveEngine(%q) on darwin/arm64 = (%q, %t), want (%q, false)", profile, appleEngine, appleFallback, want[profile])
+		}
+		linuxEngine, linuxFallback, err := resolveEngine(config.Engine, "", "linux", "amd64")
+		if err != nil {
+			t.Fatalf("resolveEngine(%q) on linux/amd64 failed: %v", profile, err)
+		}
+		wantFallback := want[profile] == "splash"
+		if linuxEngine != "llama.cpp" || linuxFallback != wantFallback {
+			t.Errorf("resolveEngine(%q) on linux/amd64 = (%q, %t), want (\"llama.cpp\", %t)", profile, linuxEngine, linuxFallback, wantFallback)
 		}
 	}
 }

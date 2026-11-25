@@ -54,7 +54,7 @@ type CLIParams struct {
 // modelConfigs maps model type to configuration
 var modelConfigs = map[string]ModelConfig{
 	"agentic": {
-		Engine:      EngineSplash,
+		Engine:      "splash",
 		Model:       "AtomicChat/Qwen3.8-Flash-Next-GGUF:Q4_K_M",
 		ContextSize: 262144,
 		Temperature: 1.0,
@@ -67,7 +67,7 @@ var modelConfigs = map[string]ModelConfig{
 		LazyMode:    "on",
 	},
 	"thinking": {
-		Engine:      EngineSplash,
+		Engine:      "splash",
 		Model:       "huihui-ai/Huihui-Qwen3.8-27B-abliterated-GGUF:UD-Q8_K_XL",
 		ContextSize: 262144,
 		Temperature: 1.0,
@@ -79,7 +79,7 @@ var modelConfigs = map[string]ModelConfig{
 		LazyMode:    "off",
 	},
 	"writing": {
-		Engine:      EngineLlamaCPP,
+		Engine:      "llama.cpp",
 		Model:       "llmfan46/gemma-4-Ortenzya-The-Creative-Wordsmith-31B-it-uncensored-heretic-GGUF:Q4_K_M",
 		ContextSize: 262144,
 		Temperature: 1.0,
@@ -94,7 +94,7 @@ var modelConfigs = map[string]ModelConfig{
 		LazyMode:    "off",
 	},
 	"rp": {
-		Engine:      EngineLlamaCPP,
+		Engine:      "llama.cpp",
 		Model:       "huihui-ai/Huihui-gemma-4-26B-A4B-it-qat-q4_0-unquantized-abliterated-GGUF:Q4_0",
 		ContextSize: 262144,
 		Temperature: 1.0,
@@ -109,7 +109,7 @@ var modelConfigs = map[string]ModelConfig{
 		LazyMode:    "off",
 	},
 	"va": {
-		Engine:      EngineLlamaCPP,
+		Engine:      "llama.cpp",
 		Model:       "unsloth/gemma-4-26B-A4B-it-qat-GGUF:UD-Q4_K_XL",
 		ContextSize: 262144,
 		Temperature: 1.0,

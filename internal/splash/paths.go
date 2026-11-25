@@ -12,6 +12,13 @@ import (
 	"llamactl/internal/terminal"
 )
 
+type installKind string
+
+const (
+	installKindSource   installKind = "source"
+	installKindHomebrew installKind = "homebrew"
+)
+
 type splashPaths struct {
 	workspaceDir   string
 	repoDir        string
@@ -20,6 +27,26 @@ type splashPaths struct {
 	launcherScript string
 	engineBinary   string
 	metallibFile   string
+}
+
+type homebrewSplashPaths struct {
+	prefix         string
+	libexecDir     string
+	pythonBinary   string
+	launcherScript string
+	engineBinary   string
+	metallibFile   string
+	releaseFile    string
+}
+
+type splashInstallation struct {
+	kind           installKind
+	repoDir        string
+	pythonBinary   string
+	launcherScript string
+	engineBinary   string
+	metallibFile   string
+	prefixArgs     []string
 }
 
 // IsSupportedPlatform reports whether the host OS and architecture can run Splash.
@@ -43,6 +70,19 @@ func splashPathsForHome(home string) splashPaths {
 		launcherScript: filepath.Join(repoDir, "install", "launcher.py"),
 		engineBinary:   filepath.Join(repoDir, "build", "splash"),
 		metallibFile:   filepath.Join(repoDir, "build", "splash.metallib"),
+	}
+}
+
+func homebrewSplashPathsForPrefix(prefix string) homebrewSplashPaths {
+	libexecDir := filepath.Join(prefix, "opt", "splash", "libexec")
+	return homebrewSplashPaths{
+		prefix:         prefix,
+		libexecDir:     libexecDir,
+		pythonBinary:   filepath.Join(libexecDir, "python", "bin", "python3"),
+		launcherScript: filepath.Join(libexecDir, "install", "launcher.py"),
+		engineBinary:   filepath.Join(libexecDir, "engine", "splash"),
+		metallibFile:   filepath.Join(libexecDir, "engine", "splash.metallib"),
+		releaseFile:    filepath.Join(libexecDir, "release.json"),
 	}
 }
 
@@ -99,57 +139,117 @@ func validateInstalledArtifacts(paths splashPaths) error {
 	return nil
 }
 
-func managedLauncher() (string, string, splashPaths, error) {
-	if !IsSupportedPlatform() {
-		return "", "", splashPaths{}, fmt.Errorf("splash is only supported on Apple Silicon (darwin/arm64), not %s/%s", runtime.GOOS, runtime.GOARCH)
+func validateHomebrewArtifacts(paths homebrewSplashPaths) error {
+	for _, check := range []struct {
+		label string
+		path  string
+	}{
+		{label: "Splash Python runtime", path: paths.pythonBinary},
+		{label: "Splash launcher", path: paths.launcherScript},
+		{label: "Splash engine binary", path: paths.engineBinary},
+		{label: "Splash Metal library", path: paths.metallibFile},
+		{label: "Splash release metadata", path: paths.releaseFile},
+	} {
+		if err := validateRegularFile(check.path); err != nil {
+			return fmt.Errorf("%s is not installed at %s; run 'llamactl install --engine splash': %w", check.label, check.path, err)
+		}
 	}
-	paths, err := currentSplashPaths()
-	if err != nil {
-		return "", "", splashPaths{}, err
-	}
-	if err := validateInstalledArtifacts(paths); err != nil {
-		return "", "", splashPaths{}, err
-	}
-	return paths.pythonBinary, paths.launcherScript, paths, nil
+	return nil
 }
 
-// IsInstalled reports whether a managed Splash build exists on this host.
+func detectHomebrewPrefix(lookPath pathLookup, outputRunner commandOutputRunner) (string, error) {
+	if _, err := lookPath("brew"); err != nil {
+		return "", err
+	}
+	output, err := outputRunner("brew", "--prefix")
+	if err != nil {
+		return "", err
+	}
+	prefix := strings.TrimSpace(output)
+	if prefix == "" {
+		return "", errors.New("brew --prefix returned an empty path")
+	}
+	return prefix, nil
+}
+
+func findInstalledSplash(paths splashPaths, goos, goarch string, lookPath pathLookup, outputRunner commandOutputRunner) (splashInstallation, error) {
+	if !isSupportedPlatform(goos, goarch) {
+		return splashInstallation{}, fmt.Errorf("splash is only supported on Apple Silicon (darwin/arm64), not %s/%s", goos, goarch)
+	}
+	if validateSplashCheckout(paths.repoDir) == nil && validateInstalledArtifacts(paths) == nil {
+		return splashInstallation{
+			kind:           installKindSource,
+			repoDir:        paths.repoDir,
+			pythonBinary:   paths.pythonBinary,
+			launcherScript: paths.launcherScript,
+			engineBinary:   paths.engineBinary,
+			metallibFile:   paths.metallibFile,
+			prefixArgs:     []string{"-u", paths.launcherScript},
+		}, nil
+	}
+	if prefix, err := detectHomebrewPrefix(lookPath, outputRunner); err == nil {
+		brewPaths := homebrewSplashPathsForPrefix(prefix)
+		if validateHomebrewArtifacts(brewPaths) == nil {
+			return splashInstallation{
+				kind:           installKindHomebrew,
+				pythonBinary:   brewPaths.pythonBinary,
+				launcherScript: brewPaths.launcherScript,
+				engineBinary:   brewPaths.engineBinary,
+				metallibFile:   brewPaths.metallibFile,
+				// Pass -B so launcher.py sets PYTHONDONTWRITEBYTECODE=1 and does not write into Homebrew's Cellar.
+				prefixArgs: []string{"-B", "-u", brewPaths.launcherScript},
+			}, nil
+		}
+	}
+	return splashInstallation{}, validateInstalledArtifacts(paths)
+}
+
+func managedInstallation() (splashInstallation, error) {
+	paths, err := currentSplashPaths()
+	if err != nil {
+		return splashInstallation{}, err
+	}
+	return findInstalledSplash(paths, runtime.GOOS, runtime.GOARCH, exec.LookPath, executeCommandOutput)
+}
+
+// IsInstalled reports whether a managed Splash build (source or Homebrew) exists on this host.
 func IsInstalled() bool {
 	if !IsSupportedPlatform() {
 		return false
 	}
-	paths, err := currentSplashPaths()
-	if err != nil {
-		return false
-	}
-	if err := validateSplashCheckout(paths.repoDir); err != nil {
-		return false
-	}
-	return validateInstalledArtifacts(paths) == nil
+	_, err := managedInstallation()
+	return err == nil
 }
 
-func readSplashVersion(paths splashPaths) (string, error) {
-	cmd := exec.Command(paths.pythonBinary, paths.launcherScript, "--version")
+func readSplashVersion(inst splashInstallation) (string, error) {
+	cmd := exec.Command(inst.pythonBinary, inst.launcherScript, "--version")
 	output, err := cmd.CombinedOutput()
 	if err != nil {
 		return "", err
 	}
 	version := strings.TrimSpace(string(output))
-	if commitOut, gitErr := exec.Command("git", "-C", paths.repoDir, "rev-parse", "--short", "HEAD").CombinedOutput(); gitErr == nil {
-		if commit := strings.TrimSpace(string(commitOut)); commit != "" {
-			version = fmt.Sprintf("%s (%s)", version, commit)
+	switch inst.kind {
+	case installKindSource:
+		if inst.repoDir != "" {
+			if commitOut, gitErr := exec.Command("git", "-C", inst.repoDir, "rev-parse", "--short", "HEAD").CombinedOutput(); gitErr == nil {
+				if commit := strings.TrimSpace(string(commitOut)); commit != "" {
+					version = fmt.Sprintf("%s (%s)", version, commit)
+				}
+			}
 		}
+	case installKindHomebrew:
+		version = fmt.Sprintf("%s (homebrew)", version)
 	}
 	return version, nil
 }
 
 // Version returns the managed Splash version string.
 func Version() (string, error) {
-	_, _, paths, err := managedLauncher()
+	inst, err := managedInstallation()
 	if err != nil {
 		return "", err
 	}
-	version, err := readSplashVersion(paths)
+	version, err := readSplashVersion(inst)
 	if err != nil {
 		return "", fmt.Errorf("could not retrieve splash version: %w", err)
 	}
@@ -157,17 +257,17 @@ func Version() (string, error) {
 }
 
 // CheckServerInstalled returns the managed Python executable and launcher prefix args and prints Splash's version.
-// Invoking the venv python directly avoids a /bin/sh -> python executable-change race during process inspection.
+// Invoking the python runtime directly avoids a /bin/sh -> python executable-change race during process inspection.
 func CheckServerInstalled() (string, []string, error) {
-	pythonBin, launcher, paths, err := managedLauncher()
+	inst, err := managedInstallation()
 	if err != nil {
 		return "", nil, err
 	}
-	version, err := readSplashVersion(paths)
+	version, err := readSplashVersion(inst)
 	if err != nil {
 		fmt.Printf("%sWarning: could not retrieve splash version: %v%s\n", terminal.ColorYellow, err, terminal.ColorReset)
 	} else {
 		fmt.Printf("%ssplash version: %s%s\n", terminal.ColorCyan, version, terminal.ColorReset)
 	}
-	return pythonBin, []string{"-u", launcher}, nil
+	return inst.pythonBinary, inst.prefixArgs, nil
 }

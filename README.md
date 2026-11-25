@@ -1,6 +1,6 @@
 # llamactl
 
-A CLI tool for installing, updating, and running [llama.cpp](https://github.com/ggerganov/llama.cpp) (`llama-server`) with preset model profiles or custom Hugging Face models.
+A CLI tool for installing, updating, and running [llama.cpp](https://github.com/ggerganov/llama.cpp) (`llama-server`) and [Splash](https://github.com/incoai/splash) (`splash`) with preset model profiles or custom Hugging Face models.
 
 ## Build & Install
 
@@ -9,7 +9,8 @@ A CLI tool for installing, updating, and running [llama.cpp](https://github.com/
 - **Go 1.21+** (to build `llamactl`)
 - **Git**, **CMake**, and a **C/C++ toolchain** (Xcode Command Line Tools on macOS, Visual Studio C++ build tools on Windows, GCC/Clang on Linux)
 - **GPU SDK**: Metal (included with Xcode tools on macOS) or CUDA Toolkit (Windows and Linux)
-- **OpenSSL 3.0+ development files** (required for Hugging Face HTTPS downloads; set `CMAKE_PREFIX_PATH` if installed in a non-standard path)
+- **OpenSSL 3.0+ development files** (required for `llama.cpp` Hugging Face HTTPS downloads; set `CMAKE_PREFIX_PATH` if installed in a non-standard path)
+- **Splash (Apple Silicon only)**: macOS 26.4+, full Xcode with Metal tools (`metal` / `metallib`), and **Python 3.12, 3.13, or 3.14**
 
 ### 2. Build `llamactl`
 
@@ -29,30 +30,37 @@ A CLI tool for installing, updating, and running [llama.cpp](https://github.com/
 .\build.ps1 -Release
 ```
 
-### 3. Install `llama-server`
+### 3. Install Inference Engines
 
-Clone `llama.cpp` into `~/workspace/llama.cpp` and build the managed `llama-server` binary:
+Clone and build the managed inference engines (`~/workspace/llama.cpp` and, on Apple Silicon, `~/workspace/splash`):
 
 ```sh
 llamactl install
+# Or install a single engine:
+llamactl install --engine llama.cpp
+llamactl install --engine splash
 ```
 
-To pull the latest `llama.cpp` `master` branch and rebuild:
+To pull the latest default branch (`master` for `llama.cpp`, `main` for `splash`) and rebuild:
 
 ```sh
 llamactl update
+llamactl update --engine splash
+llamactl update --engine llama.cpp
 ```
 
-To rebuild a specific revision, select its commit hash or llama.cpp build number:
+To rebuild a specific revision, select a commit hash (either engine) or `llama.cpp` build number:
 
 ```sh
 llamactl update --commit 7aca0d2ea8d92b56911233b822db01f9fbb1ae50
 llamactl update --build 11913
+llamactl update --engine splash --commit <sha-or-tag>
 ```
 
 These selectors apply to that update only. A later bare `llamactl update` returns
-to tracking `master`. Build numbers are resolved against all commits reachable
-from fetched `master` history; a missing or ambiguous number is rejected.
+to tracking the engine's default branch (`master` / `main`). `llama.cpp` build
+numbers are resolved against all commits reachable from fetched `master`
+history; a missing or ambiguous number is rejected.
 
 ## Usage
 
@@ -61,23 +69,23 @@ llamactl <profile> [options]
 llamactl --model <org/model[:quant]> [options]
 llamactl stop [--port <number>]
 llamactl list
-llamactl install
-llamactl update [--commit <sha> | --build <number>]
+llamactl install [--engine <llama.cpp|splash|all>]
+llamactl update [--engine <llama.cpp|splash|all>] [--commit <sha> | --build <number>]
 llamactl help
 llamactl version
 ```
 
 ### Profiles
 
-Pass a preset profile name to start `llama-server` with pre-configured model and sampling settings:
+Pass a preset profile name to start an inference server with pre-configured model, engine, and sampling settings:
 
-- `agentic`
-- `rp`
-- `thinking`
-- `va`
-- `writing`
+- `agentic` (uses `splash` on Apple Silicon, falls back to `llama.cpp` elsewhere)
+- `rp` (`llama.cpp`)
+- `thinking` (uses `splash` on Apple Silicon, falls back to `llama.cpp` elsewhere)
+- `va` (`llama.cpp`)
+- `writing` (`llama.cpp`)
 
-If options are provided without a profile name (for example, `llamactl --port 9000`), `va` is used by default.
+If options are provided without a profile name (for example, `llamactl --port 9000`), `va` is used by default. You can override a profile's engine with `--engine llama.cpp` or `--engine splash`.
 
 ### Examples
 
@@ -152,11 +160,12 @@ start/stop commands; do not mix old and new versions concurrently.
 
 | Option | Description |
 | :--- | :--- |
+| `--engine <name>` | Override the inference engine (`llama.cpp` or `splash`; `install`/`update` also accept `all`) |
 | `--model <name>` | Hugging Face model (`org/repo` or `org/repo:quant`) using generic server defaults |
 | `--port <number>` | Port to start or stop (default: `8888`, servers listen on `0.0.0.0`) |
 | `--ctx <number>` | Override context size |
 | `--temp <number>` | Override sampling temperature |
 | `--template <path>` | Path to a custom Jinja chat template file |
-| `--multimodal` | Enable multimodal projection (`mmproj` is disabled by default) |
-| `--disable-reasoning` | Disable model reasoning (`--reasoning off`) |
+| `--multimodal` | Enable multimodal projection (`mmproj` / vision is disabled by default) |
+| `--disable-reasoning` | Disable model reasoning (`--reasoning off` / `--reasoning-effort none`) |
 | `--verbose` | Run in the foreground with console output instead of background mode (background logs: `~/.llamactl/llama-server-<port>.log`) |

@@ -41,6 +41,16 @@ func TestInstanceStateRoundTripAndValidation(t *testing.T) {
 	if err != nil || loaded == nil || loaded.state.Token != state.Token || loaded.state.Identity != state.Identity || loaded.state.Model != state.Model {
 		t.Fatalf("invalid state round trip: %+v, %v", loaded, err)
 	}
+	splashState := testState(t, 9002)
+	splashState.Engine = "splash"
+	splashPath, _ := instancePaths(t.TempDir(), 9002)
+	if err := saveState(instanceRef{path: splashPath, state: splashState}); err != nil {
+		t.Fatal(err)
+	}
+	loadedSplash, err := readState(splashPath, 9002)
+	if err != nil || loadedSplash == nil || loadedSplash.state.Engine != "splash" {
+		t.Fatalf("invalid splash state round trip: %+v, %v", loadedSplash, err)
+	}
 	if _, err := readState(path, 9001); err == nil {
 		t.Fatal("state for the wrong port should fail")
 	}
@@ -56,6 +66,7 @@ func TestInstanceStateRoundTripAndValidation(t *testing.T) {
 		{"executable", func(s *instanceState) { s.Identity.Executable = "relative" }},
 		{"status", func(s *instanceState) { s.Status = "invalid" }},
 		{"stop-owner", func(s *instanceState) { s.Status = "stopping" }},
+		{"engine", func(s *instanceState) { s.Engine = "vllm" }},
 	} {
 		t.Run(change.name, func(t *testing.T) {
 			invalid := state

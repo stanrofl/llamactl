@@ -33,6 +33,7 @@ type processOwner struct {
 
 type instanceState struct {
 	Version  int             `json:"version"`
+	Engine   string          `json:"engine,omitempty"`
 	Port     int             `json:"port"`
 	Model    string          `json:"model,omitempty"`
 	PID      int             `json:"pid"`
@@ -72,6 +73,24 @@ func validIdentity(identity processIdentity) bool {
 	return filepath.IsAbs(identity.Executable) && identity.Started != ""
 }
 
+func validEngine(engine string) bool {
+	return engine == "" || engine == "llama.cpp" || engine == "splash"
+}
+
+func normalizedEngine(engine string) string {
+	if engine == "" {
+		return "llama.cpp"
+	}
+	return engine
+}
+
+func serverLabel(engine string) string {
+	if normalizedEngine(engine) == "splash" {
+		return "splash"
+	}
+	return "llama-server"
+}
+
 func decodeState(data []byte, port int) (instanceState, error) {
 	var state instanceState
 	decoder := json.NewDecoder(bytes.NewReader(data))
@@ -84,7 +103,7 @@ func decodeState(data []byte, port int) (instanceState, error) {
 		return state, errors.New("invalid instance state: trailing data")
 	}
 	token, err := hex.DecodeString(state.Token)
-	if state.Version != 1 || state.Port != port || validatePort(state.Port) != nil ||
+	if state.Version != 1 || !validEngine(state.Engine) || state.Port != port || validatePort(state.Port) != nil ||
 		state.PID < 1 || !validIdentity(state.Identity) || err != nil || len(token) != 16 ||
 		(state.Status != "running" && state.Status != "stopping") ||
 		(state.Status == "stopping" && (state.Stopper == nil || state.Stopper.PID < 1 || !validIdentity(state.Stopper.Identity))) ||

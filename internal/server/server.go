@@ -9,11 +9,18 @@ import (
 
 	"llamactl/internal/llamacpp"
 	"llamactl/internal/server/instance"
+	"llamactl/internal/splash"
 	"llamactl/internal/terminal"
+)
+
+const (
+	EngineLlamaCPP = "llama.cpp"
+	EngineSplash   = "splash"
 )
 
 // ModelConfig holds the configuration for a model type
 type ModelConfig struct {
+	Engine      string
 	Model       string
 	ContextSize int
 	Temperature float64
@@ -32,6 +39,7 @@ type ModelConfig struct {
 // CLIParams holds the command-line parameters
 type CLIParams struct {
 	Type             string
+	Engine           string
 	Model            string
 	Port             int
 	ContextSize      *int
@@ -46,6 +54,7 @@ type CLIParams struct {
 // modelConfigs maps model type to configuration
 var modelConfigs = map[string]ModelConfig{
 	"agentic": {
+		Engine:      EngineSplash,
 		Model:       "AtomicChat/Qwen3.8-Flash-Next-GGUF:Q4_K_M",
 		ContextSize: 262144,
 		Temperature: 1.0,
@@ -58,6 +67,7 @@ var modelConfigs = map[string]ModelConfig{
 		LazyMode:    "on",
 	},
 	"thinking": {
+		Engine:      EngineSplash,
 		Model:       "huihui-ai/Huihui-Qwen3.8-27B-abliterated-GGUF:UD-Q8_K_XL",
 		ContextSize: 262144,
 		Temperature: 1.0,
@@ -69,6 +79,7 @@ var modelConfigs = map[string]ModelConfig{
 		LazyMode:    "off",
 	},
 	"writing": {
+		Engine:      EngineLlamaCPP,
 		Model:       "llmfan46/gemma-4-Ortenzya-The-Creative-Wordsmith-31B-it-uncensored-heretic-GGUF:Q4_K_M",
 		ContextSize: 262144,
 		Temperature: 1.0,
@@ -83,6 +94,7 @@ var modelConfigs = map[string]ModelConfig{
 		LazyMode:    "off",
 	},
 	"rp": {
+		Engine:      EngineLlamaCPP,
 		Model:       "huihui-ai/Huihui-gemma-4-26B-A4B-it-qat-q4_0-unquantized-abliterated-GGUF:Q4_0",
 		ContextSize: 262144,
 		Temperature: 1.0,
@@ -97,6 +109,7 @@ var modelConfigs = map[string]ModelConfig{
 		LazyMode:    "off",
 	},
 	"va": {
+		Engine:      EngineLlamaCPP,
 		Model:       "unsloth/gemma-4-26B-A4B-it-qat-GGUF:UD-Q4_K_XL",
 		ContextSize: 262144,
 		Temperature: 1.0,
@@ -107,6 +120,45 @@ var modelConfigs = map[string]ModelConfig{
 		LoadMode:    "mlock",
 		LazyMode:    "off",
 	},
+}
+
+// IsSupportedEngine reports whether engine is a recognized inference engine name.
+func IsSupportedEngine(engine string) bool {
+	return engine == EngineLlamaCPP || engine == EngineSplash
+}
+
+// SupportedEngines returns the supported inference engine names in stable order.
+func SupportedEngines() []string {
+	return []string{EngineLlamaCPP, EngineSplash}
+}
+
+func isSplashHost(goos, goarch string) bool {
+	return goos == "darwin" && goarch == "arm64"
+}
+
+func resolveEngine(configEngine, overrideEngine, goos, goarch string) (string, bool, error) {
+	overrideEngine = strings.TrimSpace(overrideEngine)
+	if overrideEngine != "" {
+		if !IsSupportedEngine(overrideEngine) {
+			return "", false, fmt.Errorf("invalid engine %q. Must be one of: %s", overrideEngine, strings.Join(SupportedEngines(), ", "))
+		}
+		if overrideEngine == EngineSplash && !isSplashHost(goos, goarch) {
+			return "", false, fmt.Errorf("splash is only supported on Apple Silicon (darwin/arm64), not %s/%s", goos, goarch)
+		}
+		return overrideEngine, false, nil
+	}
+
+	engine := strings.TrimSpace(configEngine)
+	if engine == "" {
+		return EngineLlamaCPP, false, nil
+	}
+	if !IsSupportedEngine(engine) {
+		return "", false, fmt.Errorf("invalid preset engine %q", engine)
+	}
+	if engine == EngineSplash && !isSplashHost(goos, goarch) {
+		return EngineLlamaCPP, true, nil
+	}
+	return engine, false, nil
 }
 
 // IsSupportedModelType reports whether a model profile exists for the given type.
@@ -125,19 +177,39 @@ func SupportedModelTypes() []string {
 	return types
 }
 
-// Run starts the llama-server with the given parameters
+// Run starts the configured inference engine with the given parameters.
 func Run(params CLIParams) error {
 	customModel := strings.TrimSpace(params.Model)
 	config, ok := modelConfigs[params.Type]
 	if customModel != "" {
-		config = ModelConfig{Model: customModel}
+		config = ModelConfig{Engine: EngineLlamaCPP, Model: customModel}
 		ok = true
 	}
 	if !ok {
 		return fmt.Errorf("unknown model type: %s", params.Type)
 	}
 
-	binary, err := CheckServerInstalled()
+	engine, fellBack, err := resolveEngine(config.Engine, params.Engine, runtime.GOOS, runtime.GOARCH)
+	if err != nil {
+		return err
+	}
+	if fellBack {
+		fmt.Printf("%sPreset %q targets splash, which requires Apple Silicon; falling back to %s on %s/%s.%s\n", terminal.ColorYellow, params.Type, engine, runtime.GOOS, runtime.GOARCH, terminal.ColorReset)
+	}
+
+	var binary string
+	var prefixArgs []string
+	var healthPath string
+	switch engine {
+	case EngineSplash:
+		binary, prefixArgs, err = CheckSplashInstalled()
+		healthPath = "/ready"
+	case EngineLlamaCPP:
+		binary, err = CheckServerInstalled()
+		healthPath = "/health"
+	default:
+		return fmt.Errorf("unsupported engine: %s", engine)
+	}
 	if err != nil {
 		return err
 	}
@@ -162,28 +234,52 @@ func Run(params CLIParams) error {
 		template = *params.TemplatePath
 	}
 
-	// Build arguments
+	// Build engine arguments
 	var args []string
-	if customModel != "" {
-		args = buildArgsForCustomModel(config.Model, params.ContextSize, params.Temperature, params.Port, template, params.DisableReasoning, params.Multimodal)
-	} else {
-		args = buildArgsForConfig(config, ctxSize, temp, params.Port, template, params.DisableReasoning, params.Multimodal)
+	switch engine {
+	case EngineSplash:
+		if customModel != "" {
+			args = buildSplashArgsForCustomModel(config.Model, params.ContextSize, params.Temperature, params.Port, template, params.DisableReasoning, params.Multimodal)
+		} else {
+			args = buildSplashArgsForConfig(config, ctxSize, temp, params.Port, template, params.DisableReasoning, params.Multimodal)
+		}
+	case EngineLlamaCPP:
+		if customModel != "" {
+			args = buildArgsForCustomModel(config.Model, params.ContextSize, params.Temperature, params.Port, template, params.DisableReasoning, params.Multimodal)
+		} else {
+			args = buildArgsForConfig(config, ctxSize, temp, params.Port, template, params.DisableReasoning, params.Multimodal)
+		}
 	}
-	printRuntimeInfo(params.Version, args)
+	printEngineRuntimeInfo(engine, params.Version, args)
 
+	launchArgs := append(prefixArgs, args...)
 	if params.Verbose {
-		return instance.LaunchForeground(binary, args)
+		return instance.LaunchForegroundForEngine(engine, binary, launchArgs)
 	}
 
-	return instance.LaunchBackground(binary, args, config.Model, ctxSize, params.Port)
+	return instance.LaunchBackgroundWithOptions(binary, launchArgs, instance.LaunchOptions{
+		Engine:     engine,
+		HealthPath: healthPath,
+		Model:      config.Model,
+		CtxSize:    ctxSize,
+		Port:       params.Port,
+	})
 }
 
 func printRuntimeInfo(version string, args []string) {
+	printEngineRuntimeInfo(EngineLlamaCPP, version, args)
+}
+
+func printEngineRuntimeInfo(engine, version string, args []string) {
 	if version == "" {
 		version = "dev"
 	}
+	label := "llama-server"
+	if engine == EngineSplash {
+		label = "splash"
+	}
 	fmt.Printf("%sllamactl version: %s%s\n", terminal.ColorCyan, version, terminal.ColorReset)
-	fmt.Printf("%sllama-server runtime flags: %s%s\n", terminal.ColorCyan, strings.Join(args, " "), terminal.ColorReset)
+	fmt.Printf("%s%s runtime flags: %s%s\n", terminal.ColorCyan, label, strings.Join(args, " "), terminal.ColorReset)
 }
 
 func deviceForOS(goos string) string {
@@ -286,6 +382,59 @@ func appendOptionalFloatArg(args []string, flag string, value float64) []string 
 	return append(args, flag, formatFloat(value))
 }
 
+func buildSplashBaseArgs(model string, port int, template string, disableReasoning, multimodal bool) []string {
+	args := []string{
+		"serve",
+		"--model", model,
+		"--host", "0.0.0.0",
+		"--port", strconv.Itoa(port),
+		"--idle-release", "off",
+	}
+	if !multimodal {
+		args = append(args, "--language-only")
+	}
+	if disableReasoning {
+		args = append(args, "--reasoning-effort", "none")
+	}
+	if template != "" {
+		fmt.Printf("%sUsing custom chat template: %s%s\n", terminal.ColorBlue, template, terminal.ColorReset)
+		args = append(args, "--chat-template-file", template)
+	}
+	return args
+}
+
+func buildSplashArgsForCustomModel(model string, ctxSize *int, temp *float64, port int, template string, disableReasoning, multimodal bool) []string {
+	args := buildSplashBaseArgs(model, port, template, disableReasoning, multimodal)
+	if ctxSize != nil {
+		args = append(args, "--max-context", strconv.Itoa(*ctxSize))
+	}
+	if temp != nil {
+		args = append(args, "--sampling-default", "temperature="+formatFloat(*temp))
+	}
+	return args
+}
+
+func buildSplashArgsForConfig(config ModelConfig, ctxSize int, temp float64, port int, template string, disableReasoning, multimodal bool) []string {
+	args := buildSplashBaseArgs(config.Model, port, template, disableReasoning, multimodal)
+	if ctxSize > 0 {
+		args = append(args, "--max-context", strconv.Itoa(ctxSize))
+	}
+	args = append(args,
+		"--sampling-default", "temperature="+formatFloat(temp),
+		"--sampling-default", "top_k="+strconv.Itoa(config.TopK),
+	)
+	if config.TopP != 0 {
+		args = append(args, "--sampling-default", "top_p="+formatFloat(config.TopP))
+	}
+	if config.MinP != 0 {
+		args = append(args, "--sampling-default", "min_p="+formatFloat(config.MinP))
+	}
+	if config.RepeatPen != 0 {
+		args = append(args, "--sampling-default", "repetition_penalty="+formatFloat(config.RepeatPen))
+	}
+	return args
+}
+
 func formatFloat(value float64) string {
 	return strconv.FormatFloat(value, 'f', -1, 64)
 }
@@ -295,24 +444,104 @@ func CheckServerInstalled() (string, error) {
 	return llamacpp.CheckServerInstalled()
 }
 
+// CheckSplashInstalled returns the managed Splash launcher executable and prefix args and prints its version.
+func CheckSplashInstalled() (string, []string, error) {
+	return splash.CheckServerInstalled()
+}
+
 // LlamaServerVersion returns the full output of the managed llama-server --version command.
 func LlamaServerVersion() (string, error) {
 	return llamacpp.LlamaServerVersion()
 }
 
-// CheckPortAvailable reports whether a port can be bound by llama-server.
+// SplashVersion returns the managed Splash version string.
+func SplashVersion() (string, error) {
+	return splash.Version()
+}
+
+// SplashSupported reports whether Splash is supported on this host.
+func SplashSupported() bool {
+	return splash.IsSupportedPlatform()
+}
+
+// SplashInstalled reports whether Splash is installed on this host.
+func SplashInstalled() bool {
+	return splash.IsInstalled()
+}
+
+// CheckPortAvailable reports whether a port can be bound by an inference server.
 func CheckPortAvailable(port int) error {
 	return instance.CheckPortAvailable(port)
 }
 
-// Install clones llama.cpp and builds the managed llama-server binary.
-func Install() error {
-	return llamacpp.Install()
+// Install clones and builds the requested inference engine ("", "all", "llama.cpp", or "splash").
+func Install(engine string) error {
+	engine = strings.TrimSpace(engine)
+	switch engine {
+	case "", "all":
+		if err := llamacpp.Install(); err != nil {
+			return err
+		}
+		if splash.IsSupportedPlatform() {
+			return splash.Install()
+		}
+		return nil
+	case EngineLlamaCPP:
+		return llamacpp.Install()
+	case EngineSplash:
+		return splash.Install()
+	default:
+		return fmt.Errorf("invalid engine %q. Must be one of: %s, all", engine, strings.Join(SupportedEngines(), ", "))
+	}
 }
 
-// Update rebuilds llama-server from master or the requested commit/build number.
-func Update(commit string, buildNumber *int) error {
-	return llamacpp.Update(commit, buildNumber)
+// Update rebuilds the requested inference engine from its default branch or selected revision.
+func Update(engine, commit string, buildNumber *int) error {
+	engine = strings.TrimSpace(engine)
+	commit = strings.TrimSpace(commit)
+
+	switch engine {
+	case "":
+		if commit != "" || buildNumber != nil {
+			return llamacpp.Update(commit, buildNumber)
+		}
+		llamaInstalled := llamacpp.IsInstalled()
+		splashInstalled := splash.IsInstalled()
+		if !llamaInstalled && !splashInstalled {
+			return llamacpp.Update("", nil)
+		}
+		if llamaInstalled {
+			if err := llamacpp.Update("", nil); err != nil {
+				return err
+			}
+		}
+		if splashInstalled {
+			if err := splash.Update(""); err != nil {
+				return err
+			}
+		}
+		return nil
+	case "all":
+		if commit != "" || buildNumber != nil {
+			return fmt.Errorf("--commit and --build require --engine %s or --engine %s", EngineLlamaCPP, EngineSplash)
+		}
+		if err := llamacpp.Update("", nil); err != nil {
+			return err
+		}
+		if splash.IsInstalled() {
+			return splash.Update("")
+		}
+		return nil
+	case EngineLlamaCPP:
+		return llamacpp.Update(commit, buildNumber)
+	case EngineSplash:
+		if buildNumber != nil {
+			return fmt.Errorf("--build is only supported when updating %s", EngineLlamaCPP)
+		}
+		return splash.Update(commit)
+	default:
+		return fmt.Errorf("invalid engine %q. Must be one of: %s, all", engine, strings.Join(SupportedEngines(), ", "))
+	}
 }
 
 // Stop terminates the managed background instance on port.

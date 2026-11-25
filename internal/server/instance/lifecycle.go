@@ -22,10 +22,15 @@ func (launch backgroundLaunch) ref() instanceRef {
 }
 
 func startBackground(binary string, args []string, model string, port int) (backgroundLaunch, error) {
+	return startBackgroundForEngine(binary, args, "", model, port)
+}
+
+func startBackgroundForEngine(binary string, args []string, engine, model string, port int) (backgroundLaunch, error) {
 	var launch backgroundLaunch
 	if err := validatePort(port); err != nil {
 		return launch, err
 	}
+	label := serverLabel(engine)
 	err := withStateLock(func(dir string) error {
 		existing, err := findInstance(dir, port)
 		if err != nil {
@@ -33,7 +38,7 @@ func startBackground(binary string, args []string, model string, port int) (back
 		}
 		if existing != nil {
 			if _, err := matchingProcess(existing.state); err == nil {
-				return fmt.Errorf("a managed llama-server is already running on port %d (PID %d)", port, existing.state.PID)
+				return fmt.Errorf("a managed %s is already running on port %d (PID %d)", serverLabel(existing.state.Engine), port, existing.state.PID)
 			} else if !errors.Is(err, errProcessNotFound) {
 				return fmt.Errorf("inspect existing instance on port %d: %w", port, err)
 			}
@@ -58,7 +63,7 @@ func startBackground(binary string, args []string, model string, port int) (back
 		startErr := cmd.Start()
 		closeErr := log.Close()
 		if startErr != nil {
-			return errors.Join(fmt.Errorf("launch llama-server: %w", startErr), closeErr)
+			return errors.Join(fmt.Errorf("launch %s: %w", label, startErr), closeErr)
 		}
 		exited := make(chan error, 1)
 		go func() { exited <- cmd.Wait() }()
@@ -79,11 +84,11 @@ func startBackground(binary string, args []string, model string, port int) (back
 		}
 		identity, err := inspectProcess(cmd.Process.Pid)
 		if err != nil {
-			return rollback(fmt.Errorf("capture llama-server identity: %w\nLast log lines (%s):\n%s", err, logPath, tailFile(logPath, 20)))
+			return rollback(fmt.Errorf("capture %s identity: %w\nLast log lines (%s):\n%s", label, err, logPath, tailFile(logPath, 20)))
 		}
 		launch = backgroundLaunch{
 			state: instanceState{
-				Version: 1, Port: port, Model: model, PID: cmd.Process.Pid, Identity: identity,
+				Version: 1, Engine: normalizedEngine(engine), Port: port, Model: model, PID: cmd.Process.Pid, Identity: identity,
 				Token: token, Status: "running",
 			},
 			path: path, logPath: logPath, exited: exited,
@@ -176,7 +181,8 @@ func Stop(port int) (err error) {
 			return err
 		}
 		ref = *existing
-		fmt.Printf("%sTerminating llama-server (PID: %d, Port: %d)...%s\n", terminal.ColorYellow, ref.state.PID, port, terminal.ColorReset)
+		label := serverLabel(ref.state.Engine)
+		fmt.Printf("%sTerminating %s (PID: %d, Port: %d)...%s\n", terminal.ColorYellow, label, ref.state.PID, port, terminal.ColorReset)
 		if err := terminateProcess(ref.state.PID, ref.state.Identity, false); err != nil && !errors.Is(err, errProcessNotFound) {
 			existing.state.Status, existing.state.Stopper = "running", nil
 			return errors.Join(fmt.Errorf("terminate instance: %w", err), saveState(*existing))
@@ -191,12 +197,14 @@ func Stop(port int) (err error) {
 			err = errors.Join(err, resetStopping(ref))
 		}
 	}()
-	exited, err := waitForInstanceExit(ref.state, stopGracePeriod)
+	label := serverLabel(ref.state.Engine)
+	gracePeriod := stopGracePeriodForEngine(ref.state.Engine)
+	exited, err := waitForInstanceExit(ref.state, gracePeriod)
 	if err != nil {
 		return err
 	}
 	if !exited {
-		fmt.Printf("%sllama-server did not exit within %s, forcing termination.%s\n", terminal.ColorYellow, stopGracePeriod, terminal.ColorReset)
+		fmt.Printf("%s%s did not exit within %s, forcing termination.%s\n", terminal.ColorYellow, label, gracePeriod, terminal.ColorReset)
 		if err := withStateLock(func(string) error {
 			current, err := ownedState(ref)
 			if err != nil || current == nil {
@@ -210,7 +218,7 @@ func Stop(port int) (err error) {
 		}); err != nil {
 			return fmt.Errorf("force termination: %w", err)
 		}
-		exited, err = waitForInstanceExit(ref.state, stopGracePeriod)
+		exited, err = waitForInstanceExit(ref.state, gracePeriod)
 		if err != nil {
 			return err
 		}
@@ -221,7 +229,7 @@ func Stop(port int) (err error) {
 	if err := cleanupInstance(ref); err != nil {
 		return err
 	}
-	fmt.Printf("%sllama-server (PID: %d, Port: %d) terminated.%s\n", terminal.ColorGreen, ref.state.PID, port, terminal.ColorReset)
+	fmt.Printf("%s%s (PID: %d, Port: %d) terminated.%s\n", terminal.ColorGreen, label, ref.state.PID, port, terminal.ColorReset)
 	return nil
 }
 

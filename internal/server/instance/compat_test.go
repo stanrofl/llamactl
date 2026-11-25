@@ -94,6 +94,25 @@ func TestWaitUntilReadySucceedsOnHealthyServer(t *testing.T) {
 	}
 }
 
+func TestWaitUntilReadyAtCustomEndpoint(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/health":
+			w.WriteHeader(http.StatusOK)
+		case "/ready":
+			w.WriteHeader(http.StatusServiceUnavailable)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer server.Close()
+
+	ready, err := waitUntilReadyAt(server.URL, "/ready", "splash", make(chan error), 100*time.Millisecond)
+	if err != nil || ready {
+		t.Fatalf("expected /ready 503 to keep waiting even when /health is 200, got ready=%t err=%v", ready, err)
+	}
+}
+
 func TestWaitUntilReadyReportsEarlyExit(t *testing.T) {
 	exited := make(chan error, 1)
 	exited <- errors.New("boom")

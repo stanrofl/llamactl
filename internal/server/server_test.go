@@ -304,6 +304,158 @@ func TestPrintRuntimeInfoIncludesVersionAndFlags(t *testing.T) {
 	}
 }
 
+func TestPresetEngineAssignments(t *testing.T) {
+	want := map[string]string{
+		"agentic":  EngineSplash,
+		"thinking": EngineSplash,
+		"writing":  EngineLlamaCPP,
+		"rp":       EngineLlamaCPP,
+		"va":       EngineLlamaCPP,
+	}
+	for profile, expectedEngine := range want {
+		if got := modelConfigs[profile].Engine; got != expectedEngine {
+			t.Errorf("modelConfigs[%q].Engine = %q, want %q", profile, got, expectedEngine)
+		}
+	}
+}
+
+func TestResolveEngineFallbacksAndOverrides(t *testing.T) {
+	tests := []struct {
+		name         string
+		configEngine string
+		override     string
+		goos         string
+		goarch       string
+		wantEngine   string
+		wantFallback bool
+		wantErr      bool
+	}{
+		{name: "splash preset on apple silicon", configEngine: EngineSplash, goos: "darwin", goarch: "arm64", wantEngine: EngineSplash},
+		{name: "splash preset falls back on linux", configEngine: EngineSplash, goos: "linux", goarch: "amd64", wantEngine: EngineLlamaCPP, wantFallback: true},
+		{name: "splash preset falls back on windows", configEngine: EngineSplash, goos: "windows", goarch: "amd64", wantEngine: EngineLlamaCPP, wantFallback: true},
+		{name: "splash preset falls back on intel mac", configEngine: EngineSplash, goos: "darwin", goarch: "amd64", wantEngine: EngineLlamaCPP, wantFallback: true},
+		{name: "explicit llama.cpp override on apple silicon", configEngine: EngineSplash, override: EngineLlamaCPP, goos: "darwin", goarch: "arm64", wantEngine: EngineLlamaCPP},
+		{name: "explicit splash override rejected on linux", configEngine: EngineLlamaCPP, override: EngineSplash, goos: "linux", goarch: "amd64", wantErr: true},
+		{name: "invalid override rejected", configEngine: EngineLlamaCPP, override: "vllm", goos: "darwin", goarch: "arm64", wantErr: true},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			got, fellBack, err := resolveEngine(test.configEngine, test.override, test.goos, test.goarch)
+			if test.wantErr {
+				if err == nil {
+					t.Fatalf("expected error, got engine=%q", got)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			if got != test.wantEngine || fellBack != test.wantFallback {
+				t.Fatalf("got (%q, %t), want (%q, %t)", got, fellBack, test.wantEngine, test.wantFallback)
+			}
+		})
+	}
+}
+
+func TestBuildSplashArgsForConfig(t *testing.T) {
+	config := modelConfigs["agentic"]
+	args := buildSplashArgsForConfig(config, 262144, 1.0, 8888, "chat.jinja", true, false)
+
+	if len(args) == 0 || args[0] != "serve" {
+		t.Fatalf("expected splash args to start with serve: %v", args)
+	}
+	for flag, value := range map[string]string{
+		"--model":              config.Model,
+		"--host":               "0.0.0.0",
+		"--port":               "8888",
+		"--idle-release":       "off",
+		"--max-context":        "262144",
+		"--reasoning-effort":   "none",
+		"--chat-template-file": "chat.jinja",
+	} {
+		if !hasArgPair(args, flag, value) {
+			t.Errorf("expected %s %s in splash args: %v", flag, value, args)
+		}
+	}
+	if !hasArg(args, "--language-only") {
+		t.Errorf("expected --language-only when multimodal is false: %v", args)
+	}
+	for _, sampling := range []string{"temperature=1", "top_k=0", "top_p=1", "min_p=0.08"} {
+		if !hasArgPair(args, "--sampling-default", sampling) {
+			t.Errorf("expected --sampling-default %s in splash args: %v", sampling, args)
+		}
+	}
+	for _, llamaFlag := range []string{"-hf", "--spec-type", "--spec-draft-hf", "--load-mode", "--lazy-mode", "--no-mmproj"} {
+		if hasArg(args, llamaFlag) {
+			t.Errorf("did not expect llama.cpp flag %s in splash args: %v", llamaFlag, args)
+		}
+	}
+
+	multimodalArgs := buildSplashArgsForConfig(config, 262144, 1.0, 8888, "", false, true)
+	if hasArg(multimodalArgs, "--language-only") {
+		t.Errorf("did not expect --language-only when multimodal is true: %v", multimodalArgs)
+	}
+	if hasArg(multimodalArgs, "--reasoning-effort") {
+		t.Errorf("did not expect --reasoning-effort when disableReasoning is false: %v", multimodalArgs)
+	}
+}
+
+func TestBuildSplashArgsForCustomModel(t *testing.T) {
+	args := buildSplashArgsForCustomModel("mlx-community/Qwen3.8-27B-4bit", nil, nil, 9000, "", false, false)
+	if !hasArgPair(args, "--model", "mlx-community/Qwen3.8-27B-4bit") || !hasArgPair(args, "--port", "9000") || !hasArg(args, "--language-only") {
+		t.Fatalf("unexpected custom splash args: %v", args)
+	}
+	if hasArg(args, "--max-context") || hasArg(args, "--sampling-default") {
+		t.Fatalf("did not expect optional context or sampling overrides when unset: %v", args)
+	}
+
+	ctx := 65536
+	temp := 0.6
+	overrideArgs := buildSplashArgsForCustomModel("mlx-community/Qwen3.8-27B-4bit", &ctx, &temp, 9000, "", false, true)
+	if !hasArgPair(overrideArgs, "--max-context", "65536") || !hasArgPair(overrideArgs, "--sampling-default", "temperature=0.6") {
+		t.Fatalf("expected explicit context and temperature overrides: %v", overrideArgs)
+	}
+}
+
+func TestInstallAndUpdateRejectInvalidEngineAndBuildForSplash(t *testing.T) {
+	if err := Install("bogus"); err == nil {
+		t.Fatal("expected invalid install engine to fail")
+	}
+	if err := Update("bogus", "", nil); err == nil {
+		t.Fatal("expected invalid update engine to fail")
+	}
+	build := 123
+	if err := Update(EngineSplash, "", &build); err == nil || !strings.Contains(err.Error(), "llama.cpp") {
+		t.Fatalf("expected --build with splash update to fail, got %v", err)
+	}
+	if err := Update("all", "abc123", nil); err == nil {
+		t.Fatal("expected --commit with --engine all to fail")
+	}
+}
+
+func TestPrintEngineRuntimeInfoForSplash(t *testing.T) {
+	originalStdout := os.Stdout
+	reader, writer, err := os.Pipe()
+	if err != nil {
+		t.Fatalf("failed to create output pipe: %v", err)
+	}
+	os.Stdout = writer
+	printEngineRuntimeInfo(EngineSplash, "1.2.3", []string{"serve", "--model", "org/model"})
+	writer.Close()
+	os.Stdout = originalStdout
+
+	output, err := io.ReadAll(reader)
+	if err != nil {
+		t.Fatalf("failed to read output: %v", err)
+	}
+	reader.Close()
+
+	if !strings.Contains(string(output), "splash runtime flags: serve --model org/model") {
+		t.Fatalf("expected splash runtime flags in output: %q", string(output))
+	}
+}
+
 func hasArgPair(args []string, flag string, value string) bool {
 	for index := range args {
 		if args[index] == flag && index+1 < len(args) && args[index+1] == value {

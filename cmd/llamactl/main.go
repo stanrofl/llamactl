@@ -23,8 +23,8 @@ func printUsage() {
 	llamactl version
 	llamactl stop [--port <number>]
 	llamactl list
-	llamactl install
-	llamactl update [--commit <sha> | --build <number>]
+	llamactl install [--engine <name>]
+	llamactl update [--engine <name>] [--commit <sha> | --build <number>]
 
 Commands:
 	help      Show this help message
@@ -32,23 +32,25 @@ Commands:
 	<type>    Start a preset model server (agentic, rp, thinking, va, writing)
 	stop      Terminate the background server on --port (default: 8888)
 	list      List tracked background server instances
-	install   Clone and build llama.cpp from source
-	update    Update and rebuild llama.cpp from master or a specific revision
+	install   Clone and build managed inference engines from source
+	update    Update and rebuild a managed engine from its default branch or a specific revision
 
 Options:
+	--engine <name>      Inference engine override (llama.cpp, splash; install/update also accept all)
 	--model <name>       Hugging Face model name using generic server defaults
 	--template <path>    Path to custom Jinja chat template
 	--port <number>      Port to start or stop (default: 8888)
 	--ctx <number>       Context size to override the default
 	--temp <number>      Sampling temperature
 	--multimodal         Enable multimodal model support
-  	--disable-reasoning  Disable model reasoning
-	--verbose            Run llama-server with its default console output mode`)
+	--disable-reasoning  Disable model reasoning
+	--verbose            Run the inference server with its default console output mode`)
 }
 
 type cliOptions struct {
 	profile          string
 	profileGiven     bool
+	engine           string
 	model            string
 	updateCommit     string
 	updateBuild      int
@@ -86,11 +88,7 @@ func parseArgs(args []string) (cliOptions, error) {
 		return opts, nil
 	}
 	if len(args) > 0 && args[0] == "install" {
-		if len(args) > 1 {
-			return opts, errors.New("'install' cannot be combined with other arguments")
-		}
-		opts.profile = "install"
-		return opts, nil
+		return parseInstallArgs(args[1:])
 	}
 	if len(args) > 0 && args[0] == "update" {
 		return parseUpdateArgs(args[1:])
@@ -98,6 +96,7 @@ func parseArgs(args []string) (cliOptions, error) {
 
 	fs := flag.NewFlagSet("llamactl", flag.ContinueOnError)
 	fs.SetOutput(io.Discard)
+	fs.StringVar(&opts.engine, "engine", "", "")
 	fs.StringVar(&opts.model, "model", "", "")
 	fs.StringVar(&opts.templatePath, "template", "", "")
 	fs.IntVar(&opts.port, "port", 8888, "")
@@ -153,6 +152,10 @@ func parseArgs(args []string) (cliOptions, error) {
 		}
 		return opts, nil
 	}
+	opts.engine = strings.TrimSpace(opts.engine)
+	if opts.isSet("engine") && !server.IsSupportedEngine(opts.engine) {
+		return opts, fmt.Errorf("invalid engine '%s'. Must be one of: %s", opts.engine, strings.Join(server.SupportedEngines(), ", "))
+	}
 	opts.model = strings.TrimSpace(opts.model)
 	if opts.isSet("model") && opts.model == "" {
 		return opts, errors.New("--model requires a name argument")
@@ -175,10 +178,39 @@ func parseArgs(args []string) (cliOptions, error) {
 	return opts, nil
 }
 
+func parseInstallArgs(args []string) (cliOptions, error) {
+	opts := cliOptions{profile: "install"}
+	fs := flag.NewFlagSet("llamactl install", flag.ContinueOnError)
+	fs.SetOutput(io.Discard)
+	fs.StringVar(&opts.engine, "engine", "", "")
+	if err := fs.Parse(args); err != nil {
+		return opts, err
+	}
+	if remaining := fs.Args(); len(remaining) > 0 {
+		return opts, fmt.Errorf("unexpected argument '%s' for install", remaining[0])
+	}
+	engineSet := false
+	fs.Visit(func(f *flag.Flag) {
+		if f.Name == "engine" {
+			engineSet = true
+		}
+	})
+	opts.engine = strings.TrimSpace(opts.engine)
+	if engineSet && !isValidManagementEngine(opts.engine) {
+		return opts, fmt.Errorf("invalid engine '%s'. Must be one of: %s, all", opts.engine, strings.Join(server.SupportedEngines(), ", "))
+	}
+	return opts, nil
+}
+
+func isValidManagementEngine(engine string) bool {
+	return engine == "all" || server.IsSupportedEngine(engine)
+}
+
 func parseUpdateArgs(args []string) (cliOptions, error) {
 	opts := cliOptions{profile: "update"}
 	fs := flag.NewFlagSet("llamactl update", flag.ContinueOnError)
 	fs.SetOutput(io.Discard)
+	fs.StringVar(&opts.engine, "engine", "", "")
 	fs.StringVar(&opts.updateCommit, "commit", "", "")
 	fs.IntVar(&opts.updateBuild, "build", 0, "")
 	if err := fs.Parse(args); err != nil {
@@ -188,15 +220,21 @@ func parseUpdateArgs(args []string) (cliOptions, error) {
 		return opts, fmt.Errorf("unexpected argument '%s' for update", remaining[0])
 	}
 
-	commitSet, buildSet := false, false
+	engineSet, commitSet, buildSet := false, false, false
 	fs.Visit(func(f *flag.Flag) {
 		switch f.Name {
+		case "engine":
+			engineSet = true
 		case "commit":
 			commitSet = true
 		case "build":
 			buildSet = true
 		}
 	})
+	opts.engine = strings.TrimSpace(opts.engine)
+	if engineSet && !isValidManagementEngine(opts.engine) {
+		return opts, fmt.Errorf("invalid engine '%s'. Must be one of: %s, all", opts.engine, strings.Join(server.SupportedEngines(), ", "))
+	}
 	if commitSet && buildSet {
 		return opts, errors.New("update accepts either --commit or --build, not both")
 	}
@@ -205,11 +243,17 @@ func parseUpdateArgs(args []string) (cliOptions, error) {
 		if opts.updateCommit == "" {
 			return opts, errors.New("--commit requires a commit hash")
 		}
+		if opts.engine == "all" {
+			return opts, errors.New("--commit cannot be combined with --engine all")
+		}
 	}
 	if buildSet {
 		opts.updateBuildSet = true
 		if opts.updateBuild < 1 {
 			return opts, errors.New("--build must be greater than zero")
+		}
+		if opts.engine != "" && opts.engine != server.EngineLlamaCPP {
+			return opts, fmt.Errorf("--build is only supported when updating %s", server.EngineLlamaCPP)
 		}
 	}
 
@@ -236,12 +280,12 @@ func main() {
 	}
 
 	if opts.profile == "version" {
-		printVersion(os.Stdout, server.LlamaServerVersion)
+		printAllVersions(os.Stdout, server.LlamaServerVersion, server.SplashVersion, server.SplashSupported)
 		return
 	}
 
 	if opts.profile == "install" {
-		if err := server.Install(); err != nil {
+		if err := server.Install(opts.engine); err != nil {
 			fmt.Fprintf(os.Stderr, "Error: %v\n", err)
 			os.Exit(1)
 		}
@@ -253,7 +297,7 @@ func main() {
 		if opts.updateBuildSet {
 			buildNumber = &opts.updateBuild
 		}
-		if err := server.Update(opts.updateCommit, buildNumber); err != nil {
+		if err := server.Update(opts.engine, opts.updateCommit, buildNumber); err != nil {
 			fmt.Fprintf(os.Stderr, "Error: %v\n", err)
 			os.Exit(1)
 		}
@@ -300,6 +344,7 @@ func main() {
 
 	params := server.CLIParams{
 		Type:             opts.profile,
+		Engine:           opts.engine,
 		Model:            opts.model,
 		Port:             opts.port,
 		ContextSize:      ctxSize,
@@ -331,6 +376,19 @@ func printVersion(output io.Writer, getServerVersion func() (string, error)) {
 	}
 }
 
+func printAllVersions(output io.Writer, getServerVersion, getSplashVersion func() (string, error), splashSupported func() bool) {
+	printVersion(output, getServerVersion)
+	if !splashSupported() {
+		return
+	}
+	splashVersion, err := getSplashVersion()
+	if err != nil {
+		fmt.Fprintf(output, "\n%s\n", err)
+		return
+	}
+	fmt.Fprintf(output, "\nsplash version: %s\n", splashVersion)
+}
+
 func fileExists(path string) bool {
 	info, err := os.Stat(path)
 	return err == nil && info.Mode().IsRegular()
@@ -340,10 +398,14 @@ func printInstanceList(output io.Writer, instances []server.InstanceInfo) error 
 	if len(instances) == 0 {
 		return nil
 	}
-	if _, err := fmt.Fprintln(output, "PORT\tMODEL\tPID\tSTATUS\tLOG"); err != nil {
+	if _, err := fmt.Fprintln(output, "PORT\tENGINE\tMODEL\tPID\tSTATUS\tLOG"); err != nil {
 		return err
 	}
 	for _, instance := range instances {
+		engine := instance.Engine
+		if engine == "" {
+			engine = "-"
+		}
 		model := strings.Join(strings.Fields(instance.Model), " ")
 		if model == "" {
 			model = "-"
@@ -352,7 +414,7 @@ func printInstanceList(output io.Writer, instances []server.InstanceInfo) error 
 		if instance.Legacy {
 			status += " (legacy)"
 		}
-		if _, err := fmt.Fprintf(output, "%d\t%s\t%d\t%s\t%s\n", instance.Port, model, instance.PID, status, instance.LogPath); err != nil {
+		if _, err := fmt.Fprintf(output, "%d\t%s\t%s\t%d\t%s\t%s\n", instance.Port, engine, model, instance.PID, status, instance.LogPath); err != nil {
 			return err
 		}
 		if instance.Problem != "" {

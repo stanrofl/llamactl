@@ -85,6 +85,18 @@ func managedServerBinary() (string, error) {
 	return paths.serverBinary, nil
 }
 
+// IsInstalled reports whether a managed llama.cpp checkout and binary exist.
+func IsInstalled() bool {
+	paths, err := currentLlamaPaths()
+	if err != nil {
+		return false
+	}
+	if err := validateLlamaCheckout(paths.repoDir); err != nil {
+		return false
+	}
+	return validateServerBinary(paths.serverBinary) == nil
+}
+
 func readServerVersion(serverBinary string) (string, error) {
 	cmd := exec.Command(serverBinary, "--version")
 	output, err := cmd.CombinedOutput()

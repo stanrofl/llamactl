@@ -35,6 +35,29 @@ func TestPrintVersionReportsMissingLlamaServer(t *testing.T) {
 	}
 }
 
+func TestPrintAllVersionsIncludesSplashWhenSupported(t *testing.T) {
+	var output bytes.Buffer
+	printAllVersions(&output,
+		func() (string, error) { return "version: 1.2.3 (abc123)", nil },
+		func() (string, error) { return "Splash (source checkout) (def456)", nil },
+		func() bool { return true },
+	)
+	text := output.String()
+	if !strings.Contains(text, "llama-server version: 1.2.3 (abc123)") || !strings.Contains(text, "splash version: Splash (source checkout) (def456)") {
+		t.Fatalf("unexpected combined version output: %q", text)
+	}
+
+	output.Reset()
+	printAllVersions(&output,
+		func() (string, error) { return "version: 1.2.3", nil },
+		func() (string, error) { return "", os.ErrNotExist },
+		func() bool { return false },
+	)
+	if strings.Contains(output.String(), "splash") {
+		t.Fatalf("did not expect splash version on unsupported platform: %q", output.String())
+	}
+}
+
 func TestParseArgsListCommand(t *testing.T) {
 	opts, err := parseArgs([]string{"list"})
 	if err != nil || opts.profile != "list" {
@@ -78,17 +101,17 @@ func TestParseArgsHelpAndVersionCommands(t *testing.T) {
 func TestPrintInstanceList(t *testing.T) {
 	var output bytes.Buffer
 	instances := []server.InstanceInfo{
-		{Port: 9000, Model: "org/model:Q4_K_M", PID: 123, Status: "running", LogPath: "/tmp/llama-server-9000.log"},
-		{Port: 8888, PID: 456, Status: "stale", Legacy: true, Problem: "process identity changed"},
+		{Port: 9000, Engine: "splash", Model: "org/model:Q4_K_M", PID: 123, Status: "running", LogPath: "/tmp/llama-server-9000.log"},
+		{Port: 8888, Engine: "llama.cpp", PID: 456, Status: "stale", Legacy: true, Problem: "process identity changed"},
 	}
 	if err := printInstanceList(&output, instances); err != nil {
 		t.Fatal(err)
 	}
 	text := output.String()
 	for _, want := range []string{
-		"PORT\tMODEL\tPID\tSTATUS\tLOG",
-		"9000\torg/model:Q4_K_M\t123\trunning\t/tmp/llama-server-9000.log",
-		"8888\t-\t456\tstale (legacy)",
+		"PORT\tENGINE\tMODEL\tPID\tSTATUS\tLOG",
+		"9000\tsplash\torg/model:Q4_K_M\t123\trunning\t/tmp/llama-server-9000.log",
+		"8888\tllama.cpp\t-\t456\tstale (legacy)",
 		"process identity changed",
 	} {
 		if !strings.Contains(text, want) {
@@ -112,6 +135,7 @@ func TestParseArgsUpdateCommand(t *testing.T) {
 func TestParseArgsUpdateTarget(t *testing.T) {
 	tests := []struct {
 		args     []string
+		engine   string
 		commit   string
 		build    int
 		buildSet bool
@@ -120,6 +144,10 @@ func TestParseArgsUpdateTarget(t *testing.T) {
 		{args: []string{"update", "--commit=7aca0d2"}, commit: "7aca0d2"},
 		{args: []string{"update", "--build", "11913"}, build: 11913, buildSet: true},
 		{args: []string{"update", "--build=11913"}, build: 11913, buildSet: true},
+		{args: []string{"update", "--engine", "splash"}, engine: "splash"},
+		{args: []string{"update", "--engine=splash", "--commit", "abc123"}, engine: "splash", commit: "abc123"},
+		{args: []string{"update", "--engine", "llama.cpp", "--build", "11913"}, engine: "llama.cpp", build: 11913, buildSet: true},
+		{args: []string{"update", "--engine", "all"}, engine: "all"},
 	}
 	for _, test := range tests {
 		t.Run(strings.Join(test.args, "_"), func(t *testing.T) {
@@ -127,7 +155,7 @@ func TestParseArgsUpdateTarget(t *testing.T) {
 			if err != nil {
 				t.Fatalf("unexpected error: %v", err)
 			}
-			if opts.profile != "update" || opts.updateCommit != test.commit || opts.updateBuild != test.build || opts.updateBuildSet != test.buildSet {
+			if opts.profile != "update" || opts.engine != test.engine || opts.updateCommit != test.commit || opts.updateBuild != test.build || opts.updateBuildSet != test.buildSet {
 				t.Fatalf("unexpected options: %+v", opts)
 			}
 		})
@@ -143,6 +171,10 @@ func TestParseArgsRejectsInvalidUpdateTargets(t *testing.T) {
 		{"update", "--build", "-1"},
 		{"update", "--build", "not-a-number"},
 		{"update", "--commit", "abc", "--build", "11913"},
+		{"update", "--engine", "bogus"},
+		{"update", "--engine", "splash", "--build", "11913"},
+		{"update", "--engine", "all", "--commit", "abc"},
+		{"update", "--engine", "all", "--build", "11913"},
 		{"update", "unexpected"},
 		{"update", "--port", "9000"},
 	} {
@@ -153,13 +185,48 @@ func TestParseArgsRejectsInvalidUpdateTargets(t *testing.T) {
 }
 
 func TestParseArgsInstallCommand(t *testing.T) {
-	opts, err := parseArgs([]string{"install"})
-	if err != nil || opts.profile != "install" {
-		t.Fatalf("expected standalone install command, got %+v, %v", opts, err)
+	for _, test := range []struct {
+		args   []string
+		engine string
+	}{
+		{args: []string{"install"}, engine: ""},
+		{args: []string{"install", "--engine", "llama.cpp"}, engine: "llama.cpp"},
+		{args: []string{"install", "--engine=splash"}, engine: "splash"},
+		{args: []string{"install", "--engine", "all"}, engine: "all"},
+	} {
+		opts, err := parseArgs(test.args)
+		if err != nil || opts.profile != "install" || opts.engine != test.engine {
+			t.Fatalf("expected install command %v to parse, got %+v, %v", test.args, opts, err)
+		}
 	}
-	for _, args := range [][]string{{"install", "--port", "9000"}, {"--port", "9000", "install"}} {
+	for _, args := range [][]string{
+		{"install", "--port", "9000"},
+		{"--port", "9000", "install"},
+		{"install", "--engine", "bogus"},
+		{"install", "extra"},
+	} {
 		if _, err := parseArgs(args); err == nil {
 			t.Errorf("expected install combined with arguments %v to be rejected", args)
+		}
+	}
+}
+
+func TestParseArgsEngineOverride(t *testing.T) {
+	opts, err := parseArgs([]string{"agentic", "--engine", "llama.cpp"})
+	if err != nil || opts.profile != "agentic" || opts.engine != "llama.cpp" {
+		t.Fatalf("unexpected options: %+v, %v", opts, err)
+	}
+	opts, err = parseArgs([]string{"--model", "mlx-community/Qwen3.8-27B-4bit", "--engine=splash"})
+	if err != nil || opts.model != "mlx-community/Qwen3.8-27B-4bit" || opts.engine != "splash" {
+		t.Fatalf("unexpected options: %+v, %v", opts, err)
+	}
+	for _, args := range [][]string{
+		{"agentic", "--engine", "bogus"},
+		{"agentic", "--engine", "all"},
+		{"stop", "--engine", "splash"},
+	} {
+		if _, err := parseArgs(args); err == nil {
+			t.Errorf("expected args %v to be rejected", args)
 		}
 	}
 }

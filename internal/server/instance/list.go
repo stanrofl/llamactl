@@ -12,6 +12,7 @@ import (
 
 type InstanceInfo struct {
 	Port      int
+	Engine    string
 	Model     string
 	PID       int
 	Status    string
@@ -37,7 +38,11 @@ func List() ([]InstanceInfo, error) {
 				Port: port, StatePath: statePath, LogPath: logPath, Legacy: legacy,
 				Status: "unknown",
 			}
+			if legacy {
+				info.Engine = "llama.cpp"
+			}
 			if ref != nil {
+				info.Engine = normalizedEngine(ref.state.Engine)
 				info.PID = ref.state.PID
 				info.Model = ref.state.Model
 				info.Legacy = ref.state.Legacy

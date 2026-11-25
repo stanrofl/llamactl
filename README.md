@@ -10,7 +10,7 @@ A CLI tool for installing, updating, and running [llama.cpp](https://github.com/
 - **Git**, **CMake**, and a **C/C++ toolchain** (Xcode Command Line Tools on macOS, Visual Studio C++ build tools on Windows, GCC/Clang on Linux)
 - **GPU SDK**: Metal (included with Xcode tools on macOS) or CUDA Toolkit (Windows and Linux)
 - **OpenSSL 3.0+ development files** (required for `llama.cpp` Hugging Face HTTPS downloads; set `CMAKE_PREFIX_PATH` if installed in a non-standard path)
-- **Splash (Apple Silicon only)**: macOS 26.4+, full Xcode with Metal tools (`metal` / `metallib`), and **Python 3.12, 3.13, or 3.14**
+- **Splash (Apple Silicon only)**: macOS 26.4+. Building from source requires full Xcode with Metal tools (`metal` / `metallib`) and **Python 3.12, 3.13, or 3.14**; when source build tooling is missing, `llamactl` automatically falls back to Homebrew (`incoai/tap/splash`).
 
 ### 2. Build `llamactl`
 
@@ -32,7 +32,7 @@ A CLI tool for installing, updating, and running [llama.cpp](https://github.com/
 
 ### 3. Install Inference Engines
 
-Clone and build the managed inference engines (`~/workspace/llama.cpp` and, on Apple Silicon, `~/workspace/splash`):
+Clone and build the managed inference engines (`~/workspace/llama.cpp` and, on Apple Silicon, `~/workspace/splash`, falling back to `brew install incoai/tap/splash` if Xcode Metal tools or Python 3.12–3.14 are unavailable):
 
 ```sh
 llamactl install

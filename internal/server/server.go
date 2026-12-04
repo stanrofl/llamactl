@@ -18,6 +18,16 @@ const (
 	EngineSplash   = "splash"
 )
 
+// LlamaCPPConfig holds llama.cpp-specific options for a model preset.
+type LlamaCPPConfig struct {
+	DryBase    float64
+	DryMulti   float64
+	SpecDecode string
+	SDModel    string
+	LoadMode   string
+	LazyMode   string
+}
+
 // ModelConfig holds the configuration for a model type
 type ModelConfig struct {
 	Engine      string
@@ -27,13 +37,8 @@ type ModelConfig struct {
 	TopK        int
 	TopP        float64
 	MinP        float64
-	DryBase     float64
-	DryMulti    float64
 	RepeatPen   float64
-	SpecDecode  string
-	SDModel     string
-	LoadMode    string
-	LazyMode    string
+	LlamaCPP    LlamaCPPConfig
 }
 
 // CLIParams holds the command-line parameters
@@ -55,16 +60,18 @@ type CLIParams struct {
 var modelConfigs = map[string]ModelConfig{
 	"agentic": {
 		Engine:      "splash",
-		Model:       "AtomicChat/Qwen3.8-Flash-Next-GGUF:Q4_K_M",
+		Model:       "unsloth/Qwen4-35B-A3B-GGUF:UD-Q8_K_XL",
 		ContextSize: 262144,
 		Temperature: 1.0,
 		TopK:        0,
 		TopP:        1.0,
 		MinP:        0.08,
-		SpecDecode:  "MTP",
-		SDModel:     "unsloth/Qwen3.8-Flash-Next-GGUF",
-		LoadMode:    "mmap",
-		LazyMode:    "on",
+		LlamaCPP: LlamaCPPConfig{
+			SpecDecode: "MTP",
+			SDModel:    "unsloth/Qwen4-35B-A3B-GGUF:UD-Q8_K_XL",
+			LoadMode:   "mmap",
+			LazyMode:   "on",
+		},
 	},
 	"thinking": {
 		Engine:      "splash",
@@ -74,9 +81,11 @@ var modelConfigs = map[string]ModelConfig{
 		TopK:        0,
 		TopP:        1.0,
 		MinP:        0.06,
-		SpecDecode:  "MTP",
-		LoadMode:    "mlock",
-		LazyMode:    "off",
+		LlamaCPP: LlamaCPPConfig{
+			SpecDecode: "MTP",
+			LoadMode:   "mlock",
+			LazyMode:   "off",
+		},
 	},
 	"writing": {
 		Engine:      "llama.cpp",
@@ -87,11 +96,13 @@ var modelConfigs = map[string]ModelConfig{
 		TopP:        1.0,
 		MinP:        0.03,
 		RepeatPen:   1.1,
-		DryBase:     2.0,
-		DryMulti:    0.8,
-		SpecDecode:  "none",
-		LoadMode:    "mlock",
-		LazyMode:    "off",
+		LlamaCPP: LlamaCPPConfig{
+			DryBase:    2.0,
+			DryMulti:   0.8,
+			SpecDecode: "none",
+			LoadMode:   "mlock",
+			LazyMode:   "off",
+		},
 	},
 	"rp": {
 		Engine:      "llama.cpp",
@@ -102,11 +113,13 @@ var modelConfigs = map[string]ModelConfig{
 		TopP:        1.0,
 		MinP:        0.03,
 		RepeatPen:   1.1,
-		DryBase:     2.0,
-		DryMulti:    0.8,
-		SpecDecode:  "MTP",
-		LoadMode:    "mlock",
-		LazyMode:    "off",
+		LlamaCPP: LlamaCPPConfig{
+			DryBase:    2.0,
+			DryMulti:   0.8,
+			SpecDecode: "MTP",
+			LoadMode:   "mlock",
+			LazyMode:   "off",
+		},
 	},
 	"va": {
 		Engine:      "llama.cpp",
@@ -116,9 +129,11 @@ var modelConfigs = map[string]ModelConfig{
 		TopK:        64,
 		TopP:        0.95,
 		MinP:        0.0,
-		SpecDecode:  "MTP",
-		LoadMode:    "mlock",
-		LazyMode:    "off",
+		LlamaCPP: LlamaCPPConfig{
+			SpecDecode: "MTP",
+			LoadMode:   "mlock",
+			LazyMode:   "off",
+		},
 	},
 }
 
@@ -342,23 +357,23 @@ func buildArgsForCustomModel(model string, ctxSize *int, temp *float64, port int
 
 func buildArgsForConfig(config ModelConfig, ctxSize int, temp float64, port int, template string, disableReasoning, multimodal bool) []string {
 	args := buildArgsForModel(config.Model, template, disableReasoning)
-	if config.LoadMode != "" {
-		args = append(args, "--load-mode", config.LoadMode)
+	if config.LlamaCPP.LoadMode != "" {
+		args = append(args, "--load-mode", config.LlamaCPP.LoadMode)
 	}
-	if config.LazyMode != "" {
-		args = append(args, "--lazy-mode", config.LazyMode)
+	if config.LlamaCPP.LazyMode != "" {
+		args = append(args, "--lazy-mode", config.LlamaCPP.LazyMode)
 	}
 	if !multimodal {
 		args = append(args, "--no-mmproj")
 	}
-	switch config.SpecDecode {
+	switch config.LlamaCPP.SpecDecode {
 	case "MTP":
 		args = append(args, "--spec-type", "draft-mtp", "--spec-draft-n-max", "2")
 	case "DFlash":
 		args = append(args, "--spec-type", "draft-dflash", "--spec-draft-n-max", "15")
 	}
-	if config.SDModel != "" {
-		args = append(args, "--spec-draft-hf", config.SDModel)
+	if config.LlamaCPP.SDModel != "" {
+		args = append(args, "--spec-draft-hf", config.LlamaCPP.SDModel)
 	}
 	args = append(args,
 		"--top-k", strconv.Itoa(config.TopK),
@@ -370,8 +385,8 @@ func buildArgsForConfig(config ModelConfig, ctxSize int, temp float64, port int,
 	)
 
 	args = appendOptionalFloatArg(args, "--repeat-penalty", config.RepeatPen)
-	args = appendOptionalFloatArg(args, "--dry-base", config.DryBase)
-	args = appendOptionalFloatArg(args, "--dry-multiplier", config.DryMulti)
+	args = appendOptionalFloatArg(args, "--dry-base", config.LlamaCPP.DryBase)
+	args = appendOptionalFloatArg(args, "--dry-multiplier", config.LlamaCPP.DryMulti)
 	return args
 }
 

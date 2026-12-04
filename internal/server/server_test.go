@@ -149,11 +149,13 @@ func TestBuildArgsIncludesModelConfigFlags(t *testing.T) {
 	config := ModelConfig{
 		Model:     "model",
 		RepeatPen: 1.2,
-		DryBase:   0.5,
-		DryMulti:  1.2,
 		TopK:      0,
 		TopP:      1.0,
 		MinP:      0.08,
+		LlamaCPP: LlamaCPPConfig{
+			DryBase:  0.5,
+			DryMulti: 1.2,
+		},
 	}
 	args := buildArgsForConfig(config, 32768, 1.0, 9000, "", false, false)
 
@@ -189,7 +191,7 @@ func TestBuildArgsUsesConfiguredSpecDraftModel(t *testing.T) {
 	config := modelConfigs["agentic"]
 	args := buildArgsForConfig(config, 4096, 1.0, 9000, "", false, false)
 
-	if !hasArgPair(args, "--spec-draft-hf", config.SDModel) {
+	if !hasArgPair(args, "--spec-draft-hf", config.LlamaCPP.SDModel) {
 		t.Fatalf("expected configured speculative draft model in args: %v", args)
 	}
 }
@@ -270,7 +272,7 @@ func TestBuildArgsScopesSpeculativeDecodingToProfiles(t *testing.T) {
 		}
 	}
 
-	unsupportedArgs := buildArgsForConfig(ModelConfig{Model: "model", SpecDecode: "unsupported"}, 4096, 0.7, 9000, "", false, false)
+	unsupportedArgs := buildArgsForConfig(ModelConfig{Model: "model", LlamaCPP: LlamaCPPConfig{SpecDecode: "unsupported"}}, 4096, 0.7, 9000, "", false, false)
 	for _, flag := range []string{"--spec-type", "--spec-draft-n-max"} {
 		if hasArg(unsupportedArgs, flag) {
 			t.Fatalf("did not expect speculative decoding flag %s for unsupported mode: %v", flag, unsupportedArgs)

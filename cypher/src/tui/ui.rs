@@ -11,7 +11,6 @@ use crate::config::AgentMode;
 
 const ACCENT: Color = Color::Cyan;
 const MUTED: Color = Color::DarkGray;
-const MAX_CHAT_PROSE_WIDTH: u16 = 96;
 
 #[derive(Clone, Copy)]
 struct RenderOptions {
@@ -47,18 +46,7 @@ pub fn draw(frame: &mut Frame<'_>, app: &mut App) {
         areas[0],
     );
 
-    let transcript_area =
-        if app.mode == AgentMode::Chat && areas[1].width > MAX_CHAT_PROSE_WIDTH + 4 {
-            let pad = (areas[1].width - MAX_CHAT_PROSE_WIDTH) / 2;
-            Rect {
-                x: areas[1].x + pad,
-                y: areas[1].y,
-                width: MAX_CHAT_PROSE_WIDTH,
-                height: areas[1].height,
-            }
-        } else {
-            areas[1]
-        };
+    let transcript_area = areas[1];
 
     let opts = RenderOptions {
         thinking_collapsed: app.thinking_collapsed,
@@ -1071,5 +1059,14 @@ mod tests {
         assert!(!content.contains("internal chain of thought"));
         assert!(content.contains("ColA │ ColB"));
         assert!(content.contains("one │ two"));
+
+        // On wide terminals, chat mode remains left-aligned rather than centered.
+        let mut wide = App::new("writer-model".into(), "bash".into()).with_mode(AgentMode::Chat);
+        wide.push(EntryKind::User, "hello left".into());
+        let mut wide_term = Terminal::new(TestBackend::new(140, 12)).unwrap();
+        wide_term.draw(|frame| draw(frame, &mut wide)).unwrap();
+        let buf = wide_term.backend().buffer();
+        let row2: String = (0..12).map(|x| buf[(x, 2)].symbol().to_owned()).collect();
+        assert!(row2.starts_with("› hello left"), "row2 was {row2:?}");
     }
 }

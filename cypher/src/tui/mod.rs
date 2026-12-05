@@ -33,7 +33,10 @@ use crate::agent::events::{AgentError, AgentEvent};
 use crate::agent::runtime::{Agent, ApprovalDecision, ApprovalPrompt, Approver, TurnOutcome};
 use crate::agent::session::{list_sessions, resolve_session_path, Session};
 use crate::cli::registered_tools;
-use crate::config::{AgentMode, PresetConfig, SandboxMode, WorkspaceConfig};
+use crate::config::{
+    AgentMode, PresetConfig, SandboxMode, WorkspaceConfig, DEFAULT_AGENT_SYSTEM_PROMPT,
+    DEFAULT_CHAT_SYSTEM_PROMPT,
+};
 use crate::llm::Message;
 use crate::tools::shell::Shell;
 use crate::tools::{Tool, ToolRegistry};
@@ -481,16 +484,22 @@ async fn submit(
                     );
                 } else {
                     match AgentMode::parse(arg) {
-                        Ok(mode) => {
-                            if let Err(err) = switch_mode(app, session, state, mode).await {
-                                app.push(EntryKind::Error, format!("Cannot switch mode: {err:#}"));
-                            } else {
+                        Ok(mode) => match switch_mode(app, session, state, mode).await {
+                            Ok(prompt_updated) => {
+                                let note = if prompt_updated {
+                                    ""
+                                } else {
+                                    " (kept custom system prompt)"
+                                };
                                 app.push(
                                     EntryKind::Status,
-                                    format!("Switched to {} mode", mode.as_str()),
+                                    format!("Switched to {} mode{note}", mode.as_str()),
                                 );
                             }
-                        }
+                            Err(err) => {
+                                app.push(EntryKind::Error, format!("Cannot switch mode: {err:#}"));
+                            }
+                        },
                         Err(err) => app.push(EntryKind::Error, err.to_string()),
                     }
                 }
@@ -885,8 +894,8 @@ async fn switch_mode(
     session: &Arc<Mutex<Session>>,
     state: &mut TuiState,
     mode: AgentMode,
-) -> Result<()> {
-    match mode {
+) -> Result<bool> {
+    let prompt_updated = match mode {
         AgentMode::Agent => {
             let (tools, sh) = registered_tools(&state.workspace)?;
             if state.shell.is_none() {
@@ -897,6 +906,7 @@ async fn switch_mode(
             }
             let mut locked = session.lock().await;
             locked.set_mode(AgentMode::Agent);
+            let updated = maybe_update_default_system_prompt(&mut locked, mode);
             if state.shell.as_ref().is_some() {
                 // Re-register with the active shell so all tools share the same instance.
                 let ws = Workspace::new(&state.workspace.root)?;
@@ -919,18 +929,36 @@ async fn switch_mode(
             } else {
                 locked.tools = tools;
             }
+            app.current_tokens = locked.current_tokens();
             if state.workspace.root.is_dir() {
                 app.refresh_workspace_files(&state.workspace.root);
             }
+            updated
         }
         AgentMode::Chat => {
             let mut locked = session.lock().await;
             locked.set_mode(AgentMode::Chat);
+            let updated = maybe_update_default_system_prompt(&mut locked, mode);
             locked.tools = ToolRegistry::default();
+            app.current_tokens = locked.current_tokens();
+            updated
         }
-    }
+    };
     app.mode = mode;
-    Ok(())
+    Ok(prompt_updated)
+}
+
+fn maybe_update_default_system_prompt(session: &mut Session, mode: AgentMode) -> bool {
+    let current = session.system_prompt().unwrap_or("");
+    if current.is_empty()
+        || current == DEFAULT_AGENT_SYSTEM_PROMPT
+        || current == DEFAULT_CHAT_SYSTEM_PROMPT
+    {
+        session.set_system_prompt(mode.default_system_prompt());
+        true
+    } else {
+        false
+    }
 }
 
 fn read_workspace_attachment(root: &Path, raw: &str) -> Result<(String, String)> {
@@ -1697,5 +1725,46 @@ mod tests {
             &requests[0].messages[1],
             Message::User { content } if content.contains("reference text") && content.contains("write intro")
         ));
+    }
+
+    #[tokio::test]
+    async fn switching_mode_updates_default_system_prompt_but_preserves_custom_prompt() {
+        let (agent, _) = idle_agent();
+        let session = Arc::new(Mutex::new(Session::new(
+            DEFAULT_AGENT_SYSTEM_PROMPT,
+            ToolRegistry::default(),
+        )));
+        let (sender, driver) = spawn_driver(agent, session.clone(), no_approvals());
+
+        submit(&sender, "/mode chat");
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        assert_eq!(
+            session.lock().await.system_prompt(),
+            Some(DEFAULT_CHAT_SYSTEM_PROMPT)
+        );
+
+        submit(&sender, "/mode agent");
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        assert_eq!(
+            session.lock().await.system_prompt(),
+            Some(DEFAULT_AGENT_SYSTEM_PROMPT)
+        );
+
+        submit(&sender, "/system Custom writer persona");
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        submit(&sender, "/mode chat");
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        assert_eq!(
+            session.lock().await.system_prompt(),
+            Some("Custom writer persona")
+        );
+
+        send_key(&sender, KeyCode::Esc);
+        let app = tokio::time::timeout(Duration::from_secs(3), driver)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_eq!(app.mode, AgentMode::Chat);
     }
 }

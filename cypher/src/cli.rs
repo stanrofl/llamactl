@@ -15,15 +15,15 @@ use tokio_util::sync::CancellationToken;
 use crate::agent::events::{describe_call, AgentEvent};
 use crate::agent::runtime::{Agent, ApprovalDecision, ApprovalPrompt, Approver, TurnOutcome};
 use crate::agent::session::{default_sessions_dir, list_sessions, resolve_session_path, Session};
-use crate::config::{Config, Overrides, SandboxMode};
+use crate::config::{AgentMode, Config, Overrides, SandboxMode, WorkspaceConfig};
 use crate::llm::chat_completions::ChatCompletionsProvider;
 use crate::tools::editor::Editor;
+use crate::tools::search::{GlobTool, GrepTool};
 use crate::tools::shell::Shell;
-use crate::tools::{OutputStream, Tool, ToolRegistry};
+use crate::tools::{OutputStream, ToolRegistry};
 use crate::workspace::Workspace;
 
-const HELP: &str =
-    "Cypher coding agent. Shell commands run under the configured sandbox mode by default.
+const HELP: &str = "Cypher local LLM harness. Supports agent/coding mode and chat/writing mode.
 
 Usage: cypher [OPTIONS] [TASK]
 
@@ -34,6 +34,8 @@ Options:
   --base-url <URL>            Chat Completions base URL
   --model <MODEL>             Model name
   --context-window <TOKENS>   Context window token budget for compaction
+  --mode <MODE>               Harness mode: agent (default) or chat
+  --preset <NAME>             System prompt / mode preset from config or built-ins
   --root <PATH>               Workspace root
   --system-prompt <TEXT>      System prompt
   --max-iterations <COUNT>    Maximum LLM requests
@@ -51,6 +53,8 @@ pub struct Args {
     base_url: Option<String>,
     model: Option<String>,
     context_window: Option<usize>,
+    mode: Option<AgentMode>,
+    preset: Option<String>,
     root: Option<PathBuf>,
     system_prompt: Option<String>,
     max_iterations: Option<usize>,
@@ -126,6 +130,8 @@ impl Args {
                         | "--base-url"
                         | "--model"
                         | "--context-window"
+                        | "--mode"
+                        | "--preset"
                         | "--root"
                         | "--system-prompt"
                         | "--max-iterations"
@@ -149,6 +155,19 @@ impl Args {
                     }
                     "--model" => {
                         parsed.model = Some(
+                            value
+                                .into_string()
+                                .map_err(|_| anyhow!("{flag} requires UTF-8"))?,
+                        )
+                    }
+                    "--mode" => {
+                        let raw = value
+                            .into_string()
+                            .map_err(|_| anyhow!("{flag} requires UTF-8"))?;
+                        parsed.mode = Some(AgentMode::parse(&raw)?);
+                    }
+                    "--preset" => {
+                        parsed.preset = Some(
                             value
                                 .into_string()
                                 .map_err(|_| anyhow!("{flag} requires UTF-8"))?,
@@ -235,15 +254,17 @@ async fn run_with(args: Args) -> Result<u8> {
         } else {
             for s in sessions {
                 let model = s.model.as_deref().unwrap_or("-");
+                let mode = s.mode.map_or("agent", AgentMode::as_str);
                 let preview = if s.preview.is_empty() {
                     "(empty)"
                 } else {
                     s.preview.as_str()
                 };
                 println!(
-                    "{}  {} msgs  [{}]  {}  ({})",
+                    "{}  {} msgs  [{}/{}]  {}  ({})",
                     s.id,
                     s.message_count,
+                    mode,
                     model,
                     terminal_text(preview),
                     s.path.display()
@@ -253,6 +274,7 @@ async fn run_with(args: Args) -> Result<u8> {
         return Ok(0);
     }
 
+    let explicit_mode = args.mode;
     let task = args.task;
     let config = Config::load(
         args.config.as_deref(),
@@ -261,6 +283,8 @@ async fn run_with(args: Args) -> Result<u8> {
             model: args.model,
             context_window: args.context_window,
             root: args.root,
+            mode: args.mode,
+            preset: args.preset,
             system_prompt: args.system_prompt,
             max_iterations: args.max_iterations,
             command_timeout: args.command_timeout,
@@ -272,8 +296,7 @@ async fn run_with(args: Args) -> Result<u8> {
     if confirm && task.is_some() && !io::stdin().is_terminal() {
         bail!("--confirm needs an interactive terminal to ask on");
     }
-    let (tools, shell) = registered_tools(&config)?;
-    let shell_name = shell.definition().name().to_owned();
+
     let model = config.llm.model.clone();
     let provider = Arc::new(ChatCompletionsProvider::new(
         &config.llm.base_url,
@@ -290,10 +313,19 @@ async fn run_with(args: Args) -> Result<u8> {
             .as_ref()
             .ok_or_else(|| anyhow!("cannot determine sessions directory"))?;
         let path = resolve_session_path(dir, target.as_deref())?;
-        Session::load(&path, tools, Some(&config.agent.system_prompt))?
+        let mut loaded = Session::load(
+            &path,
+            ToolRegistry::default(),
+            Some(&config.agent.system_prompt),
+        )?;
+        if let Some(mode) = explicit_mode {
+            loaded.set_mode(mode);
+        }
+        loaded
     } else {
-        let session = Session::new(config.agent.system_prompt, tools);
-        if let Some(dir) = sessions_dir {
+        let session = Session::new(config.agent.system_prompt, ToolRegistry::default())
+            .with_mode(config.agent.mode);
+        if let Some(dir) = sessions_dir.clone() {
             session.with_persistence(
                 dir,
                 Some(config.workspace.root.clone()),
@@ -304,9 +336,18 @@ async fn run_with(args: Args) -> Result<u8> {
         }
     };
 
+    let mut shell: Option<Arc<Shell>> = None;
+    if session.mode() == AgentMode::Agent {
+        let (tools, sh) = registered_tools(&config.workspace)?;
+        session.tools = tools;
+        shell = Some(sh);
+    }
+
     let interactive = io::stdin().is_terminal() && io::stdout().is_terminal();
-    if task.is_some() || interactive {
-        shell.prewarm().await;
+    if let Some(sh) = shell.as_ref() {
+        if task.is_some() || interactive {
+            sh.prewarm().await;
+        }
     }
     let result = if let Some(task) = task {
         let agent = if io::stdin().is_terminal() {
@@ -338,34 +379,54 @@ async fn run_with(args: Args) -> Result<u8> {
         interrupt.abort();
         result
     } else if interactive {
-        crate::tui::run(agent, session, model, shell_name, shell.clone(), confirm)
-            .await
-            .map(|_| 0)
+        let tui_opts = crate::tui::RunOptions {
+            model,
+            workspace: config.workspace,
+            presets: config.presets,
+            sessions_dir,
+            confirm,
+            shell,
+        };
+        let final_shell = crate::tui::run(agent, session, tui_opts).await?;
+        shell = final_shell;
+        Ok(0)
     } else {
         Err(anyhow!(
             "interactive terminal required; pass a task for headless mode"
         ))
     };
-    shell.shutdown().await;
+    if let Some(sh) = shell {
+        sh.shutdown().await;
+    }
     result
 }
 
-fn registered_tools(config: &Config) -> Result<(ToolRegistry, Arc<Shell>)> {
-    let workspace = Workspace::new(&config.workspace.root)?;
+pub(crate) fn registered_tools(
+    workspace_cfg: &WorkspaceConfig,
+) -> Result<(ToolRegistry, Arc<Shell>)> {
+    let workspace = Workspace::new(&workspace_cfg.root)?;
     let mut tools = ToolRegistry::default();
     let shell = Arc::new(
         Shell::new(
             workspace.clone(),
-            Duration::from_secs(config.workspace.command_timeout),
-            config.workspace.max_tool_output_bytes,
+            Duration::from_secs(workspace_cfg.command_timeout),
+            workspace_cfg.max_tool_output_bytes,
         )
-        .with_max_timeout(Duration::from_secs(config.workspace.max_command_timeout))
-        .with_sandbox_mode(config.workspace.sandbox_mode),
+        .with_max_timeout(Duration::from_secs(workspace_cfg.max_command_timeout))
+        .with_sandbox_mode(workspace_cfg.sandbox_mode),
     );
     tools.register(shell.clone())?;
     tools.register(Arc::new(Editor::new(
+        workspace.clone(),
+        workspace_cfg.max_tool_output_bytes,
+    )))?;
+    tools.register(Arc::new(GlobTool::new(
+        workspace.clone(),
+        workspace_cfg.max_tool_output_bytes,
+    )))?;
+    tools.register(Arc::new(GrepTool::new(
         workspace,
-        config.workspace.max_tool_output_bytes,
+        workspace_cfg.max_tool_output_bytes,
     )))?;
     Ok((tools, shell))
 }
@@ -724,6 +785,16 @@ mod tests {
             .unwrap()
             .unwrap();
         assert!(args.list_sessions);
+
+        let args = Args::parse_from(
+            ["cypher", "--mode", "chat", "--preset=writing"]
+                .into_iter()
+                .map(Into::into),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(args.mode, Some(crate::config::AgentMode::Chat));
+        assert_eq!(args.preset.as_deref(), Some("writing"));
     }
 
     #[tokio::test]
@@ -886,13 +957,13 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn scripted_inspect_edit_test_turn_uses_exactly_two_real_tools() {
+    async fn scripted_inspect_edit_test_turn_uses_real_tools() {
         let temp = TempWorkspace::new();
         fs::write(temp.0.join("sample.txt"), "FAIL\n").unwrap();
         let mut config = Config::default();
         config.workspace.root = temp.0.clone();
-        let (tools, shell) = registered_tools(&config).unwrap();
-        assert_eq!(tools.definitions().len(), 2);
+        let (tools, shell) = registered_tools(&config.workspace).unwrap();
+        assert_eq!(tools.definitions().len(), 4);
         #[cfg(windows)]
         let (shell_name, inspect, check) = ("pwsh", "Get-Content sample.txt", "if ((Get-Content sample.txt -Raw).Trim() -eq 'PASS') { Write-Output 'passed' } else { throw 'failed' }");
         #[cfg(not(windows))]
@@ -906,7 +977,9 @@ mod tests {
             .iter()
             .map(|definition| definition.name().to_owned())
             .collect();
-        assert_eq!(names, vec![shell_name, "str_replace_editor"]);
+        let mut expected = vec![shell_name, "glob", "grep", "str_replace_editor"];
+        expected.sort();
+        assert_eq!(names, expected);
 
         let tool_step = |id: &str, name: &str, args: Value| {
             response(vec![

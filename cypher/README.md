@@ -84,6 +84,7 @@ idle_timeout = 600         # Stream idle timeout in seconds
 context_window = 128000    # Token budget used for automatic context compaction
 
 [agent]
+mode = "agent"            # "agent" (coding + tools) or "chat" (tool-free chat/writing)
 system_prompt = "You are a coding assistant."
 max_iterations = 100
 max_history_bytes = 98304  # 96 KiB hard history budget
@@ -95,6 +96,11 @@ command_timeout = 120      # Default shell command timeout in seconds
 max_command_timeout = 600  # Maximum per-command timeout the model may request
 max_tool_output_bytes = 16384
 sandbox_mode = "workspace-write" # "read-only", "workspace-write", or "off"
+
+# Optional custom presets (also includes built-ins: coding, writing, concise)
+# [presets.prose]
+# mode = "chat"
+# system_prompt = "You are a creative writing partner."
 ```
 
 > **Note:** `llm.base_url` must be an `http://` or `https://` URL with no embedded credentials, query string, or fragment. `cypher` appends `/chat/completions` automatically.
@@ -107,6 +113,7 @@ sandbox_mode = "workspace-write" # "read-only", "workspace-write", or "off"
 | `CYPHER_MODEL` | `llm.model` |
 | `CYPHER_CONTEXT_WINDOW` | `llm.context_window` |
 | `CYPHER_API_KEY` | `llm.api_key` (automatically stripped from child shell environments) |
+| `CYPHER_MODE` | `agent.mode` (`agent` or `chat`) |
 | `CYPHER_ROOT` | `workspace.root` |
 | `CYPHER_SANDBOX_MODE` | `workspace.sandbox_mode` (`read-only`, `workspace-write`, `off`) |
 
@@ -115,8 +122,11 @@ sandbox_mode = "workspace-write" # "read-only", "workspace-write", or "off"
 Run without a task to start the interactive TUI, or pass a task string to run headlessly:
 
 ```sh
-# Interactive TUI
+# Interactive TUI (agent/coding mode)
 cypher --model qwen2.5-coder:32b --base-url http://localhost:11434/v1
+
+# Interactive TUI (chat/writing mode)
+cypher --mode chat --preset writing --model gemma-4 --base-url http://localhost:8888/v1
 
 # Headless single-task run
 cypher --model gpt-4o --base-url https://api.openai.com/v1 "Fix the failing unit tests in src/"
@@ -132,6 +142,8 @@ Options:
   --base-url <URL>            Chat Completions base URL
   --model <MODEL>             Model name
   --context-window <TOKENS>   Context window token budget for compaction
+  --mode <MODE>               Harness mode: agent (default) or chat
+  --preset <NAME>             System prompt / mode preset from config or built-ins
   --root <PATH>               Workspace root
   --system-prompt <TEXT>      System prompt
   --max-iterations <COUNT>    Maximum LLM requests
@@ -153,6 +165,10 @@ Use `--` before a task that begins with `-`. In headless mode, `--confirm` requi
 | --- | --- |
 | `Enter` | Submit prompt or slash command |
 | `Shift+Enter` / `Alt+Enter` | Insert newline in prompt |
+| `Tab` | Accept top `/command` or `@file` completion |
+| `Up` / `Down` | Navigate input history (at top/bottom of input) |
+| `Ctrl+T` | Toggle collapsed thinking blocks |
+| `Ctrl+O` | Toggle collapsed tool stdout/stderr output |
 | `Ctrl+U` | Clear the input box |
 | `PgUp` / `PgDn` / Mouse Wheel | Scroll transcript |
 | `End` | Jump back to bottom and resume auto-follow |
@@ -163,6 +179,20 @@ Use `--` before a task that begins with `-`. In headless mode, `--confirm` requi
 
 | Command | Description |
 | --- | --- |
+| `/help` | Show available commands and shortcuts |
+| `/mode [agent\|chat]` | Show or switch harness mode (`agent` enables tools/shell; `chat` is tool-free) |
+| `/preset [NAME]` | List presets or apply a named mode/system-prompt preset |
+| `/system [TEXT]` | Show or update the active system prompt |
+| `/retry` | Regenerate the last assistant response |
+| `/edit` | Pull the last user prompt back into the input box for editing |
+| `/undo` | Remove the last user turn from conversation history |
+| `/attach <PATH>` | Attach a UTF-8 workspace file (up to 64 KiB) to your next message |
+| `/export <PATH>` | Export the conversation to a new Markdown file in the workspace |
+| `/copy [code]` | Copy the last assistant message (or last fenced code block) to clipboard |
+| `/thinking` | Toggle collapsed thinking blocks (`Ctrl+T`) |
+| `/mouse` | Toggle terminal mouse capture for native text selection |
+| `/sessions` | List recent saved sessions |
+| `/resume [ID\|latest]` | Resume a saved session without restarting |
 | `/compact` | Summarize older turns in memory using the configured model |
 | `/model [NAME]` | Show the active model or switch to `NAME` |
 | `/sandbox [MODE]` | Show the active sandbox mode or switch (`read-only`, `workspace-write`, `off`) |
@@ -179,10 +209,12 @@ When confirmation is enabled (`--confirm`), a sandboxed command hits a permissio
 
 ## Built-in Tools & Sandboxing
 
-The agent has two built-in tools:
+In `agent` mode (the default), the model has four built-in tools (in `chat` mode, no tools are registered or prewarmed):
 
-- **Editor:** `view` (line-numbered), `create`, `str_replace`, and `insert` with atomic file writes and unified diff previews. Access is confined to `--root` unless approved.
-- **Shell:** Persistent `bash` (Unix) or `pwsh` (Windows) session with streaming output, timeouts, and output truncation (`max_tool_output_bytes`).
+- **Editor (`str_replace_editor`):** `view` (line-numbered), `create`, `str_replace`, and `insert` with atomic file writes and unified diff previews. Access is confined to `--root` unless approved.
+- **Shell (`bash` / `pwsh`):** Persistent `bash` (Unix) or `pwsh` (Windows) session with streaming output, timeouts, and output truncation (`max_tool_output_bytes`).
+- **Glob (`glob`):** Workspace-confined recursive file finder supporting `*`, `**`, and `?`.
+- **Grep (`grep`):** Workspace-confined UTF-8 text search supporting literal text, `|`, `^`, `$`, `.*`, glob filters, and case-insensitive matching.
 
 ### Sandbox Modes
 

@@ -162,7 +162,36 @@ func buildCypherArgs(params CypherParams, probedModel, fallbackModel string) []s
 		args = append(args, "--context-window", strconv.Itoa(ctxSize))
 	}
 
+	if defaultChatModeProfile(params.Server) && !hasCypherFlag(params.Args, "--mode") {
+		args = append(args, "--mode", "chat")
+	}
+
 	return append(args, params.Args...)
+}
+
+func defaultChatModeProfile(server CLIParams) bool {
+	if strings.TrimSpace(server.Model) != "" {
+		return false
+	}
+	switch server.Type {
+	case "writing", "rp", "va":
+		return true
+	default:
+		return false
+	}
+}
+
+func hasCypherFlag(args []string, flag string) bool {
+	prefix := flag + "="
+	for _, arg := range args {
+		if arg == "--" {
+			break
+		}
+		if arg == flag || strings.HasPrefix(arg, prefix) {
+			return true
+		}
+	}
+	return false
 }
 
 func cypherBinaryName() string {

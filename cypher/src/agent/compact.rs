@@ -5,9 +5,10 @@ use futures_util::StreamExt;
 use tokio_util::sync::CancellationToken;
 
 use super::session::{estimate_tokens, Session};
+use crate::config::AgentMode;
 use crate::llm::{CompletionDelta, CompletionRequest, LlmProvider, Message};
 
-const COMPACT_SYSTEM_PROMPT: &str = "\
+const AGENT_COMPACT_SYSTEM_PROMPT: &str = "\
 You are summarizing an earlier portion of an engineering conversation so work can continue seamlessly.
 Produce a concise, accurate handoff summary using exactly these five numbered sections:
 1. Primary Goal
@@ -18,8 +19,19 @@ Produce a concise, accurate handoff summary using exactly these five numbered se
 
 Preserve exact file paths, symbol names, command outputs, and error messages that remain relevant. Omit stale chatter.";
 
+const CHAT_COMPACT_SYSTEM_PROMPT: &str = "\
+You are summarizing an earlier portion of a conversation or writing session so it can continue seamlessly.
+Produce a concise, accurate continuity summary covering:
+1. Core Topic / Premise
+2. Tone, Voice & Style Constraints
+3. Key Facts, Characters, Entities & Decisions
+4. Current Draft / Progress So Far
+5. Open Threads & Immediate Next Focus
+
+Preserve important names, wording choices, constraints, and plot/argument details. Omit filler.";
+
 const COMPACT_USER_PREFIX: &str = "\
-Summarize the following conversation history into the 5-part handoff format:\n\n";
+Summarize the following conversation history into the requested structured summary:\n\n";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CompactionStats {
@@ -53,7 +65,8 @@ pub async fn compact_session(
 
     let older = &session.history[system_end..split_idx];
     let transcript = format_messages_for_compaction(older);
-    let summary = request_summary(provider, model, &transcript, cancellation).await?;
+    let summary =
+        request_summary(provider, model, session.mode(), &transcript, cancellation).await?;
     let summary = summary.trim();
     if summary.is_empty() {
         return Err(anyhow!("compaction returned an empty summary"));
@@ -173,12 +186,17 @@ fn format_messages_for_compaction(messages: &[Message]) -> String {
 async fn request_summary(
     provider: &dyn LlmProvider,
     model: &str,
+    mode: AgentMode,
     transcript: &str,
     cancellation: &CancellationToken,
 ) -> Result<String> {
+    let system_prompt = match mode {
+        AgentMode::Agent => AGENT_COMPACT_SYSTEM_PROMPT,
+        AgentMode::Chat => CHAT_COMPACT_SYSTEM_PROMPT,
+    };
     let messages = [
         Message::System {
-            content: COMPACT_SYSTEM_PROMPT.to_owned(),
+            content: system_prompt.to_owned(),
         },
         Message::User {
             content: transcript.to_owned(),

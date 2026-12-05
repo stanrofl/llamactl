@@ -1,4 +1,5 @@
 pub mod editor;
+pub mod search;
 pub mod shell;
 
 use std::collections::BTreeMap;

@@ -29,9 +29,9 @@ func testState(t *testing.T, port int) instanceState {
 func TestInstanceStateRoundTripAndValidation(t *testing.T) {
 	state := testState(t, 9000)
 	state.Model = "org/model:Q4_K_M"
-	path, logPath := instancePaths(t.TempDir(), 9000)
-	if filepath.Base(path) != "llama-server-9000.json" || filepath.Base(logPath) != "llama-server-9000.log" {
-		t.Fatalf("unexpected per-port paths: %s, %s", path, logPath)
+	path := instancePath(t.TempDir(), 9000)
+	if filepath.Base(path) != "llama-server-9000.json" {
+		t.Fatalf("unexpected per-port path: %s", path)
 	}
 	ref := instanceRef{path: path, state: state}
 	if err := saveState(ref); err != nil {
@@ -43,7 +43,7 @@ func TestInstanceStateRoundTripAndValidation(t *testing.T) {
 	}
 	splashState := testState(t, 9002)
 	splashState.Engine = "splash"
-	splashPath, _ := instancePaths(t.TempDir(), 9002)
+	splashPath := instancePath(t.TempDir(), 9002)
 	if err := saveState(instanceRef{path: splashPath, state: splashState}); err != nil {
 		t.Fatal(err)
 	}
@@ -103,7 +103,7 @@ func TestCorruptAndConflictingStateIsNotDiscarded(t *testing.T) {
 		t.Fatal(err)
 	}
 	port := freeTestPort(t)
-	path, _ := instancePaths(dir, port)
+	path := instancePath(dir, port)
 	data := []byte("corrupt-state")
 	if err := os.WriteFile(path, data, 0600); err != nil {
 		t.Fatal(err)

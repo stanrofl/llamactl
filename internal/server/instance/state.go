@@ -16,7 +16,6 @@ import (
 
 const (
 	pidFileName = "llama-server.pid"
-	logFileName = "llama-server.log"
 )
 
 var errProcessNotFound = errors.New("process no longer exists or identity has changed")
@@ -49,9 +48,8 @@ type instanceRef struct {
 	state instanceState
 }
 
-func instancePaths(dir string, port int) (state, log string) {
-	base := filepath.Join(dir, fmt.Sprintf("llama-server-%d", port))
-	return base + ".json", base + ".log"
+func instancePath(dir string, port int) string {
+	return filepath.Join(dir, fmt.Sprintf("llama-server-%d.json", port))
 }
 
 func validatePort(port int) error {
@@ -184,7 +182,7 @@ func readLegacyState(dir string) (*instanceRef, error) {
 }
 
 func findInstance(dir string, port int) (*instanceRef, error) {
-	path, _ := instancePaths(dir, port)
+	path := instancePath(dir, port)
 	current, err := readState(path, port)
 	if err != nil {
 		return nil, err

@@ -11,10 +11,9 @@ import (
 )
 
 type backgroundLaunch struct {
-	state   instanceState
-	path    string
-	logPath string
-	exited  <-chan error
+	state  instanceState
+	path   string
+	exited <-chan error
 }
 
 func (launch backgroundLaunch) ref() instanceRef {
@@ -53,17 +52,11 @@ func startBackgroundForEngine(binary string, args []string, engine, model string
 		if err != nil {
 			return err
 		}
-		path, logPath := instancePaths(dir, port)
-		log, err := os.OpenFile(logPath, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0600)
-		if err != nil {
-			return fmt.Errorf("create instance log: %w", err)
-		}
+		path := instancePath(dir, port)
 		cmd := exec.Command(binary, args...)
-		configureBackgroundCommand(cmd, log)
-		startErr := cmd.Start()
-		closeErr := log.Close()
-		if startErr != nil {
-			return errors.Join(fmt.Errorf("launch %s: %w", label, startErr), closeErr)
+		configureBackgroundCommand(cmd)
+		if err := cmd.Start(); err != nil {
+			return fmt.Errorf("launch %s: %w", label, err)
 		}
 		exited := make(chan error, 1)
 		go func() { exited <- cmd.Wait() }()
@@ -79,19 +72,16 @@ func startBackgroundForEngine(binary string, args []string, engine, model string
 			<-exited
 			return cause
 		}
-		if closeErr != nil {
-			return rollback(fmt.Errorf("close parent log handle: %w", closeErr))
-		}
 		identity, err := inspectProcess(cmd.Process.Pid)
 		if err != nil {
-			return rollback(fmt.Errorf("capture %s identity: %w\nLast log lines (%s):\n%s", label, err, logPath, tailFile(logPath, 20)))
+			return rollback(fmt.Errorf("capture %s identity: %w", label, err))
 		}
 		launch = backgroundLaunch{
 			state: instanceState{
 				Version: 1, Engine: normalizedEngine(engine), Port: port, Model: model, PID: cmd.Process.Pid, Identity: identity,
 				Token: token, Status: "running",
 			},
-			path: path, logPath: logPath, exited: exited,
+			path: path, exited: exited,
 		}
 		if err := saveState(launch.ref()); err != nil {
 			rollbackErr := rollback(err)

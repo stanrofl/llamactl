@@ -101,7 +101,7 @@ func TestParseArgsHelpAndVersionCommands(t *testing.T) {
 func TestPrintInstanceList(t *testing.T) {
 	var output bytes.Buffer
 	instances := []server.InstanceInfo{
-		{Port: 9000, Engine: "splash", Model: "org/model:Q4_K_M", PID: 123, Status: "running", LogPath: "/tmp/llama-server-9000.log"},
+		{Port: 9000, Engine: "splash", Model: "org/model:Q4_K_M", PID: 123, Status: "running"},
 		{Port: 8888, Engine: "llama.cpp", PID: 456, Status: "stale", Legacy: true, Problem: "process identity changed"},
 	}
 	if err := printInstanceList(&output, instances); err != nil {
@@ -109,8 +109,8 @@ func TestPrintInstanceList(t *testing.T) {
 	}
 	text := output.String()
 	for _, want := range []string{
-		"PORT\tENGINE\tMODEL\tPID\tSTATUS\tLOG",
-		"9000\tsplash\torg/model:Q4_K_M\t123\trunning\t/tmp/llama-server-9000.log",
+		"PORT\tENGINE\tMODEL\tPID\tSTATUS",
+		"9000\tsplash\torg/model:Q4_K_M\t123\trunning",
 		"8888\tllama.cpp\t-\t456\tstale (legacy)",
 		"process identity changed",
 	} {

@@ -142,7 +142,7 @@ func startTestServer(t *testing.T, binary, mode string, port int, marker string)
 	if mode == "server" {
 		ready, err := waitUntilReady(clientURL(port), launch.exited, 10*time.Second)
 		if err != nil || !ready {
-			t.Fatalf("helper did not start: ready=%t err=%v\n%s", ready, err, tailFile(launch.logPath, 20))
+			t.Fatalf("helper did not start: ready=%t err=%v", ready, err)
 		}
 	}
 	return launch
@@ -160,25 +160,19 @@ func readTestInstance(t *testing.T, port int) *instanceRef {
 	return ref
 }
 
-func TestBackgroundInstancesHaveIndependentStateAndLogs(t *testing.T) {
+func TestBackgroundInstancesHaveIndependentState(t *testing.T) {
 	useTempHome(t)
 	firstPort := freeTestPort(t)
 	first := startTestServer(t, testBinary(t), "server", firstPort, "first-instance")
 	secondPort := freeTestPort(t)
 	second := startTestServer(t, testBinary(t), "server", secondPort, "second-instance")
-	if first.path == second.path || first.logPath == second.logPath {
-		t.Fatal("instances share state or log paths")
+	if first.path == second.path {
+		t.Fatal("instances share state paths")
 	}
 	for _, launch := range []backgroundLaunch{first, second} {
 		if got := readTestInstance(t, launch.state.Port); got == nil || got.state.Token != launch.state.Token {
 			t.Fatalf("missing independent state for port %d: %+v", launch.state.Port, got)
 		}
-	}
-	if got := tailFile(first.logPath, 20); !strings.Contains(got, "first-instance") || strings.Contains(got, "second-instance") {
-		t.Fatalf("first log is not isolated: %q", got)
-	}
-	if got := tailFile(second.logPath, 20); !strings.Contains(got, "second-instance") || strings.Contains(got, "first-instance") {
-		t.Fatalf("second log is not isolated: %q", got)
 	}
 	if err := Stop(firstPort); err != nil {
 		t.Fatal(err)
@@ -197,9 +191,6 @@ func TestBackgroundInstancesHaveIndependentStateAndLogs(t *testing.T) {
 	}
 	if err := Stop(secondPort); err != nil {
 		t.Fatal(err)
-	}
-	if _, err := os.Stat(first.logPath); err != nil {
-		t.Fatalf("stop should preserve logs: %v", err)
 	}
 }
 
@@ -236,7 +227,6 @@ func TestConcurrentBackgroundLaunchesAcrossProcesses(t *testing.T) {
 				})
 			}
 			var successes int
-			var winner int
 			for index, command := range commands {
 				err := command.Wait()
 				if stdout[index].Len() > 0 {
@@ -248,7 +238,6 @@ func TestConcurrentBackgroundLaunchesAcrossProcesses(t *testing.T) {
 				}
 				if err == nil {
 					successes++
-					winner = index
 				} else if !samePort || !strings.Contains(stderr[index].String(), "already running") {
 					t.Fatalf("unexpected helper failure: %v\n%s", err, stderr[index].String())
 				}
@@ -264,10 +253,6 @@ func TestConcurrentBackgroundLaunchesAcrossProcesses(t *testing.T) {
 				ref := readTestInstance(t, firstPort)
 				if ref == nil {
 					t.Fatal("winner is untracked")
-				}
-				_, logPath := instancePaths(filepath.Dir(ref.path), firstPort)
-				if got := tailFile(logPath, 20); !strings.Contains(got, markers[winner]) || strings.Contains(got, markers[1-winner]) {
-					t.Fatalf("loser truncated or mixed winner's log: %q", got)
 				}
 				if err := Stop(firstPort); err != nil {
 					t.Fatal(err)
@@ -331,7 +316,7 @@ func TestStopIdentityMismatchDoesNotSignalReplacement(t *testing.T) {
 	}
 }
 
-func TestFailedBackgroundLaunchAndEarlyExitPreserveDiagnostics(t *testing.T) {
+func TestFailedBackgroundLaunchAndEarlyExitCleanupState(t *testing.T) {
 	useTempHome(t)
 	port := freeTestPort(t)
 	if _, err := startBackground(filepath.Join(t.TempDir(), "missing"), nil, "", port); err == nil {
@@ -341,15 +326,15 @@ func TestFailedBackgroundLaunchAndEarlyExitPreserveDiagnostics(t *testing.T) {
 		t.Fatal("failed spawn left state")
 	}
 	err := LaunchBackground(testBinary(t), helperArgs("exit", port, ""), "test", 0, port)
-	if err == nil || !strings.Contains(err.Error(), "early exit diagnostic") {
-		t.Fatalf("expected early-exit log diagnostic, got %v", err)
+	if err == nil || !strings.Contains(err.Error(), "exited during startup") {
+		t.Fatalf("expected early-exit error, got %v", err)
 	}
 	if ref := readTestInstance(t, port); ref != nil {
 		t.Fatal("early exit left state")
 	}
 }
 
-func TestLegacyInstanceIsPortMatchedAndLogsArePreserved(t *testing.T) {
+func TestLegacyInstanceIsPortMatched(t *testing.T) {
 	for _, legacyPort := range []int{8888, freeTestPort(t)} {
 		t.Run(strconv.Itoa(legacyPort), func(t *testing.T) {
 			home := useTempHome(t)
@@ -392,10 +377,6 @@ func TestLegacyInstanceIsPortMatchedAndLogsArePreserved(t *testing.T) {
 			if err := os.WriteFile(legacyPath, fmt.Appendf(nil, "%d\n%d", cmd.Process.Pid, legacyPort), 0600); err != nil {
 				t.Fatal(err)
 			}
-			logPath := filepath.Join(dir, logFileName)
-			if err := os.WriteFile(logPath, []byte("preserve legacy log"), 0600); err != nil {
-				t.Fatal(err)
-			}
 			otherPort := freeTestPort(t)
 			for otherPort == legacyPort || otherPort == actualPort {
 				otherPort = freeTestPort(t)
@@ -418,9 +399,6 @@ func TestLegacyInstanceIsPortMatchedAndLogsArePreserved(t *testing.T) {
 			}
 			if _, err := os.Stat(legacyPath); !errors.Is(err, os.ErrNotExist) {
 				t.Fatalf("legacy state not removed: %v", err)
-			}
-			if got := tailFile(logPath, 20); got != "preserve legacy log" {
-				t.Fatalf("legacy log changed: %q", got)
 			}
 			if _, err := matchingProcess(modern.state); err != nil {
 				t.Fatalf("legacy stop affected modern instance: %v", err)
@@ -496,10 +474,10 @@ func TestSimultaneousStopsAcrossProcesses(t *testing.T) {
 	}
 }
 
-func TestStaleStateRecoveryAndLogFailureIsolation(t *testing.T) {
+func TestStaleStateRecovery(t *testing.T) {
 	useTempHome(t)
 	port := freeTestPort(t)
-	first := startTestServer(t, testBinary(t), "server", port, "old-log")
+	first := startTestServer(t, testBinary(t), "server", port, "old")
 	if err := terminateProcess(first.state.PID, first.state.Identity, true); err != nil {
 		t.Fatal(err)
 	}
@@ -511,27 +489,9 @@ func TestStaleStateRecoveryAndLogFailureIsolation(t *testing.T) {
 	if gone, err := waitForInstanceExit(first.state, 5*time.Second); err != nil || !gone {
 		t.Fatalf("helper did not exit: gone=%t err=%v", gone, err)
 	}
-	replacement := startTestServer(t, testBinary(t), "server", port, "new-log")
+	replacement := startTestServer(t, testBinary(t), "server", port, "new")
 	if replacement.state.Token == first.state.Token {
 		t.Fatal("replacement reused old launch identity")
-	}
-	if got := tailFile(replacement.logPath, 20); !strings.Contains(got, "new-log") || strings.Contains(got, "old-log") {
-		t.Fatalf("same-port restart did not truncate only its log: %q", got)
-	}
-	otherPort := freeTestPort(t)
-	dir := filepath.Dir(replacement.path)
-	otherPath, otherLog := instancePaths(dir, otherPort)
-	if err := os.Mkdir(otherLog, 0700); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := startBackground(testBinary(t), helperArgs("server", otherPort, "never-started"), "", otherPort); err == nil {
-		t.Fatal("log creation failure should fail launch")
-	}
-	if _, err := os.Stat(otherPath); !errors.Is(err, os.ErrNotExist) {
-		t.Fatalf("log failure left state: %v", err)
-	}
-	if _, err := matchingProcess(replacement.state); err != nil {
-		t.Fatalf("another port's log failure affected running instance: %v", err)
 	}
 	if err := Stop(port); err != nil {
 		t.Fatal(err)

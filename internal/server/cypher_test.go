@@ -168,3 +168,33 @@ func TestRunCypherPreservesExitCodeWithEphemeralStop(t *testing.T) {
 		t.Fatalf("expected ephemeral server to be stopped even when cypher exits non-zero")
 	}
 }
+
+func TestBuildCypherArgsAddsChatModeForWritingProfiles(t *testing.T) {
+	got := buildCypherArgs(CypherParams{
+		Server: CLIParams{Type: "writing", Port: 8888},
+	}, "org/writer", "")
+	want := []string{
+		"--base-url", "http://localhost:8888/v1",
+		"--model", "org/writer",
+		"--context-window", "262144",
+		"--mode", "chat",
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("writing args = %v, want %v", got, want)
+	}
+
+	// Explicit --mode in pass-through args suppresses automatic --mode chat.
+	overridden := buildCypherArgs(CypherParams{
+		Server: CLIParams{Type: "rp", Port: 8888},
+		Args:   []string{"--mode", "agent"},
+	}, "org/rp", "")
+	wantOverridden := []string{
+		"--base-url", "http://localhost:8888/v1",
+		"--model", "org/rp",
+		"--context-window", "262144",
+		"--mode", "agent",
+	}
+	if !reflect.DeepEqual(overridden, wantOverridden) {
+		t.Fatalf("overridden args = %v, want %v", overridden, wantOverridden)
+	}
+}

@@ -31,7 +31,7 @@ Commands:
 	help      Show this help message
 	version   Show version information
 	<type>    Start a preset model server (agentic, rp, thinking, va, writing)
-	cypher    Launch the cypher coding agent against a local server (default: agentic)
+	cypher    Launch cypher against a local server (default: agentic; writing/rp/va use chat mode)
 	stop      Terminate the background server on --port (default: 8888)
 	list      List tracked background server instances
 	install   Clone and build managed inference engines from source

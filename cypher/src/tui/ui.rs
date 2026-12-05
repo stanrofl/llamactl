@@ -1,15 +1,24 @@
-use pulldown_cmark::{Event as MdEvent, HeadingLevel, Parser, Tag, TagEnd};
+use pulldown_cmark::{Event as MdEvent, HeadingLevel, Options, Parser, Tag, TagEnd};
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span, Text};
 use ratatui::widgets::{Block, Borders, Clear, Paragraph, Wrap};
 use ratatui::Frame;
 
-use super::app::{App, Entry, EntryKind};
+use super::app::{App, CompletionItem, Entry, EntryKind};
 use crate::agent::runtime::{ApprovalKind, ApprovalPrompt};
+use crate::config::AgentMode;
 
 const ACCENT: Color = Color::Cyan;
 const MUTED: Color = Color::DarkGray;
+const MAX_CHAT_PROSE_WIDTH: u16 = 96;
+
+#[derive(Clone, Copy)]
+struct RenderOptions {
+    thinking_collapsed: bool,
+    tools_collapsed: bool,
+    active: bool,
+}
 
 pub fn draw(frame: &mut Frame<'_>, app: &mut App) {
     let area = frame.area();
@@ -21,7 +30,9 @@ pub fn draw(frame: &mut Frame<'_>, app: &mut App) {
         return;
     }
 
-    let input_rows = u16::try_from(app.textarea.lines().len().clamp(1, 5)).unwrap_or(5);
+    let max_input_rows = usize::from((area.height / 3).clamp(5, 14));
+    let input_rows =
+        u16::try_from(app.textarea.lines().len().clamp(1, max_input_rows)).unwrap_or(5);
     let areas = Layout::vertical([
         Constraint::Length(2),
         Constraint::Min(1),
@@ -30,29 +41,36 @@ pub fn draw(frame: &mut Frame<'_>, app: &mut App) {
     ])
     .split(area);
 
-    let header = Line::from(vec![
-        Span::styled(
-            " CYPHER  ",
-            Style::default().fg(ACCENT).add_modifier(Modifier::BOLD),
-        ),
-        Span::styled("model ", Style::default().fg(MUTED)),
-        Span::raw(&app.model),
-        Span::styled("   shell ", Style::default().fg(MUTED)),
-        Span::styled(&app.shell, Style::default().fg(Color::Yellow)),
-        Span::styled("   sandbox ", Style::default().fg(MUTED)),
-        Span::styled(app.sandbox_mode.as_str(), Style::default().fg(ACCENT)),
-    ]);
+    let header = build_header(app);
     frame.render_widget(
         Paragraph::new(header).block(Block::new().borders(Borders::BOTTOM)),
         areas[0],
     );
 
-    let width = areas[1].width;
-    let height = usize::from(areas[1].height);
+    let transcript_area =
+        if app.mode == AgentMode::Chat && areas[1].width > MAX_CHAT_PROSE_WIDTH + 4 {
+            let pad = (areas[1].width - MAX_CHAT_PROSE_WIDTH) / 2;
+            Rect {
+                x: areas[1].x + pad,
+                y: areas[1].y,
+                width: MAX_CHAT_PROSE_WIDTH,
+                height: areas[1].height,
+            }
+        } else {
+            areas[1]
+        };
+
+    let opts = RenderOptions {
+        thinking_collapsed: app.thinking_collapsed,
+        tools_collapsed: app.tools_collapsed,
+        active: app.active,
+    };
+    let width = transcript_area.width;
+    let height = usize::from(transcript_area.height);
     let total: usize = app
         .entries
         .iter_mut()
-        .map(|entry| wrapped_height(entry, width))
+        .map(|entry| wrapped_height(entry, width, opts))
         .sum();
     app.scroll = app.scroll.min(total.saturating_sub(height));
     // Only entries overlapping the visible rows are laid out again.
@@ -61,13 +79,14 @@ pub fn draw(frame: &mut Frame<'_>, app: &mut App) {
     let mut lines = Vec::new();
     let mut skip = 0;
     let mut position = 0;
-    for entry in &app.entries {
+    let last_idx = app.entries.len().saturating_sub(1);
+    for (idx, entry) in app.entries.iter().enumerate() {
         let rows = entry.height.map_or(0, |(_, rows)| rows);
         if position + rows > top {
             if lines.is_empty() {
                 skip = top - position;
             }
-            lines.extend(entry_lines(entry));
+            lines.extend(entry_lines(entry, opts, idx == last_idx));
         }
         position += rows;
         if position >= bottom {
@@ -78,9 +97,19 @@ pub fn draw(frame: &mut Frame<'_>, app: &mut App) {
     let transcript = Paragraph::new(Text::from(lines))
         .wrap(Wrap { trim: false })
         .scroll((skip, 0));
-    frame.render_widget(transcript, areas[1]);
+    frame.render_widget(transcript, transcript_area);
 
-    frame.render_widget(Block::new().borders(Borders::TOP).title(" Task "), areas[2]);
+    let mut input_title = match app.mode {
+        AgentMode::Agent => " Task ".to_owned(),
+        AgentMode::Chat => " Message ".to_owned(),
+    };
+    if !app.mouse_capture {
+        input_title.push_str("[mouse off] ");
+    }
+    frame.render_widget(
+        Block::new().borders(Borders::TOP).title(input_title),
+        areas[2],
+    );
     let input_area = Rect {
         x: areas[2].x.saturating_add(1),
         y: areas[2].y.saturating_add(1),
@@ -111,24 +140,160 @@ pub fn draw(frame: &mut Frame<'_>, app: &mut App) {
         )
     } else if app.active {
         (
-            " Working   Ctrl-C Cancel   PgUp/PgDn/Wheel Scroll ".to_owned(),
-            MUTED,
-        )
-    } else {
-        (
-            " Ready   Enter Send   Shift+Enter Newline   /compact /model /sandbox /clear /quit "
+            " Working   Ctrl-C Cancel   Ctrl-T Thinking   Ctrl-O Tool output   PgUp/PgDn/Wheel Scroll "
                 .to_owned(),
             MUTED,
         )
+    } else {
+        match app.mode {
+            AgentMode::Agent => (
+                " Ready   Enter Send   Shift+Enter Newline   Tab Complete (@file /cmd)   /help "
+                    .to_owned(),
+                MUTED,
+            ),
+            AgentMode::Chat => (
+                " Ready   Enter Send   Shift+Enter Newline   /retry /edit /preset /export /help "
+                    .to_owned(),
+                MUTED,
+            ),
+        }
     };
     frame.render_widget(
         Paragraph::new(footer).style(Style::default().fg(color)),
         areas[3],
     );
 
+    let completions = app.completions();
+    if !completions.is_empty() && app.approval.is_none() {
+        draw_completions(frame, areas[1], &completions);
+    }
+
     if let Some(prompt) = app.approval.as_ref() {
         draw_approval_modal(frame, area, prompt);
     }
+}
+
+fn build_header(app: &App) -> Line<'static> {
+    let mut spans = vec![
+        Span::styled(
+            " CYPHER ",
+            Style::default().fg(ACCENT).add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(
+            format!("[{}] ", app.mode.as_str()),
+            Style::default()
+                .fg(match app.mode {
+                    AgentMode::Agent => Color::Yellow,
+                    AgentMode::Chat => Color::Green,
+                })
+                .add_modifier(Modifier::BOLD),
+        ),
+        Span::styled("model ", Style::default().fg(MUTED)),
+        Span::raw(app.model.clone()),
+    ];
+    if app.mode == AgentMode::Agent {
+        spans.push(Span::styled("   shell ", Style::default().fg(MUTED)));
+        spans.push(Span::styled(
+            app.shell.clone(),
+            Style::default().fg(Color::Yellow),
+        ));
+        spans.push(Span::styled("   sandbox ", Style::default().fg(MUTED)));
+        spans.push(Span::styled(
+            app.sandbox_mode.as_str().to_owned(),
+            Style::default().fg(ACCENT),
+        ));
+    }
+    if let Some(pct) = app
+        .current_tokens
+        .saturating_mul(100)
+        .checked_div(app.context_window)
+        .map(|p| p.min(100))
+    {
+        let ctx_color = if pct >= 85 {
+            Color::Red
+        } else if pct >= 70 {
+            Color::Yellow
+        } else {
+            MUTED
+        };
+        spans.push(Span::styled("   ctx ", Style::default().fg(MUTED)));
+        spans.push(Span::styled(
+            format!(
+                "{}/{} ({pct}%)",
+                format_compact_tokens(app.current_tokens),
+                format_compact_tokens(app.context_window)
+            ),
+            Style::default().fg(ctx_color),
+        ));
+    }
+    if let Some(tps) = app.live_tok_per_sec() {
+        spans.push(Span::styled(
+            format!("   {tps:.1} tok/s"),
+            Style::default().fg(MUTED),
+        ));
+    }
+    if app.active {
+        spans.push(Span::styled(
+            "   ●",
+            Style::default()
+                .fg(Color::Green)
+                .add_modifier(Modifier::BOLD),
+        ));
+    }
+    Line::from(spans)
+}
+
+fn format_compact_tokens(tokens: usize) -> String {
+    if tokens >= 1000 {
+        let k = tokens as f64 / 1000.0;
+        if k >= 100.0 {
+            format!("{:.0}k", k)
+        } else {
+            format!("{:.1}k", k)
+        }
+    } else {
+        tokens.to_string()
+    }
+}
+
+fn draw_completions(frame: &mut Frame<'_>, transcript_area: Rect, items: &[CompletionItem]) {
+    if transcript_area.height < 4 || transcript_area.width < 24 {
+        return;
+    }
+    let height = u16::try_from(items.len() + 2)
+        .unwrap_or(8)
+        .min(transcript_area.height);
+    let width = transcript_area.width.min(72);
+    let popup = Rect {
+        x: transcript_area.x + 1,
+        y: transcript_area.y + transcript_area.height.saturating_sub(height),
+        width: width.saturating_sub(1),
+        height,
+    };
+    let lines: Vec<Line<'static>> = items
+        .iter()
+        .enumerate()
+        .map(|(idx, item)| {
+            let marker = if idx == 0 { "› " } else { "  " };
+            Line::from(vec![
+                Span::styled(
+                    format!("{marker}{:<16}", item.insertion),
+                    Style::default().fg(ACCENT).add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(item.description.clone(), Style::default().fg(MUTED)),
+            ])
+        })
+        .collect();
+    frame.render_widget(Clear, popup);
+    frame.render_widget(
+        Paragraph::new(Text::from(lines)).block(
+            Block::default()
+                .borders(Borders::ALL)
+                .border_style(Style::default().fg(MUTED))
+                .title(" Tab to complete "),
+        ),
+        popup,
+    );
 }
 
 fn draw_approval_modal(frame: &mut Frame<'_>, area: Rect, prompt: &ApprovalPrompt) {
@@ -213,17 +378,43 @@ fn draw_approval_modal(frame: &mut Frame<'_>, area: Rect, prompt: &ApprovalPromp
     );
 }
 
-fn entry_lines(entry: &Entry) -> Vec<Line<'static>> {
-    let (label, color) = match entry.kind {
-        EntryKind::User => ("you", Color::White),
-        EntryKind::Assistant => ("assistant", Color::Green),
-        EntryKind::Thinking => ("thinking", MUTED),
-        EntryKind::Tool => ("tool", Color::Yellow),
-        EntryKind::Diff => ("diff", ACCENT),
-        EntryKind::Stdout => ("stdout", Color::Gray),
-        EntryKind::Stderr => ("stderr", Color::Yellow),
-        EntryKind::Status => ("status", ACCENT),
-        EntryKind::Error => ("error", Color::Red),
+fn entry_lines(entry: &Entry, opts: RenderOptions, is_last: bool) -> Vec<Line<'static>> {
+    if entry.kind == EntryKind::Thinking && opts.thinking_collapsed {
+        let est_tokens = ((entry.text.chars().count() as f64) / 3.5).ceil() as usize;
+        let label = if opts.active && is_last {
+            format!("  ▸ Thinking… (~{est_tokens} tok)  [Ctrl+T to expand]")
+        } else {
+            format!("  ▸ Thought (~{est_tokens} tok)  [Ctrl+T to expand]")
+        };
+        return vec![Line::from(Span::styled(
+            label,
+            Style::default().fg(MUTED).add_modifier(Modifier::ITALIC),
+        ))];
+    }
+
+    if matches!(entry.kind, EntryKind::Stdout | EntryKind::Stderr) && opts.tools_collapsed {
+        let count = entry.text.lines().count().max(1);
+        let stream = if entry.kind == EntryKind::Stderr {
+            "stderr"
+        } else {
+            "stdout"
+        };
+        return vec![Line::from(Span::styled(
+            format!("  │ ({count} {stream} lines collapsed · Ctrl+O to expand)"),
+            Style::default().fg(MUTED),
+        ))];
+    }
+
+    let (marker, marker_color, cont_prefix) = match entry.kind {
+        EntryKind::User => ("› ", ACCENT, "  "),
+        EntryKind::Assistant => ("◆ ", Color::Green, ""),
+        EntryKind::Thinking => ("  ▾ ", MUTED, "  │ "),
+        EntryKind::Tool => ("⚙ ", Color::Yellow, "  "),
+        EntryKind::Diff => ("± ", ACCENT, "  "),
+        EntryKind::Stdout => ("  ", Color::Gray, "  "),
+        EntryKind::Stderr => ("! ", Color::Yellow, "  "),
+        EntryKind::Status => ("• ", ACCENT, "  "),
+        EntryKind::Error => ("✖ ", Color::Red, "  "),
     };
 
     let content_lines: Vec<Line<'static>> = match entry.kind {
@@ -233,6 +424,8 @@ fn entry_lines(entry: &Entry) -> Vec<Line<'static>> {
             let text_color = match entry.kind {
                 EntryKind::Error => Color::Red,
                 EntryKind::Thinking => MUTED,
+                EntryKind::Status => Color::Gray,
+                EntryKind::Stderr => Color::Yellow,
                 _ => Color::White,
             };
             entry
@@ -252,15 +445,16 @@ fn entry_lines(entry: &Entry) -> Vec<Line<'static>> {
         .into_iter()
         .enumerate()
         .map(|(index, mut line)| {
-            let prefix = if index == 0 {
-                format!("{label:<10}")
-            } else {
-                "          ".to_owned()
-            };
+            let prefix = if index == 0 { marker } else { cont_prefix };
+            if prefix.is_empty() {
+                return line;
+            }
             let mut spans = Vec::with_capacity(line.spans.len() + 1);
             spans.push(Span::styled(
-                prefix,
-                Style::default().fg(color).add_modifier(Modifier::BOLD),
+                prefix.to_owned(),
+                Style::default()
+                    .fg(marker_color)
+                    .add_modifier(Modifier::BOLD),
             ));
             spans.append(&mut line.spans);
             Line::from(spans)
@@ -343,11 +537,17 @@ fn parse_hunk_header(line: &str) -> Option<(usize, usize)> {
 }
 
 fn markdown_lines(markdown: &str) -> Vec<Line<'static>> {
-    let parser = Parser::new(markdown);
+    let options =
+        Options::ENABLE_TABLES | Options::ENABLE_STRIKETHROUGH | Options::ENABLE_TASKLISTS;
+    let parser = Parser::new_ext(markdown, options);
     let mut lines: Vec<Line<'static>> = Vec::new();
     let mut current: Vec<Span<'static>> = Vec::new();
     let mut style_stack: Vec<Style> = vec![Style::default().fg(Color::White)];
     let mut in_code_block = false;
+    let mut in_table = false;
+    let mut in_table_head = false;
+    let mut table_row: Vec<String> = Vec::new();
+    let mut table_cell = String::new();
     let mut list_depth: usize = 0;
     let mut ordered_indices: Vec<Option<u64>> = Vec::new();
 
@@ -375,6 +575,9 @@ fn markdown_lines(markdown: &str) -> Vec<Line<'static>> {
                 Tag::Emphasis => {
                     style_stack.push(base_style.add_modifier(Modifier::ITALIC));
                 }
+                Tag::Strikethrough => {
+                    style_stack.push(base_style.add_modifier(Modifier::CROSSED_OUT));
+                }
                 Tag::BlockQuote(_) => {
                     if !current.is_empty() {
                         flush(&mut lines, &mut current);
@@ -398,7 +601,23 @@ fn markdown_lines(markdown: &str) -> Vec<Line<'static>> {
                         _ => "────".to_owned(),
                     };
                     lines.push(Line::from(Span::styled(lang, Style::default().fg(MUTED))));
-                    style_stack.push(Style::default().fg(Color::Yellow));
+                    style_stack.push(Style::default().fg(Color::Gray));
+                }
+                Tag::Table(_) => {
+                    if !current.is_empty() {
+                        flush(&mut lines, &mut current);
+                    }
+                    in_table = true;
+                }
+                Tag::TableHead => {
+                    in_table_head = true;
+                    table_row.clear();
+                }
+                Tag::TableRow => {
+                    table_row.clear();
+                }
+                Tag::TableCell => {
+                    table_cell.clear();
                 }
                 Tag::List(start) => {
                     if !current.is_empty() {
@@ -428,7 +647,11 @@ fn markdown_lines(markdown: &str) -> Vec<Line<'static>> {
                 _ => {}
             },
             MdEvent::End(tag) => match tag {
-                TagEnd::Heading(_) | TagEnd::Strong | TagEnd::Emphasis | TagEnd::BlockQuote(_) => {
+                TagEnd::Heading(_)
+                | TagEnd::Strong
+                | TagEnd::Emphasis
+                | TagEnd::Strikethrough
+                | TagEnd::BlockQuote(_) => {
                     if style_stack.len() > 1 {
                         style_stack.pop();
                     }
@@ -447,6 +670,33 @@ fn markdown_lines(markdown: &str) -> Vec<Line<'static>> {
                     }
                     in_code_block = false;
                 }
+                TagEnd::Table => {
+                    in_table = false;
+                }
+                TagEnd::TableHead => {
+                    let row_text = table_row.join(" │ ");
+                    lines.push(Line::from(Span::styled(
+                        row_text.clone(),
+                        Style::default().fg(ACCENT).add_modifier(Modifier::BOLD),
+                    )));
+                    lines.push(Line::from(Span::styled(
+                        "─".repeat(row_text.chars().count().max(4)),
+                        Style::default().fg(MUTED),
+                    )));
+                    in_table_head = false;
+                    table_row.clear();
+                }
+                TagEnd::TableRow => {
+                    lines.push(Line::from(Span::styled(
+                        table_row.join(" │ "),
+                        Style::default().fg(Color::White),
+                    )));
+                    table_row.clear();
+                }
+                TagEnd::TableCell => {
+                    table_row.push(table_cell.trim().to_owned());
+                    table_cell.clear();
+                }
                 TagEnd::List(_) => {
                     list_depth = list_depth.saturating_sub(1);
                     ordered_indices.pop();
@@ -459,14 +709,22 @@ fn markdown_lines(markdown: &str) -> Vec<Line<'static>> {
                 }
                 _ => {}
             },
+            MdEvent::TaskListMarker(checked) => {
+                let box_str = if checked { "[x] " } else { "[ ] " };
+                let color = if checked { Color::Green } else { MUTED };
+                current.push(Span::styled(box_str, Style::default().fg(color)));
+            }
             MdEvent::Text(text) => {
-                if in_code_block {
+                if in_table {
+                    table_cell.push_str(&text);
+                } else if in_code_block {
                     for (idx, part) in text.split('\n').enumerate() {
                         if idx > 0 {
                             flush(&mut lines, &mut current);
                         }
                         if !part.is_empty() {
-                            current.push(Span::styled(format!("  {part}"), base_style));
+                            current.push(Span::raw("  "));
+                            current.extend(highlight_code_line(part));
                         }
                     }
                 } else {
@@ -481,13 +739,23 @@ fn markdown_lines(markdown: &str) -> Vec<Line<'static>> {
                 }
             }
             MdEvent::Code(code) => {
-                current.push(Span::styled(
-                    format!("`{code}`"),
-                    Style::default().fg(Color::Yellow),
-                ));
+                if in_table {
+                    table_cell.push('`');
+                    table_cell.push_str(&code);
+                    table_cell.push('`');
+                } else {
+                    current.push(Span::styled(
+                        format!("`{code}`"),
+                        Style::default().fg(Color::Yellow),
+                    ));
+                }
             }
             MdEvent::SoftBreak | MdEvent::HardBreak => {
-                flush(&mut lines, &mut current);
+                if in_table && !in_table_head {
+                    table_cell.push(' ');
+                } else if !in_table {
+                    flush(&mut lines, &mut current);
+                }
             }
             MdEvent::Rule => {
                 if !current.is_empty() {
@@ -515,11 +783,146 @@ fn markdown_lines(markdown: &str) -> Vec<Line<'static>> {
     lines
 }
 
-fn wrapped_height(entry: &mut Entry, width: u16) -> usize {
+fn highlight_code_line(line: &str) -> Vec<Span<'static>> {
+    let trimmed = line.trim_start();
+    if trimmed.starts_with("//") || trimmed.starts_with('#') {
+        return vec![Span::styled(line.to_owned(), Style::default().fg(MUTED))];
+    }
+
+    let mut spans = Vec::new();
+    let chars: Vec<char> = line.chars().collect();
+    let mut idx = 0usize;
+    let mut plain = String::new();
+
+    let flush_plain = |plain: &mut String, spans: &mut Vec<Span<'static>>| {
+        if !plain.is_empty() {
+            spans.push(Span::styled(
+                std::mem::take(plain),
+                Style::default().fg(Color::White),
+            ));
+        }
+    };
+
+    while idx < chars.len() {
+        let ch = chars[idx];
+        if ch == '/' && idx + 1 < chars.len() && chars[idx + 1] == '/' {
+            flush_plain(&mut plain, &mut spans);
+            let rest: String = chars[idx..].iter().collect();
+            spans.push(Span::styled(rest, Style::default().fg(MUTED)));
+            break;
+        }
+        if ch == '"' || ch == '\'' {
+            flush_plain(&mut plain, &mut spans);
+            let quote = ch;
+            let mut s = String::from(quote);
+            idx += 1;
+            while idx < chars.len() {
+                let c = chars[idx];
+                s.push(c);
+                idx += 1;
+                if c == '\\' && idx < chars.len() {
+                    s.push(chars[idx]);
+                    idx += 1;
+                } else if c == quote {
+                    break;
+                }
+            }
+            spans.push(Span::styled(s, Style::default().fg(Color::Green)));
+            continue;
+        }
+        if ch.is_ascii_alphabetic() || ch == '_' {
+            let start = idx;
+            while idx < chars.len() && (chars[idx].is_ascii_alphanumeric() || chars[idx] == '_') {
+                idx += 1;
+            }
+            let ident: String = chars[start..idx].iter().collect();
+            if is_code_keyword(&ident) {
+                flush_plain(&mut plain, &mut spans);
+                spans.push(Span::styled(
+                    ident,
+                    Style::default()
+                        .fg(Color::Magenta)
+                        .add_modifier(Modifier::BOLD),
+                ));
+            } else {
+                plain.push_str(&ident);
+            }
+            continue;
+        }
+        if ch.is_ascii_digit()
+            && plain
+                .chars()
+                .last()
+                .is_none_or(|p| !p.is_ascii_alphanumeric())
+        {
+            flush_plain(&mut plain, &mut spans);
+            let start = idx;
+            while idx < chars.len()
+                && (chars[idx].is_ascii_alphanumeric() || chars[idx] == '.' || chars[idx] == '_')
+            {
+                idx += 1;
+            }
+            let num: String = chars[start..idx].iter().collect();
+            spans.push(Span::styled(num, Style::default().fg(Color::Yellow)));
+            continue;
+        }
+        plain.push(ch);
+        idx += 1;
+    }
+    flush_plain(&mut plain, &mut spans);
+    spans
+}
+
+fn is_code_keyword(word: &str) -> bool {
+    matches!(
+        word,
+        "fn" | "let"
+            | "mut"
+            | "pub"
+            | "struct"
+            | "enum"
+            | "impl"
+            | "trait"
+            | "match"
+            | "if"
+            | "else"
+            | "for"
+            | "while"
+            | "loop"
+            | "return"
+            | "async"
+            | "await"
+            | "use"
+            | "mod"
+            | "const"
+            | "type"
+            | "func"
+            | "package"
+            | "import"
+            | "var"
+            | "defer"
+            | "go"
+            | "def"
+            | "class"
+            | "from"
+            | "function"
+            | "export"
+            | "true"
+            | "false"
+            | "None"
+            | "Some"
+            | "Ok"
+            | "Err"
+            | "self"
+            | "Self"
+    )
+}
+
+fn wrapped_height(entry: &mut Entry, width: u16, opts: RenderOptions) -> usize {
     match entry.height {
         Some((cached, rows)) if cached == width => rows,
         _ => {
-            let rows = Paragraph::new(entry_lines(entry))
+            let rows = Paragraph::new(entry_lines(entry, opts, false))
                 .wrap(Wrap { trim: false })
                 .line_count(width);
             entry.height = Some((width, rows));
@@ -645,5 +1048,28 @@ mod tests {
         assert!(modal.contains("[a] Allow for session"));
         assert!(modal.contains("[n] Deny"));
         assert!(modal.contains("/etc/example"));
+    }
+
+    #[test]
+    fn renders_chat_mode_context_meter_tables_and_collapsed_thinking() {
+        let mut app = App::new("writer-model".into(), "bash".into())
+            .with_mode(AgentMode::Chat)
+            .with_context_window(100_000);
+        app.current_tokens = 12_500;
+        app.push(EntryKind::Thinking, "internal chain of thought".into());
+        app.push(
+            EntryKind::Assistant,
+            "| ColA | ColB |\n| --- | --- |\n| one | two |\n".into(),
+        );
+        let mut terminal = Terminal::new(TestBackend::new(90, 20)).unwrap();
+        terminal.draw(|frame| draw(frame, &mut app)).unwrap();
+        let content = screen(&terminal);
+        assert!(content.contains("[chat]"));
+        assert!(!content.contains("sandbox"));
+        assert!(content.contains("12.5k/100k (12%)"));
+        assert!(content.contains("Thought (~"));
+        assert!(!content.contains("internal chain of thought"));
+        assert!(content.contains("ColA │ ColB"));
+        assert!(content.contains("one │ two"));
     }
 }

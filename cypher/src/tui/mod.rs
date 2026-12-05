@@ -1,7 +1,10 @@
 pub mod app;
 pub mod ui;
 
-use std::io::{self, Stdout};
+use std::collections::BTreeMap;
+use std::fs;
+use std::io::{self, Stdout, Write};
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -24,13 +27,17 @@ use tokio::task::JoinHandle;
 use tokio::time::MissedTickBehavior;
 use tokio_util::sync::CancellationToken;
 
-use self::app::{Action, App, EntryKind};
+use self::app::{Action, App, EntryKind, SLASH_COMMANDS};
 use crate::agent::compact;
 use crate::agent::events::{AgentError, AgentEvent};
 use crate::agent::runtime::{Agent, ApprovalDecision, ApprovalPrompt, Approver, TurnOutcome};
-use crate::agent::session::Session;
-use crate::config::SandboxMode;
+use crate::agent::session::{list_sessions, resolve_session_path, Session};
+use crate::cli::registered_tools;
+use crate::config::{AgentMode, PresetConfig, SandboxMode, WorkspaceConfig};
+use crate::llm::Message;
 use crate::tools::shell::Shell;
+use crate::tools::{Tool, ToolRegistry};
+use crate::workspace::Workspace;
 
 // Keys arriving this soon after Enter are a paste, so Enter becomes a newline.
 const PASTE_WINDOW: Duration = Duration::from_millis(15);
@@ -105,33 +112,64 @@ impl Drop for PanicRestore {
     }
 }
 
-pub async fn run(
-    agent: Agent,
-    session: Session,
-    model: String,
-    shell_name: String,
-    shell: Arc<Shell>,
-    confirm: bool,
-) -> Result<()> {
+pub struct RunOptions {
+    pub model: String,
+    pub workspace: WorkspaceConfig,
+    pub presets: BTreeMap<String, PresetConfig>,
+    pub sessions_dir: Option<PathBuf>,
+    pub confirm: bool,
+    pub shell: Option<Arc<Shell>>,
+}
+
+pub async fn run(agent: Agent, session: Session, opts: RunOptions) -> Result<Option<Arc<Shell>>> {
     let (approver, approvals) = mpsc::unbounded_channel();
     let agent = agent
         .with_approver(Arc::new(ChannelApprover(approver)))
-        .with_precall_confirmation(confirm);
+        .with_precall_confirmation(opts.confirm);
     let mut terminal = TerminalGuard::enter()?;
     let _panic_restore = PanicRestore::install();
     let mut input = EventStream::new();
+    let mut state = TuiState {
+        workspace: opts.workspace,
+        presets: opts.presets,
+        sessions_dir: opts.sessions_dir,
+        shell: opts.shell,
+        pending_attachments: Vec::new(),
+    };
     drive(
         &mut terminal.0,
         &mut input,
         Arc::new(agent),
         Arc::new(Mutex::new(session)),
         approvals,
-        model,
-        shell_name,
-        Some(shell),
+        opts.model,
+        &mut state,
     )
-    .await
-    .map(|_| ())
+    .await?;
+    Ok(state.shell)
+}
+
+struct TuiState {
+    workspace: WorkspaceConfig,
+    presets: BTreeMap<String, PresetConfig>,
+    sessions_dir: Option<PathBuf>,
+    shell: Option<Arc<Shell>>,
+    pending_attachments: Vec<(String, String)>,
+}
+
+impl TuiState {
+    fn shell_name(&self) -> String {
+        self.shell
+            .as_ref()
+            .map(|sh| sh.definition().name().to_owned())
+            .unwrap_or_else(|| {
+                if cfg!(windows) {
+                    "pwsh".to_owned()
+                } else {
+                    "bash".to_owned()
+                }
+            })
+    }
 }
 
 type ApprovalRequest = (ApprovalPrompt, oneshot::Sender<ApprovalDecision>);
@@ -162,7 +200,6 @@ enum SubmitOutcome {
     Quit,
 }
 
-#[allow(clippy::too_many_arguments)]
 async fn drive<B, S>(
     terminal: &mut Terminal<B>,
     input: &mut S,
@@ -170,22 +207,34 @@ async fn drive<B, S>(
     session: Arc<Mutex<Session>>,
     mut approvals: mpsc::UnboundedReceiver<ApprovalRequest>,
     model: String,
-    shell_name: String,
-    shell: Option<Arc<Shell>>,
+    state: &mut TuiState,
 ) -> Result<App>
 where
     B: Backend,
     S: Stream<Item = io::Result<Event>> + Unpin,
 {
-    let sandbox_mode = shell
+    let sandbox_mode = state
+        .shell
         .as_ref()
-        .map_or(SandboxMode::WorkspaceWrite, |s| s.sandbox_mode());
-    let mut app = App::new(model, shell_name).with_sandbox_mode(sandbox_mode);
-    {
+        .map_or(state.workspace.sandbox_mode, |s| s.sandbox_mode());
+    let (mode, current_tokens, history_snapshot) = {
         let locked = session.lock().await;
-        if !locked.history.is_empty() {
-            app.load_history(&locked.history);
-        }
+        (
+            locked.mode(),
+            locked.current_tokens(),
+            locked.history.clone(),
+        )
+    };
+    let mut app = App::new(model, state.shell_name())
+        .with_mode(mode)
+        .with_sandbox_mode(sandbox_mode)
+        .with_context_window(agent.context_window().unwrap_or(0));
+    app.current_tokens = current_tokens;
+    if !history_snapshot.is_empty() {
+        app.load_history(&history_snapshot);
+    }
+    if state.workspace.root.is_dir() {
+        app.refresh_workspace_files(&state.workspace.root);
     }
     let (sender, mut events) = mpsc::channel::<AgentEvent>(64);
     let mut turn: Option<Turn> = None;
@@ -208,7 +257,7 @@ where
                         if continues_paste(&key) {
                             app.paste("\n");
                         } else {
-                            match submit(&mut app, &agent, &session, &sender, shell.as_deref()).await {
+                            match submit(&mut app, &agent, &session, &sender, state).await {
                                 SubmitOutcome::Turn(t) => turn = Some(t),
                                 SubmitOutcome::Quit => break Ok(()),
                                 SubmitOutcome::None => {}
@@ -272,7 +321,7 @@ where
             },
             () = &mut paste_window, if pending_submit => {
                 pending_submit = false;
-                match submit(&mut app, &agent, &session, &sender, shell.as_deref()).await {
+                match submit(&mut app, &agent, &session, &sender, state).await {
                     SubmitOutcome::Turn(t) => turn = Some(t),
                     SubmitOutcome::Quit => break Ok(()),
                     SubmitOutcome::None => {}
@@ -304,6 +353,10 @@ where
                         if let Err(error) = handle.await {
                             app.push(EntryKind::Error, format!("agent task failed: {error}"));
                         }
+                    }
+                    app.current_tokens = session.lock().await.current_tokens();
+                    if app.mode == AgentMode::Agent && state.workspace.root.is_dir() {
+                        app.refresh_workspace_files(&state.workspace.root);
                     }
                 }
                 dirty = true;
@@ -341,84 +394,467 @@ async fn submit(
     agent: &Arc<Agent>,
     session: &Arc<Mutex<Session>>,
     sender: &mpsc::Sender<AgentEvent>,
-    shell: Option<&Shell>,
+    state: &mut TuiState,
 ) -> SubmitOutcome {
     let prompt = app.take_input();
     let trimmed = prompt.trim();
-    if trimmed == "/clear" {
-        session.lock().await.clear();
-        app.clear();
-        return SubmitOutcome::None;
-    }
-    if trimmed == "/quit" {
-        return SubmitOutcome::Quit;
-    }
-    if trimmed == "/compact" {
-        let context_window = agent.context_window().unwrap_or(128_000);
-        let model = agent.model();
-        let mut locked = session.lock().await;
-        let cancel = CancellationToken::new();
-        match compact::compact_session(
-            agent.provider().as_ref(),
-            &model,
-            &mut locked,
-            context_window,
-            &cancel,
-        )
-        .await
-        {
-            Ok(Some(stats)) => app.push(
-                EntryKind::Status,
-                format!(
-                    "Compacted context: {} -> {} tokens ({} messages summarized)",
-                    stats.before_tokens, stats.after_tokens, stats.compacted_messages
-                ),
-            ),
-            Ok(None) => app.push(EntryKind::Status, "Nothing to compact".to_owned()),
-            Err(error) => app.push(EntryKind::Error, format!("Compaction failed: {error:#}")),
-        }
-        return SubmitOutcome::None;
-    }
-    if let Some(rest) = trimmed.strip_prefix("/model") {
-        let arg = rest.trim();
-        if arg.is_empty() {
-            app.push(
-                EntryKind::Status,
-                format!("Current model: {}", agent.model()),
-            );
-        } else {
-            agent.set_model(arg);
-            app.model = arg.to_owned();
-            app.push(EntryKind::Status, format!("Model switched to {arg}"));
-        }
-        return SubmitOutcome::None;
-    }
-    if let Some(rest) = trimmed.strip_prefix("/sandbox") {
-        let arg = rest.trim();
-        if arg.is_empty() {
-            app.push(
-                EntryKind::Status,
-                format!("Current sandbox mode: {}", app.sandbox_mode.as_str()),
-            );
-        } else {
-            match SandboxMode::parse(arg) {
-                Ok(mode) => {
-                    if let Some(shell) = shell {
-                        shell.set_sandbox_mode(mode).await;
-                    }
-                    app.sandbox_mode = mode;
+    if trimmed.starts_with('/') {
+        let (cmd, arg) = match trimmed.split_once(char::is_whitespace) {
+            Some((c, rest)) => (c, rest.trim()),
+            None => (trimmed, ""),
+        };
+        match cmd {
+            "/help" => {
+                let mut text = String::from("Commands:\n");
+                for (name, desc) in SLASH_COMMANDS {
+                    text.push_str(&format!("  {name:<11} {desc}\n"));
+                }
+                text.push_str("Shortcuts:\n  Ctrl+T      Toggle thinking blocks\n  Ctrl+O      Toggle tool stdout/stderr\n  Tab         Complete /command or @file\n  Up/Down     Input history");
+                app.push(EntryKind::Status, text);
+                return SubmitOutcome::None;
+            }
+            "/clear" => {
+                session.lock().await.clear();
+                state.pending_attachments.clear();
+                app.current_tokens = session.lock().await.current_tokens();
+                app.clear();
+                return SubmitOutcome::None;
+            }
+            "/quit" => return SubmitOutcome::Quit,
+            "/thinking" => {
+                app.toggle_thinking();
+                app.push(
+                    EntryKind::Status,
+                    if app.thinking_collapsed {
+                        "Thinking blocks collapsed".to_owned()
+                    } else {
+                        "Thinking blocks expanded".to_owned()
+                    },
+                );
+                return SubmitOutcome::None;
+            }
+            "/mouse" => {
+                app.mouse_capture = !app.mouse_capture;
+                if app.mouse_capture {
+                    let _ = execute!(io::stdout(), EnableMouseCapture);
+                    app.push(EntryKind::Status, "Mouse scroll capture enabled".to_owned());
+                } else {
+                    let _ = execute!(io::stdout(), DisableMouseCapture);
                     app.push(
                         EntryKind::Status,
-                        format!("Sandbox mode set to {}", mode.as_str()),
+                        "Mouse capture disabled (native terminal text selection active)".to_owned(),
                     );
                 }
-                Err(error) => app.push(EntryKind::Error, error.to_string()),
+                return SubmitOutcome::None;
+            }
+            "/copy" => {
+                let want_code = arg.eq_ignore_ascii_case("code");
+                let target = if want_code {
+                    app.last_assistant_code_block()
+                } else {
+                    app.last_assistant_text().map(str::to_owned)
+                };
+                match target {
+                    Some(text) if !text.is_empty() => match copy_to_clipboard(&text) {
+                        Ok(method) => app.push(
+                            EntryKind::Status,
+                            format!("Copied {} bytes via {method}", text.len()),
+                        ),
+                        Err(err) => app.push(EntryKind::Error, format!("Copy failed: {err:#}")),
+                    },
+                    _ => app.push(
+                        EntryKind::Status,
+                        if want_code {
+                            "No assistant code block to copy".to_owned()
+                        } else {
+                            "No assistant message to copy".to_owned()
+                        },
+                    ),
+                }
+                return SubmitOutcome::None;
+            }
+            "/mode" => {
+                if arg.is_empty() {
+                    app.push(
+                        EntryKind::Status,
+                        format!("Current mode: {}", app.mode.as_str()),
+                    );
+                } else {
+                    match AgentMode::parse(arg) {
+                        Ok(mode) => {
+                            if let Err(err) = switch_mode(app, session, state, mode).await {
+                                app.push(EntryKind::Error, format!("Cannot switch mode: {err:#}"));
+                            } else {
+                                app.push(
+                                    EntryKind::Status,
+                                    format!("Switched to {} mode", mode.as_str()),
+                                );
+                            }
+                        }
+                        Err(err) => app.push(EntryKind::Error, err.to_string()),
+                    }
+                }
+                return SubmitOutcome::None;
+            }
+            "/system" => {
+                if arg.is_empty() {
+                    let current = session
+                        .lock()
+                        .await
+                        .system_prompt()
+                        .unwrap_or("(none)")
+                        .to_owned();
+                    app.push(EntryKind::Status, format!("System prompt: {current}"));
+                } else {
+                    let mut locked = session.lock().await;
+                    locked.set_system_prompt(arg);
+                    app.current_tokens = locked.current_tokens();
+                    app.push(EntryKind::Status, "System prompt updated".to_owned());
+                }
+                return SubmitOutcome::None;
+            }
+            "/preset" => {
+                if arg.is_empty() {
+                    let names: Vec<_> = state.presets.keys().cloned().collect();
+                    let list = if names.is_empty() {
+                        "(none configured)".to_owned()
+                    } else {
+                        names.join(", ")
+                    };
+                    app.push(EntryKind::Status, format!("Available presets: {list}"));
+                } else if let Some(preset) = state.presets.get(arg).cloned() {
+                    if let Some(mode) = preset.mode {
+                        if let Err(err) = switch_mode(app, session, state, mode).await {
+                            app.push(EntryKind::Error, format!("Preset failed: {err:#}"));
+                            return SubmitOutcome::None;
+                        }
+                    }
+                    let mut locked = session.lock().await;
+                    locked.set_system_prompt(preset.system_prompt);
+                    app.current_tokens = locked.current_tokens();
+                    app.push(
+                        EntryKind::Status,
+                        format!("Applied preset '{arg}' ({} mode)", app.mode.as_str()),
+                    );
+                } else {
+                    app.push(EntryKind::Error, format!("Unknown preset '{arg}'"));
+                }
+                return SubmitOutcome::None;
+            }
+            "/attach" => {
+                if arg.is_empty() {
+                    if state.pending_attachments.is_empty() {
+                        app.push(
+                            EntryKind::Status,
+                            "Usage: /attach <workspace-path>".to_owned(),
+                        );
+                    } else {
+                        let names: Vec<_> = state
+                            .pending_attachments
+                            .iter()
+                            .map(|(p, _)| p.as_str())
+                            .collect();
+                        app.push(
+                            EntryKind::Status,
+                            format!("Pending attachments: {}", names.join(", ")),
+                        );
+                    }
+                } else {
+                    match read_workspace_attachment(&state.workspace.root, arg) {
+                        Ok((rel, text)) => {
+                            let bytes = text.len();
+                            state.pending_attachments.push((rel.clone(), text));
+                            app.push(
+                                EntryKind::Status,
+                                format!("Attached {rel} ({bytes} bytes) for next message"),
+                            );
+                        }
+                        Err(err) => app.push(EntryKind::Error, format!("Attach failed: {err:#}")),
+                    }
+                }
+                return SubmitOutcome::None;
+            }
+            "/export" => {
+                if arg.is_empty() {
+                    app.push(EntryKind::Status, "Usage: /export <filename.md>".to_owned());
+                } else {
+                    let history = session.lock().await.history.clone();
+                    match export_markdown(&state.workspace.root, arg, &history) {
+                        Ok(path) => app.push(
+                            EntryKind::Status,
+                            format!("Exported conversation to {}", path.display()),
+                        ),
+                        Err(err) => app.push(EntryKind::Error, format!("Export failed: {err:#}")),
+                    }
+                }
+                return SubmitOutcome::None;
+            }
+            "/sessions" => {
+                let Some(dir) = state.sessions_dir.as_ref() else {
+                    app.push(
+                        EntryKind::Error,
+                        "Sessions directory unavailable".to_owned(),
+                    );
+                    return SubmitOutcome::None;
+                };
+                match list_sessions(dir) {
+                    Ok(sessions) if sessions.is_empty() => {
+                        app.push(EntryKind::Status, "No saved sessions".to_owned());
+                    }
+                    Ok(sessions) => {
+                        let mut out = String::from("Recent sessions:\n");
+                        for s in sessions.into_iter().take(12) {
+                            let mode = s.mode.map_or("agent", AgentMode::as_str);
+                            let model = s.model.as_deref().unwrap_or("-");
+                            let preview = if s.preview.is_empty() {
+                                "(empty)"
+                            } else {
+                                s.preview.as_str()
+                            };
+                            out.push_str(&format!(
+                                "  {}  [{} / {}]  {} msgs  {}\n",
+                                s.id, mode, model, s.message_count, preview
+                            ));
+                        }
+                        app.push(EntryKind::Status, out.trim_end().to_owned());
+                    }
+                    Err(err) => {
+                        app.push(EntryKind::Error, format!("Cannot list sessions: {err:#}"))
+                    }
+                }
+                return SubmitOutcome::None;
+            }
+            "/resume" => {
+                let Some(dir) = state.sessions_dir.as_ref() else {
+                    app.push(
+                        EntryKind::Error,
+                        "Sessions directory unavailable".to_owned(),
+                    );
+                    return SubmitOutcome::None;
+                };
+                let target = (!arg.is_empty()).then_some(arg);
+                match resolve_session_path(dir, target).and_then(|path| {
+                    let loaded = Session::load(&path, ToolRegistry::default(), None)?;
+                    Ok((path, loaded))
+                }) {
+                    Ok((path, mut loaded)) => {
+                        let loaded_mode = loaded.mode();
+                        if loaded_mode == AgentMode::Agent {
+                            if let Err(err) = ensure_agent_shell(state).await {
+                                app.push(EntryKind::Error, format!("Resume failed: {err:#}"));
+                                return SubmitOutcome::None;
+                            }
+                            if let Ok((tools, sh)) = registered_tools(&state.workspace) {
+                                // Reuse existing shell if already initialized.
+                                if let Some(existing) = state.shell.as_ref() {
+                                    drop(sh);
+                                    let _ = existing;
+                                }
+                                loaded.tools = tools;
+                            }
+                        }
+                        state.pending_attachments.clear();
+                        app.mode = loaded_mode;
+                        app.current_tokens = loaded.current_tokens();
+                        app.reload_from_history(&loaded.history);
+                        *session.lock().await = loaded;
+                        app.push(
+                            EntryKind::Status,
+                            format!(
+                                "Resumed {} ({} mode)",
+                                path.file_name()
+                                    .and_then(|n| n.to_str())
+                                    .unwrap_or("session"),
+                                loaded_mode.as_str()
+                            ),
+                        );
+                    }
+                    Err(err) => app.push(EntryKind::Error, format!("Resume failed: {err:#}")),
+                }
+                return SubmitOutcome::None;
+            }
+            "/retry" => {
+                let prev_prompt = {
+                    let mut locked = session.lock().await;
+                    let res = locked.prepare_retry();
+                    if res.is_some() {
+                        // Also drop the user message so run_turn records cleanly once.
+                        locked.rewind_last_user_turn()
+                    } else {
+                        None
+                    }
+                };
+                let Some(prev_prompt) = prev_prompt else {
+                    app.push(EntryKind::Status, "Nothing to retry".to_owned());
+                    return SubmitOutcome::None;
+                };
+                let (history, tokens) = {
+                    let locked = session.lock().await;
+                    (locked.history.clone(), locked.current_tokens())
+                };
+                app.reload_from_history(&history);
+                app.current_tokens = tokens;
+                return start_turn(
+                    app,
+                    agent,
+                    session,
+                    sender,
+                    prev_prompt.clone(),
+                    prev_prompt,
+                );
+            }
+            "/edit" => {
+                let prev_prompt = {
+                    let mut locked = session.lock().await;
+                    locked.rewind_last_user_turn()
+                };
+                let Some(prev_prompt) = prev_prompt else {
+                    app.push(
+                        EntryKind::Status,
+                        "No previous user prompt to edit".to_owned(),
+                    );
+                    return SubmitOutcome::None;
+                };
+                let (history, tokens) = {
+                    let locked = session.lock().await;
+                    (locked.history.clone(), locked.current_tokens())
+                };
+                app.reload_from_history(&history);
+                app.current_tokens = tokens;
+                let (restored_attachments, editable_prompt) = split_attached_files(&prev_prompt);
+                state.pending_attachments = restored_attachments;
+                app.set_textarea_text(&editable_prompt);
+                app.push(
+                    EntryKind::Status,
+                    "Loaded previous prompt into input".to_owned(),
+                );
+                return SubmitOutcome::None;
+            }
+            "/undo" => {
+                let undone = {
+                    let mut locked = session.lock().await;
+                    locked.rewind_last_user_turn()
+                };
+                if undone.is_none() {
+                    app.push(EntryKind::Status, "Nothing to undo".to_owned());
+                    return SubmitOutcome::None;
+                }
+                let (history, tokens) = {
+                    let locked = session.lock().await;
+                    (locked.history.clone(), locked.current_tokens())
+                };
+                app.reload_from_history(&history);
+                app.current_tokens = tokens;
+                app.push(EntryKind::Status, "Removed last turn".to_owned());
+                return SubmitOutcome::None;
+            }
+            "/compact" => {
+                let context_window = agent.context_window().unwrap_or(128_000);
+                let model = agent.model();
+                let mut locked = session.lock().await;
+                let cancel = CancellationToken::new();
+                match compact::compact_session(
+                    agent.provider().as_ref(),
+                    &model,
+                    &mut locked,
+                    context_window,
+                    &cancel,
+                )
+                .await
+                {
+                    Ok(Some(stats)) => {
+                        app.current_tokens = locked.current_tokens();
+                        app.push(
+                            EntryKind::Status,
+                            format!(
+                                "Compacted context: {} -> {} tokens ({} messages summarized)",
+                                stats.before_tokens, stats.after_tokens, stats.compacted_messages
+                            ),
+                        );
+                    }
+                    Ok(None) => app.push(EntryKind::Status, "Nothing to compact".to_owned()),
+                    Err(error) => {
+                        app.push(EntryKind::Error, format!("Compaction failed: {error:#}"))
+                    }
+                }
+                return SubmitOutcome::None;
+            }
+            "/model" => {
+                if arg.is_empty() {
+                    app.push(
+                        EntryKind::Status,
+                        format!("Current model: {}", agent.model()),
+                    );
+                } else {
+                    agent.set_model(arg);
+                    app.model = arg.to_owned();
+                    app.push(EntryKind::Status, format!("Model switched to {arg}"));
+                }
+                return SubmitOutcome::None;
+            }
+            "/sandbox" => {
+                if arg.is_empty() {
+                    app.push(
+                        EntryKind::Status,
+                        format!("Current sandbox mode: {}", app.sandbox_mode.as_str()),
+                    );
+                } else {
+                    match SandboxMode::parse(arg) {
+                        Ok(mode) => {
+                            if let Some(shell) = state.shell.as_ref() {
+                                shell.set_sandbox_mode(mode).await;
+                            }
+                            state.workspace.sandbox_mode = mode;
+                            app.sandbox_mode = mode;
+                            app.push(
+                                EntryKind::Status,
+                                format!("Sandbox mode set to {}", mode.as_str()),
+                            );
+                        }
+                        Err(error) => app.push(EntryKind::Error, error.to_string()),
+                    }
+                }
+                return SubmitOutcome::None;
+            }
+            _ => {
+                app.push(
+                    EntryKind::Error,
+                    format!("Unknown command '{cmd}'. Type /help for commands."),
+                );
+                return SubmitOutcome::None;
             }
         }
-        return SubmitOutcome::None;
     }
 
-    app.begin_turn(prompt.clone());
+    let mut effective_prompt = String::new();
+    for (rel, body) in state.pending_attachments.drain(..) {
+        effective_prompt.push_str(&format!(
+            "<attached_file path=\"{rel}\">\n{body}\n</attached_file>\n\n"
+        ));
+    }
+    if app.mode == AgentMode::Agent {
+        let extra = expand_at_mentions(&state.workspace.root, &prompt);
+        effective_prompt.push_str(&prompt);
+        if !extra.is_empty() {
+            effective_prompt.push_str("\n\n");
+            effective_prompt.push_str(&extra);
+        }
+    } else {
+        effective_prompt.push_str(&prompt);
+    }
+
+    start_turn(app, agent, session, sender, prompt, effective_prompt)
+}
+
+fn start_turn(
+    app: &mut App,
+    agent: &Arc<Agent>,
+    session: &Arc<Mutex<Session>>,
+    sender: &mpsc::Sender<AgentEvent>,
+    display_prompt: String,
+    model_prompt: String,
+) -> SubmitOutcome {
+    app.begin_turn(display_prompt);
     let token = CancellationToken::new();
     let handle = tokio::spawn({
         let agent = agent.clone();
@@ -428,11 +864,267 @@ async fn submit(
         async move {
             let mut session = session.lock().await;
             agent
-                .run_turn(&mut session, prompt, sender, cancellation)
+                .run_turn(&mut session, model_prompt, sender, cancellation)
                 .await
         }
     });
     SubmitOutcome::Turn((token, handle))
+}
+
+async fn ensure_agent_shell(state: &mut TuiState) -> Result<()> {
+    if state.shell.is_none() {
+        let (_tools, sh) = registered_tools(&state.workspace)?;
+        sh.prewarm().await;
+        state.shell = Some(sh);
+    }
+    Ok(())
+}
+
+async fn switch_mode(
+    app: &mut App,
+    session: &Arc<Mutex<Session>>,
+    state: &mut TuiState,
+    mode: AgentMode,
+) -> Result<()> {
+    match mode {
+        AgentMode::Agent => {
+            let (tools, sh) = registered_tools(&state.workspace)?;
+            if state.shell.is_none() {
+                sh.prewarm().await;
+                state.shell = Some(sh);
+            } else {
+                sh.shutdown().await;
+            }
+            let mut locked = session.lock().await;
+            locked.set_mode(AgentMode::Agent);
+            if state.shell.as_ref().is_some() {
+                // Re-register with the active shell so all tools share the same instance.
+                let ws = Workspace::new(&state.workspace.root)?;
+                let mut rebuilt = ToolRegistry::default();
+                let active_sh = state.shell.as_ref().unwrap().clone();
+                rebuilt.register(active_sh)?;
+                rebuilt.register(Arc::new(crate::tools::editor::Editor::new(
+                    ws.clone(),
+                    state.workspace.max_tool_output_bytes,
+                )))?;
+                rebuilt.register(Arc::new(crate::tools::search::GlobTool::new(
+                    ws.clone(),
+                    state.workspace.max_tool_output_bytes,
+                )))?;
+                rebuilt.register(Arc::new(crate::tools::search::GrepTool::new(
+                    ws,
+                    state.workspace.max_tool_output_bytes,
+                )))?;
+                locked.tools = rebuilt;
+            } else {
+                locked.tools = tools;
+            }
+            if state.workspace.root.is_dir() {
+                app.refresh_workspace_files(&state.workspace.root);
+            }
+        }
+        AgentMode::Chat => {
+            let mut locked = session.lock().await;
+            locked.set_mode(AgentMode::Chat);
+            locked.tools = ToolRegistry::default();
+        }
+    }
+    app.mode = mode;
+    Ok(())
+}
+
+fn read_workspace_attachment(root: &Path, raw: &str) -> Result<(String, String)> {
+    let ws = Workspace::new(root)?;
+    let path = ws.resolve_existing(Path::new(raw))?;
+    let meta = fs::metadata(&path).with_context(|| format!("cannot read {}", path.display()))?;
+    if !meta.is_file() {
+        anyhow::bail!("{} is not a regular file", path.display());
+    }
+    if meta.len() > 64 * 1024 {
+        anyhow::bail!(
+            "file exceeds 64 KiB attachment limit ({} bytes)",
+            meta.len()
+        );
+    }
+    let bytes = fs::read(&path)?;
+    if bytes.contains(&0) {
+        anyhow::bail!("cannot attach binary file");
+    }
+    let text = String::from_utf8(bytes).context("file is not UTF-8")?;
+    let rel = path
+        .strip_prefix(ws.root())
+        .unwrap_or(&path)
+        .to_string_lossy()
+        .replace('\\', "/");
+    Ok((rel, text))
+}
+
+fn split_attached_files(mut text: &str) -> (Vec<(String, String)>, String) {
+    let mut attachments = Vec::new();
+    while let Some(after_open) = text.strip_prefix("<attached_file path=\"") {
+        let Some((path, rest)) = after_open.split_once("\">\n") else {
+            break;
+        };
+        let Some((body, tail)) = rest.split_once("\n</attached_file>\n\n") else {
+            break;
+        };
+        attachments.push((path.to_owned(), body.to_owned()));
+        text = tail;
+    }
+    (attachments, text.to_owned())
+}
+
+fn expand_at_mentions(root: &Path, prompt: &str) -> String {
+    let Ok(ws) = Workspace::new(root) else {
+        return String::new();
+    };
+    let mut attached = String::new();
+    let mut seen = std::collections::HashSet::new();
+    let mut total_bytes = 0usize;
+    for token in prompt.split_whitespace() {
+        let Some(raw) = token.strip_prefix('@') else {
+            continue;
+        };
+        let clean = raw.trim_end_matches([',', '.', ';', ':', ')', ']']);
+        if clean.is_empty() || !seen.insert(clean.to_owned()) {
+            continue;
+        }
+        let Ok(abs) = ws.resolve_existing(Path::new(clean)) else {
+            continue;
+        };
+        let Ok(meta) = fs::metadata(&abs) else {
+            continue;
+        };
+        if !meta.is_file()
+            || meta.len() > 16 * 1024
+            || total_bytes + (meta.len() as usize) > 32 * 1024
+        {
+            continue;
+        }
+        let Ok(bytes) = fs::read(&abs) else {
+            continue;
+        };
+        if bytes.contains(&0) {
+            continue;
+        }
+        let Ok(text) = std::str::from_utf8(&bytes) else {
+            continue;
+        };
+        total_bytes += text.len();
+        let rel = abs
+            .strip_prefix(ws.root())
+            .unwrap_or(&abs)
+            .to_string_lossy()
+            .replace('\\', "/");
+        attached.push_str(&format!(
+            "<attached_file path=\"{rel}\">\n{text}\n</attached_file>\n"
+        ));
+    }
+    attached
+}
+
+fn export_markdown(root: &Path, raw: &str, history: &[Message]) -> Result<PathBuf> {
+    let ws = Workspace::new(root)?;
+    let path = ws.resolve_new_file(Path::new(raw))?;
+    let mut md = String::from("# Cypher Conversation\n\n");
+    for message in history {
+        match message {
+            Message::System { content } => {
+                md.push_str(&format!("_System:_ {content}\n\n---\n\n"));
+            }
+            Message::User { content } => {
+                md.push_str(&format!("## You\n\n{content}\n\n"));
+            }
+            Message::Assistant {
+                content,
+                tool_calls,
+                ..
+            } => {
+                if let Some(text) = content.as_deref().filter(|s| !s.is_empty()) {
+                    md.push_str(&format!("## Assistant\n\n{text}\n\n"));
+                }
+                for call in tool_calls {
+                    md.push_str(&format!(
+                        "> Tool: `{}` `{}`\n\n",
+                        call.function.name, call.function.arguments
+                    ));
+                }
+            }
+            Message::Tool { content, .. } => {
+                let first = content.lines().next().unwrap_or_default();
+                md.push_str(&format!("> Result: `{first}`\n\n"));
+            }
+        }
+    }
+    fs::write(&path, md.as_bytes()).with_context(|| format!("cannot write {}", path.display()))?;
+    Ok(path)
+}
+
+fn copy_to_clipboard(text: &str) -> Result<&'static str> {
+    let encoded = encode_base64(text.as_bytes());
+    let mut stdout = io::stdout();
+    let osc_ok = write!(stdout, "\x1b]52;c;{encoded}\x07")
+        .and_then(|()| stdout.flush())
+        .is_ok();
+
+    #[cfg(target_os = "macos")]
+    let candidates: &[(&str, &[&str])] = &[("pbcopy", &[])];
+    #[cfg(target_os = "linux")]
+    let candidates: &[(&str, &[&str])] = &[
+        ("wl-copy", &[]),
+        ("xclip", &["-selection", "clipboard"]),
+        ("xsel", &["--clipboard", "--input"]),
+    ];
+    #[cfg(windows)]
+    let candidates: &[(&str, &[&str])] = &[("clip.exe", &[])];
+    #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
+    let candidates: &[(&str, &[&str])] = &[];
+
+    for (cmd, args) in candidates {
+        if let Ok(mut child) = std::process::Command::new(cmd)
+            .args(*args)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+        {
+            if let Some(mut stdin) = child.stdin.take() {
+                let _ = stdin.write_all(text.as_bytes());
+            }
+            if child.wait().is_ok_and(|s| s.success()) {
+                return Ok(cmd);
+            }
+        }
+    }
+
+    if osc_ok {
+        Ok("OSC 52")
+    } else {
+        anyhow::bail!("no clipboard utility succeeded")
+    }
+}
+
+fn encode_base64(bytes: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for chunk in bytes.chunks(3) {
+        let b0 = chunk[0];
+        let b1 = *chunk.get(1).unwrap_or(&0);
+        let b2 = *chunk.get(2).unwrap_or(&0);
+        out.push(TABLE[(b0 >> 2) as usize] as char);
+        out.push(TABLE[(((b0 & 0b11) << 4) | (b1 >> 4)) as usize] as char);
+        if chunk.len() > 1 {
+            out.push(TABLE[(((b1 & 0b1111) << 2) | (b2 >> 6)) as usize] as char);
+        } else {
+            out.push('=');
+        }
+        if chunk.len() > 2 {
+            out.push(TABLE[(b2 & 0b11_1111) as usize] as char);
+        } else {
+            out.push('=');
+        }
+    }
+    out
 }
 
 #[cfg(test)]
@@ -573,6 +1265,16 @@ mod tests {
         )
     }
 
+    fn test_state() -> TuiState {
+        TuiState {
+            workspace: WorkspaceConfig::default(),
+            presets: crate::config::builtin_presets(),
+            sessions_dir: None,
+            shell: None,
+            pending_attachments: Vec::new(),
+        }
+    }
+
     #[tokio::test]
     async fn idle_escape_exits_without_starting_an_agent_turn() {
         let (agent, session) = idle_agent();
@@ -581,6 +1283,7 @@ mod tests {
             KeyCode::Esc,
             KeyModifiers::NONE,
         )))]);
+        let mut state = test_state();
         let app = drive(
             &mut terminal,
             &mut Box::pin(input),
@@ -588,8 +1291,7 @@ mod tests {
             session.clone(),
             no_approvals(),
             "local".into(),
-            "pwsh".into(),
-            None,
+            &mut state,
         )
         .await
         .unwrap();
@@ -602,6 +1304,7 @@ mod tests {
         let (agent, session) = idle_agent();
         let mut terminal = Terminal::new(TestBackend::new(60, 14)).unwrap();
         let input = stream::iter([Err(io::Error::other("input unavailable"))]);
+        let mut state = test_state();
         let error = drive(
             &mut terminal,
             &mut Box::pin(input),
@@ -609,8 +1312,7 @@ mod tests {
             session,
             no_approvals(),
             "local".into(),
-            "pwsh".into(),
-            None,
+            &mut state,
         )
         .await
         .err()
@@ -738,23 +1440,38 @@ mod tests {
         mpsc::UnboundedSender<io::Result<Event>>,
         JoinHandle<Result<App>>,
     ) {
+        spawn_driver_with_state(agent, session, approvals, test_state())
+    }
+
+    fn spawn_driver_with_state(
+        agent: Arc<Agent>,
+        session: Arc<Mutex<Session>>,
+        approvals: mpsc::UnboundedReceiver<ApprovalRequest>,
+        mut state: TuiState,
+    ) -> (
+        mpsc::UnboundedSender<io::Result<Event>>,
+        JoinHandle<Result<App>>,
+    ) {
         let (sender, receiver) = mpsc::unbounded_channel();
         let input = stream::unfold(receiver, |mut receiver| async move {
             receiver.recv().await.map(|event| (event, receiver))
         });
         let driver = tokio::spawn(async move {
             let mut terminal = Terminal::new(TestBackend::new(60, 14)).unwrap();
-            drive(
+            let app = drive(
                 &mut terminal,
                 &mut Box::pin(input),
                 agent,
                 session,
                 approvals,
                 "local".into(),
-                "pwsh".into(),
-                None,
+                &mut state,
             )
-            .await
+            .await;
+            if let Some(sh) = state.shell {
+                sh.shutdown().await;
+            }
+            app
         });
         (sender, driver)
     }
@@ -924,5 +1641,61 @@ mod tests {
             .entries
             .iter()
             .any(|e| e.text.contains("Compacted context")));
+    }
+
+    #[tokio::test]
+    async fn chat_and_writing_commands_retry_edit_undo_attach_export_and_presets() {
+        let temp = crate::test_support::TempWorkspace::new();
+        fs::write(temp.0.join("notes.txt"), "reference text").unwrap();
+
+        let provider = Arc::new(crate::test_support::ScriptedProvider::new(vec![
+            crate::test_support::response(vec![
+                CompletionDelta::AssistantText("draft 1".into()),
+                CompletionDelta::Finished(FinishReason::Stop),
+            ]),
+            crate::test_support::response(vec![
+                CompletionDelta::AssistantText("draft 2".into()),
+                CompletionDelta::Finished(FinishReason::Stop),
+            ]),
+        ]));
+        let agent = Arc::new(Agent::new(provider.clone(), "local", 4));
+        let session = Arc::new(Mutex::new(Session::new("initial", ToolRegistry::default())));
+        let mut state = test_state();
+        state.workspace.root = temp.0.clone();
+
+        let (sender, driver) =
+            spawn_driver_with_state(agent, session.clone(), no_approvals(), state);
+
+        submit(&sender, "/preset writing");
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        submit(&sender, "/attach notes.txt");
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        submit(&sender, "write intro");
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        submit(&sender, "/retry");
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        submit(&sender, "/export out.md");
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        submit(&sender, "/edit");
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        send_key(&sender, KeyCode::Esc);
+
+        let app = tokio::time::timeout(Duration::from_secs(3), driver)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_eq!(app.mode, AgentMode::Chat);
+        assert_eq!(app.input_text(), "write intro");
+        assert!(session.lock().await.history.len() == 1);
+        let exported = fs::read_to_string(temp.0.join("out.md")).unwrap();
+        assert!(exported.contains("draft 2"));
+
+        let requests = provider.requests.lock().unwrap();
+        assert_eq!(requests.len(), 2);
+        assert!(matches!(
+            &requests[0].messages[1],
+            Message::User { content } if content.contains("reference text") && content.contains("write intro")
+        ));
     }
 }

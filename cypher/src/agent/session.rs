@@ -10,6 +10,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use anyhow::{anyhow, bail, Context, Result};
 use serde::{Deserialize, Serialize};
 
+use crate::config::AgentMode;
 use crate::llm::Message;
 use crate::tools::ToolRegistry;
 
@@ -30,9 +31,20 @@ enum LogRecord {
         workspace: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         model: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        mode: Option<AgentMode>,
     },
     Message {
         message: Message,
+    },
+    Mode {
+        mode: AgentMode,
+    },
+    SystemPrompt {
+        content: String,
+    },
+    Rewind {
+        keep: usize,
     },
 }
 
@@ -43,6 +55,7 @@ pub struct SessionSummary {
     pub created_at: u64,
     pub workspace: Option<String>,
     pub model: Option<String>,
+    pub mode: Option<AgentMode>,
     pub message_count: usize,
     pub preview: String,
 }
@@ -53,11 +66,13 @@ struct SessionPersistence {
     path: Option<PathBuf>,
     workspace: Option<PathBuf>,
     model: Option<String>,
+    mode: AgentMode,
 }
 
 pub struct Session {
     pub history: Vec<Message>,
     pub tools: ToolRegistry,
+    mode: AgentMode,
     approved_patterns: HashSet<String>,
     last_usage: Option<(usize, usize)>,
     persistence: Option<SessionPersistence>,
@@ -76,9 +91,117 @@ impl Session {
         Self {
             history,
             tools,
+            mode: AgentMode::Agent,
             approved_patterns: HashSet::new(),
             last_usage: None,
             persistence: None,
+        }
+    }
+
+    pub fn with_mode(mut self, mode: AgentMode) -> Self {
+        self.mode = mode;
+        if let Some(persistence) = &mut self.persistence {
+            persistence.mode = mode;
+        }
+        self
+    }
+
+    pub fn mode(&self) -> AgentMode {
+        self.mode
+    }
+
+    pub fn set_mode(&mut self, mode: AgentMode) {
+        if self.mode == mode {
+            return;
+        }
+        self.mode = mode;
+        if let Some(persistence) = &mut self.persistence {
+            persistence.mode = mode;
+            if let Some(path) = &persistence.path {
+                if let Ok(mut file) = open_append_private(path) {
+                    let _ = write_record(&mut file, &LogRecord::Mode { mode });
+                }
+            }
+        }
+    }
+
+    pub fn system_prompt(&self) -> Option<&str> {
+        match self.history.first() {
+            Some(Message::System { content }) => Some(content.as_str()),
+            _ => None,
+        }
+    }
+
+    pub fn set_system_prompt(&mut self, prompt: impl Into<String>) {
+        let prompt = prompt.into();
+        if prompt.is_empty() {
+            if matches!(self.history.first(), Some(Message::System { .. })) {
+                self.history.remove(0);
+            }
+        } else if let Some(Message::System { content }) = self.history.first_mut() {
+            *content = prompt.clone();
+        } else {
+            self.history.insert(
+                0,
+                Message::System {
+                    content: prompt.clone(),
+                },
+            );
+        }
+        self.last_usage = None;
+        if let Some(persistence) = &self.persistence {
+            if let Some(path) = &persistence.path {
+                if let Ok(mut file) = open_append_private(path) {
+                    let _ = write_record(&mut file, &LogRecord::SystemPrompt { content: prompt });
+                }
+            }
+        }
+    }
+
+    /// Drops the trailing assistant/tool steps back to the most recent user message
+    /// (keeping that user message) and returns its text so a turn can be retried.
+    pub fn prepare_retry(&mut self) -> Option<String> {
+        let last_user_idx = self
+            .history
+            .iter()
+            .rposition(|m| matches!(m, Message::User { .. }))?;
+        if last_user_idx + 1 >= self.history.len() {
+            return None;
+        }
+        let prompt = match &self.history[last_user_idx] {
+            Message::User { content } => content.clone(),
+            _ => return None,
+        };
+        self.history.truncate(last_user_idx + 1);
+        self.last_usage = None;
+        self.record_rewind(self.history.len());
+        Some(prompt)
+    }
+
+    /// Removes the most recent user turn (that user message and everything after it)
+    /// and returns its text (useful for `/edit` or `/undo`).
+    pub fn rewind_last_user_turn(&mut self) -> Option<String> {
+        let last_user_idx = self
+            .history
+            .iter()
+            .rposition(|m| matches!(m, Message::User { .. }))?;
+        let prompt = match &self.history[last_user_idx] {
+            Message::User { content } => content.clone(),
+            _ => return None,
+        };
+        self.history.truncate(last_user_idx);
+        self.last_usage = None;
+        self.record_rewind(self.history.len());
+        Some(prompt)
+    }
+
+    fn record_rewind(&self, keep: usize) {
+        if let Some(persistence) = &self.persistence {
+            if let Some(path) = &persistence.path {
+                if let Ok(mut file) = open_append_private(path) {
+                    let _ = write_record(&mut file, &LogRecord::Rewind { keep });
+                }
+            }
         }
     }
 
@@ -94,6 +217,7 @@ impl Session {
             path: None,
             workspace,
             model,
+            mode: self.mode,
         });
         self
     }
@@ -110,6 +234,7 @@ impl Session {
         let mut history = Vec::new();
         let mut workspace = None;
         let mut model = None;
+        let mut mode = AgentMode::Agent;
 
         for (index, line) in reader.lines().enumerate() {
             let line = line.with_context(|| format!("cannot read session line {}", index + 1))?;
@@ -122,6 +247,7 @@ impl Session {
                     LogRecord::Meta {
                         workspace: ws,
                         model: m,
+                        mode: md,
                         ..
                     } => {
                         if workspace.is_none() {
@@ -130,8 +256,28 @@ impl Session {
                         if model.is_none() {
                             model = m;
                         }
+                        if let Some(md) = md {
+                            mode = md;
+                        }
                     }
                     LogRecord::Message { message } => history.push(message),
+                    LogRecord::Mode { mode: md } => mode = md,
+                    LogRecord::SystemPrompt { content } => {
+                        if content.is_empty() {
+                            if matches!(history.first(), Some(Message::System { .. })) {
+                                history.remove(0);
+                            }
+                        } else if let Some(Message::System { content: existing }) =
+                            history.first_mut()
+                        {
+                            *existing = content;
+                        } else {
+                            history.insert(0, Message::System { content });
+                        }
+                    }
+                    LogRecord::Rewind { keep } => {
+                        history.truncate(keep.min(history.len()));
+                    }
                 }
             } else {
                 let message: Message = serde_json::from_str(trimmed).with_context(|| {
@@ -161,6 +307,7 @@ impl Session {
         Ok(Self {
             history,
             tools,
+            mode,
             approved_patterns: HashSet::new(),
             last_usage: None,
             persistence: Some(SessionPersistence {
@@ -168,6 +315,7 @@ impl Session {
                 path: Some(path.to_path_buf()),
                 workspace,
                 model,
+                mode,
             }),
         })
     }
@@ -193,6 +341,7 @@ impl Session {
                 &persistence.dir,
                 persistence.workspace.as_deref(),
                 persistence.model.as_deref(),
+                persistence.mode,
             ) else {
                 return;
             };
@@ -438,6 +587,7 @@ fn summarize_session(path: &Path) -> Result<SessionSummary> {
         .map_or(0, |d| d.as_secs());
     let mut workspace = None;
     let mut model = None;
+    let mut mode = None;
     let mut message_count = 0usize;
     let mut preview = String::new();
 
@@ -454,6 +604,7 @@ fn summarize_session(path: &Path) -> Result<SessionSummary> {
                     created_at: ts,
                     workspace: ws,
                     model: m,
+                    mode: md,
                 } => {
                     id = meta_id;
                     if ts > 0 {
@@ -461,6 +612,9 @@ fn summarize_session(path: &Path) -> Result<SessionSummary> {
                     }
                     workspace = ws;
                     model = m;
+                    if md.is_some() {
+                        mode = md;
+                    }
                 }
                 LogRecord::Message { message } => {
                     message_count += 1;
@@ -469,6 +623,11 @@ fn summarize_session(path: &Path) -> Result<SessionSummary> {
                             preview = preview_text(&content);
                         }
                     }
+                }
+                LogRecord::Mode { mode: md } => mode = Some(md),
+                LogRecord::SystemPrompt { .. } => {}
+                LogRecord::Rewind { keep } => {
+                    message_count = message_count.min(keep);
                 }
             }
         } else if let Ok(message) = serde_json::from_str::<Message>(trimmed) {
@@ -487,6 +646,7 @@ fn summarize_session(path: &Path) -> Result<SessionSummary> {
         created_at,
         workspace,
         model,
+        mode,
         message_count,
         preview,
     })
@@ -507,6 +667,7 @@ fn create_session_file(
     dir: &Path,
     workspace: Option<&Path>,
     model: Option<&str>,
+    mode: AgentMode,
 ) -> Result<(PathBuf, File)> {
     ensure_private_dir(dir)?;
     let now = SystemTime::now()
@@ -531,6 +692,7 @@ fn create_session_file(
                     created_at: now,
                     workspace: workspace.map(|p| p.display().to_string()),
                     model: model.map(str::to_owned),
+                    mode: Some(mode),
                 };
                 write_record(&mut file, &meta)?;
                 return Ok((path, file));

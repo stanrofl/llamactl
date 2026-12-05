@@ -116,8 +116,11 @@ llamactl stop
 # List tracked background servers
 llamactl list
 
-# Launch the cypher coding agent (reuses a running server on --port or starts agentic)
+# Launch cypher (reuses a running server on --port or starts agentic; writing/rp/va launch in chat mode)
 llamactl cypher
+
+# Launch cypher with a writing profile (automatically uses --mode chat)
+llamactl cypher writing
 
 # Launch cypher with a custom port, ephemeral server, and pass-through cypher args
 llamactl cypher --port 8889 --ephemeral -- --sandbox read-only "Fix failing unit tests"

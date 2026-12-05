@@ -1,4 +1,5 @@
 use std::borrow::Cow;
+use std::collections::BTreeMap;
 use std::env;
 use std::ffi::OsString;
 use std::fs;
@@ -6,6 +7,42 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
+
+pub const DEFAULT_AGENT_SYSTEM_PROMPT: &str = "You are a coding assistant.";
+pub const DEFAULT_CHAT_SYSTEM_PROMPT: &str =
+    "You are a helpful writing and conversation assistant.";
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum AgentMode {
+    #[default]
+    Agent,
+    Chat,
+}
+
+impl AgentMode {
+    pub fn parse(value: &str) -> Result<Self> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "agent" | "coding" => Ok(Self::Agent),
+            "chat" | "writing" => Ok(Self::Chat),
+            other => bail!("invalid mode '{other}'; expected agent or chat"),
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Agent => "agent",
+            Self::Chat => "chat",
+        }
+    }
+
+    pub fn default_system_prompt(self) -> &'static str {
+        match self {
+            Self::Agent => DEFAULT_AGENT_SYSTEM_PROMPT,
+            Self::Chat => DEFAULT_CHAT_SYSTEM_PROMPT,
+        }
+    }
+}
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "kebab-case")]
@@ -43,6 +80,14 @@ pub struct Config {
     pub llm: LlmConfig,
     pub agent: AgentConfig,
     pub workspace: WorkspaceConfig,
+    pub presets: BTreeMap<String, PresetConfig>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct PresetConfig {
+    pub mode: Option<AgentMode>,
+    pub system_prompt: String,
 }
 
 #[derive(Clone, Deserialize)]
@@ -70,6 +115,7 @@ impl Default for LlmConfig {
 #[derive(Clone, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct AgentConfig {
+    pub mode: AgentMode,
     pub system_prompt: String,
     pub max_iterations: usize,
     pub max_history_bytes: usize,
@@ -79,10 +125,43 @@ pub struct AgentConfig {
 impl Default for AgentConfig {
     fn default() -> Self {
         Self {
-            system_prompt: "You are a coding assistant.".to_owned(),
+            mode: AgentMode::Agent,
+            system_prompt: DEFAULT_AGENT_SYSTEM_PROMPT.to_owned(),
             max_iterations: 100,
             max_history_bytes: 96 * 1024,
             confirm_commands: false,
+        }
+    }
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct RawConfig {
+    llm: LlmConfig,
+    agent: RawAgentConfig,
+    workspace: WorkspaceConfig,
+    presets: BTreeMap<String, PresetConfig>,
+}
+
+#[derive(Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct RawAgentConfig {
+    mode: Option<AgentMode>,
+    system_prompt: Option<String>,
+    max_iterations: usize,
+    max_history_bytes: usize,
+    confirm_commands: bool,
+}
+
+impl Default for RawAgentConfig {
+    fn default() -> Self {
+        let defaults = AgentConfig::default();
+        Self {
+            mode: None,
+            system_prompt: None,
+            max_iterations: defaults.max_iterations,
+            max_history_bytes: defaults.max_history_bytes,
+            confirm_commands: defaults.confirm_commands,
         }
     }
 }
@@ -115,11 +194,39 @@ pub struct Overrides {
     pub model: Option<String>,
     pub context_window: Option<usize>,
     pub root: Option<PathBuf>,
+    pub mode: Option<AgentMode>,
+    pub preset: Option<String>,
     pub system_prompt: Option<String>,
     pub max_iterations: Option<usize>,
     pub command_timeout: Option<u64>,
     pub confirm_commands: bool,
     pub sandbox_mode: Option<SandboxMode>,
+}
+
+pub fn builtin_presets() -> BTreeMap<String, PresetConfig> {
+    BTreeMap::from([
+        (
+            "coding".to_owned(),
+            PresetConfig {
+                mode: Some(AgentMode::Agent),
+                system_prompt: DEFAULT_AGENT_SYSTEM_PROMPT.to_owned(),
+            },
+        ),
+        (
+            "writing".to_owned(),
+            PresetConfig {
+                mode: Some(AgentMode::Chat),
+                system_prompt: "You are an insightful creative writing partner and editor. Focus on voice, pacing, clarity, and vivid prose.".to_owned(),
+            },
+        ),
+        (
+            "concise".to_owned(),
+            PresetConfig {
+                mode: Some(AgentMode::Chat),
+                system_prompt: "You are a clear, concise assistant. Give direct answers without unnecessary filler.".to_owned(),
+            },
+        ),
+    ])
 }
 
 impl Config {
@@ -141,16 +248,65 @@ impl Config {
         Self::parse_with_env(&contents, overrides, |name| env::var(name).ok())
     }
 
+    pub fn resolve_preset(&self, name: &str) -> Option<&PresetConfig> {
+        self.presets.get(name)
+    }
+
     fn parse_with_env(
         contents: &str,
         overrides: Overrides,
         env_value: impl Fn(&str) -> Option<String>,
     ) -> Result<Self> {
         let contents = normalize_blank_api_key(contents);
-        let mut config: Self = if contents.is_empty() {
-            Self::default()
+        let raw: RawConfig = if contents.is_empty() {
+            RawConfig::default()
         } else {
             toml::from_str(contents.as_ref()).context("invalid TOML configuration")?
+        };
+
+        let mut presets = builtin_presets();
+        for (name, preset) in raw.presets {
+            presets.insert(name, preset);
+        }
+
+        let selected_preset = match overrides.preset.as_deref() {
+            Some(name) => {
+                let preset = presets
+                    .get(name)
+                    .ok_or_else(|| anyhow::anyhow!("unknown preset '{name}'"))?;
+                Some(preset.clone())
+            }
+            None => None,
+        };
+
+        let mut mode = raw.agent.mode.unwrap_or(AgentMode::Agent);
+        if let Some(preset_mode) = selected_preset.as_ref().and_then(|p| p.mode) {
+            mode = preset_mode;
+        }
+        if let Some(env_mode) = env_value("CYPHER_MODE") {
+            mode = AgentMode::parse(&env_mode)?;
+        }
+        if let Some(cli_mode) = overrides.mode {
+            mode = cli_mode;
+        }
+
+        let system_prompt = overrides
+            .system_prompt
+            .or_else(|| selected_preset.map(|p| p.system_prompt))
+            .or(raw.agent.system_prompt)
+            .unwrap_or_else(|| mode.default_system_prompt().to_owned());
+
+        let mut config = Self {
+            llm: raw.llm,
+            agent: AgentConfig {
+                mode,
+                system_prompt,
+                max_iterations: raw.agent.max_iterations,
+                max_history_bytes: raw.agent.max_history_bytes,
+                confirm_commands: raw.agent.confirm_commands,
+            },
+            workspace: raw.workspace,
+            presets,
         };
 
         if let Some(base_url) = env_value("CYPHER_BASE_URL") {
@@ -186,9 +342,6 @@ impl Config {
         }
         if let Some(root) = overrides.root {
             config.workspace.root = root;
-        }
-        if let Some(system_prompt) = overrides.system_prompt {
-            config.agent.system_prompt = system_prompt;
         }
         if let Some(max_iterations) = overrides.max_iterations {
             config.agent.max_iterations = max_iterations;
@@ -417,5 +570,45 @@ mod tests {
             result.is_err(),
             "misspelled limits must not silently use defaults"
         );
+    }
+
+    #[test]
+    fn mode_and_presets_follow_precedence_and_defaults() {
+        use super::{AgentMode, DEFAULT_CHAT_SYSTEM_PROMPT};
+
+        let cfg = Config::parse_with_env(
+            "[llm]\nmodel = 'local'\n",
+            Overrides {
+                mode: Some(AgentMode::Chat),
+                ..Overrides::default()
+            },
+            |_| None,
+        )
+        .unwrap();
+        assert_eq!(cfg.agent.mode, AgentMode::Chat);
+        assert_eq!(cfg.agent.system_prompt, DEFAULT_CHAT_SYSTEM_PROMPT);
+
+        let toml = "[llm]\nmodel = 'local'\n[presets.prose]\nmode = 'chat'\nsystem_prompt = 'Write vividly.'\n";
+        let cfg = Config::parse_with_env(
+            toml,
+            Overrides {
+                preset: Some("prose".into()),
+                ..Overrides::default()
+            },
+            |name| (name == "CYPHER_MODE").then(|| "agent".into()),
+        )
+        .unwrap();
+        assert_eq!(cfg.agent.mode, AgentMode::Agent);
+        assert_eq!(cfg.agent.system_prompt, "Write vividly.");
+
+        let cfg_err = Config::parse_with_env(
+            toml,
+            Overrides {
+                preset: Some("missing".into()),
+                ..Overrides::default()
+            },
+            |_| None,
+        );
+        assert!(cfg_err.is_err());
     }
 }

@@ -320,6 +320,7 @@ async fn run_with(args: Args) -> Result<u8> {
         )?;
         if let Some(mode) = explicit_mode {
             loaded.set_mode(mode);
+            loaded.sync_default_system_prompt(mode);
         }
         loaded
     } else {

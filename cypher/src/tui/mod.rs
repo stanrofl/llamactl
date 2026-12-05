@@ -33,10 +33,7 @@ use crate::agent::events::{AgentError, AgentEvent};
 use crate::agent::runtime::{Agent, ApprovalDecision, ApprovalPrompt, Approver, TurnOutcome};
 use crate::agent::session::{list_sessions, resolve_session_path, Session};
 use crate::cli::registered_tools;
-use crate::config::{
-    AgentMode, PresetConfig, SandboxMode, WorkspaceConfig, DEFAULT_AGENT_SYSTEM_PROMPT,
-    DEFAULT_CHAT_SYSTEM_PROMPT,
-};
+use crate::config::{AgentMode, PresetConfig, SandboxMode, WorkspaceConfig};
 use crate::llm::Message;
 use crate::tools::shell::Shell;
 use crate::tools::{Tool, ToolRegistry};
@@ -486,14 +483,14 @@ async fn submit(
                     match AgentMode::parse(arg) {
                         Ok(mode) => match switch_mode(app, session, state, mode).await {
                             Ok(prompt_updated) => {
-                                let note = if prompt_updated {
-                                    ""
+                                let detail = if prompt_updated {
+                                    format!(" (system prompt: {})", mode.default_system_prompt())
                                 } else {
-                                    " (kept custom system prompt)"
+                                    " (kept custom system prompt)".to_owned()
                                 };
                                 app.push(
                                     EntryKind::Status,
-                                    format!("Switched to {} mode{note}", mode.as_str()),
+                                    format!("Switched to {} mode{detail}", mode.as_str()),
                                 );
                             }
                             Err(err) => {
@@ -906,7 +903,7 @@ async fn switch_mode(
             }
             let mut locked = session.lock().await;
             locked.set_mode(AgentMode::Agent);
-            let updated = maybe_update_default_system_prompt(&mut locked, mode);
+            let updated = locked.sync_default_system_prompt(mode);
             if state.shell.as_ref().is_some() {
                 // Re-register with the active shell so all tools share the same instance.
                 let ws = Workspace::new(&state.workspace.root)?;
@@ -938,7 +935,7 @@ async fn switch_mode(
         AgentMode::Chat => {
             let mut locked = session.lock().await;
             locked.set_mode(AgentMode::Chat);
-            let updated = maybe_update_default_system_prompt(&mut locked, mode);
+            let updated = locked.sync_default_system_prompt(mode);
             locked.tools = ToolRegistry::default();
             app.current_tokens = locked.current_tokens();
             updated
@@ -946,19 +943,6 @@ async fn switch_mode(
     };
     app.mode = mode;
     Ok(prompt_updated)
-}
-
-fn maybe_update_default_system_prompt(session: &mut Session, mode: AgentMode) -> bool {
-    let current = session.system_prompt().unwrap_or("");
-    if current.is_empty()
-        || current == DEFAULT_AGENT_SYSTEM_PROMPT
-        || current == DEFAULT_CHAT_SYSTEM_PROMPT
-    {
-        session.set_system_prompt(mode.default_system_prompt());
-        true
-    } else {
-        false
-    }
 }
 
 fn read_workspace_attachment(root: &Path, raw: &str) -> Result<(String, String)> {
@@ -1729,6 +1713,8 @@ mod tests {
 
     #[tokio::test]
     async fn switching_mode_updates_default_system_prompt_but_preserves_custom_prompt() {
+        use crate::config::{DEFAULT_AGENT_SYSTEM_PROMPT, DEFAULT_CHAT_SYSTEM_PROMPT};
+
         let (agent, _) = idle_agent();
         let session = Arc::new(Mutex::new(Session::new(
             DEFAULT_AGENT_SYSTEM_PROMPT,
@@ -1743,6 +1729,8 @@ mod tests {
             Some(DEFAULT_CHAT_SYSTEM_PROMPT)
         );
 
+        submit(&sender, "/preset writing");
+        tokio::time::sleep(Duration::from_millis(80)).await;
         submit(&sender, "/mode agent");
         tokio::time::sleep(Duration::from_millis(80)).await;
         assert_eq!(

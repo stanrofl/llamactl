@@ -10,7 +10,9 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use anyhow::{anyhow, bail, Context, Result};
 use serde::{Deserialize, Serialize};
 
-use crate::config::AgentMode;
+use crate::config::{
+    builtin_presets, AgentMode, DEFAULT_AGENT_SYSTEM_PROMPT, DEFAULT_CHAT_SYSTEM_PROMPT,
+};
 use crate::llm::Message;
 use crate::tools::ToolRegistry;
 
@@ -155,6 +157,24 @@ impl Session {
                     let _ = write_record(&mut file, &LogRecord::SystemPrompt { content: prompt });
                 }
             }
+        }
+    }
+
+    /// Updates the system prompt to `mode`'s default if the current prompt is empty or
+    /// still one of the built-in default/preset prompts.
+    pub fn sync_default_system_prompt(&mut self, mode: AgentMode) -> bool {
+        let current = self.system_prompt().unwrap_or("");
+        let is_builtin = current.is_empty()
+            || current == DEFAULT_AGENT_SYSTEM_PROMPT
+            || current == DEFAULT_CHAT_SYSTEM_PROMPT
+            || builtin_presets()
+                .values()
+                .any(|preset| preset.system_prompt == current);
+        if is_builtin {
+            self.set_system_prompt(mode.default_system_prompt());
+            true
+        } else {
+            false
         }
     }
 

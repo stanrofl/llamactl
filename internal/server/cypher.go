@@ -1,0 +1,221 @@
+package server
+
+import (
+	"errors"
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"runtime"
+	"strconv"
+	"strings"
+
+	"llamactl/internal/server/instance"
+	"llamactl/internal/terminal"
+)
+
+// CypherParams configures launching the cypher harness against a local model server.
+type CypherParams struct {
+	Server    CLIParams
+	Ephemeral bool
+	Args      []string
+}
+
+// CypherExitError preserves the exit code returned by the cypher child process.
+type CypherExitError struct {
+	Code int
+	Err  error
+}
+
+func (e *CypherExitError) Error() string {
+	if e.Err != nil {
+		return e.Err.Error()
+	}
+	return fmt.Sprintf("cypher exited with code %d", e.Code)
+}
+
+func (e *CypherExitError) Unwrap() error {
+	return e.Err
+}
+
+type cypherRunnerDeps struct {
+	findBinary    func() (string, error)
+	listInstances func() ([]InstanceInfo, error)
+	checkPort     func(int) error
+	lookupModel   func(int) string
+	startServer   func(CLIParams) error
+	stopServer    func(int) error
+	execCypher    func(binary string, args []string) error
+}
+
+// RunCypher ensures a model server is available on the configured port and launches cypher.
+func RunCypher(params CypherParams) error {
+	return runCypherWithDeps(params, cypherRunnerDeps{
+		findBinary:    findCypherBinary,
+		listInstances: List,
+		checkPort:     CheckPortAvailable,
+		lookupModel:   instance.LookupModelName,
+		startServer:   Run,
+		stopServer:    Stop,
+		execCypher:    execCypherProcess,
+	})
+}
+
+func runCypherWithDeps(params CypherParams, deps cypherRunnerDeps) error {
+	binary, err := deps.findBinary()
+	if err != nil {
+		return err
+	}
+
+	port := params.Server.Port
+	startedByUs := false
+	fallbackModel := resolvedServerModel(params.Server)
+
+	instances, listErr := deps.listInstances()
+	reused := false
+	if listErr == nil {
+		for _, inst := range instances {
+			if inst.Port == port && inst.Status == "running" {
+				reused = true
+				if strings.TrimSpace(inst.Model) != "" {
+					fallbackModel = strings.TrimSpace(inst.Model)
+				}
+				fmt.Printf("%sReusing running %s server on port %d (PID %d).%s\n", terminal.ColorCyan, inst.Engine, port, inst.PID, terminal.ColorReset)
+				break
+			}
+		}
+	}
+
+	if !reused {
+		if portErr := deps.checkPort(port); portErr != nil {
+			if detected := strings.TrimSpace(deps.lookupModel(port)); detected != "" {
+				reused = true
+				fallbackModel = detected
+				fmt.Printf("%sReusing OpenAI-compatible server already listening on port %d.%s\n", terminal.ColorCyan, port, terminal.ColorReset)
+			} else {
+				return portErr
+			}
+		}
+	}
+
+	if !reused {
+		serverParams := params.Server
+		serverParams.Verbose = false
+		if err := deps.startServer(serverParams); err != nil {
+			return err
+		}
+		startedByUs = true
+	}
+
+	cypherArgs := buildCypherArgs(params, deps.lookupModel(port), fallbackModel)
+	runErr := deps.execCypher(binary, cypherArgs)
+
+	if params.Ephemeral && startedByUs {
+		if stopErr := deps.stopServer(port); stopErr != nil {
+			var exitErr *CypherExitError
+			if errors.As(runErr, &exitErr) {
+				fmt.Fprintf(os.Stderr, "Warning: failed to stop ephemeral server on port %d: %v\n", port, stopErr)
+				return runErr
+			}
+			return errors.Join(runErr, fmt.Errorf("stop ephemeral server on port %d: %w", port, stopErr))
+		}
+	}
+
+	return runErr
+}
+
+func resolvedServerModel(server CLIParams) string {
+	if model := strings.TrimSpace(server.Model); model != "" {
+		return model
+	}
+	if cfg, ok := modelConfigs[server.Type]; ok {
+		return cfg.Model
+	}
+	return ""
+}
+
+func resolvedServerContextSize(server CLIParams) int {
+	if server.ContextSize != nil && *server.ContextSize > 0 {
+		return *server.ContextSize
+	}
+	if strings.TrimSpace(server.Model) == "" {
+		if cfg, ok := modelConfigs[server.Type]; ok {
+			return cfg.ContextSize
+		}
+	}
+	return 0
+}
+
+func buildCypherArgs(params CypherParams, probedModel, fallbackModel string) []string {
+	baseURL := fmt.Sprintf("http://localhost:%d/v1", params.Server.Port)
+	args := []string{"--base-url", baseURL}
+
+	model := strings.TrimSpace(probedModel)
+	if model == "" {
+		model = strings.TrimSpace(fallbackModel)
+	}
+	if model != "" {
+		args = append(args, "--model", model)
+	}
+
+	if ctxSize := resolvedServerContextSize(params.Server); ctxSize > 0 {
+		args = append(args, "--context-window", strconv.Itoa(ctxSize))
+	}
+
+	return append(args, params.Args...)
+}
+
+func cypherBinaryName() string {
+	if runtime.GOOS == "windows" {
+		return "cypher.exe"
+	}
+	return "cypher"
+}
+
+func findCypherBinary() (string, error) {
+	name := cypherBinaryName()
+	if exe, err := os.Executable(); err == nil {
+		sibling := filepath.Join(filepath.Dir(exe), name)
+		if isExecutableFile(sibling) {
+			return sibling, nil
+		}
+	}
+	if path, err := exec.LookPath(name); err == nil {
+		return path, nil
+	}
+	localRelease := filepath.Join("cypher", "target", "release", name)
+	if isExecutableFile(localRelease) {
+		if abs, err := filepath.Abs(localRelease); err == nil {
+			return abs, nil
+		}
+		return localRelease, nil
+	}
+	return "", errors.New("cypher binary not found; build it with './build.sh --with-cypher' (or 'cargo install --path cypher')")
+}
+
+func isExecutableFile(path string) bool {
+	info, err := os.Stat(path)
+	if err != nil || !info.Mode().IsRegular() {
+		return false
+	}
+	if runtime.GOOS != "windows" && info.Mode().Perm()&0111 == 0 {
+		return false
+	}
+	return true
+}
+
+func execCypherProcess(binary string, args []string) error {
+	cmd := exec.Command(binary, args...)
+	cmd.Stdin = os.Stdin
+	cmd.Stdout = os.Stdout
+	cmd.Stderr = os.Stderr
+
+	if err := cmd.Run(); err != nil {
+		var exitErr *exec.ExitError
+		if errors.As(err, &exitErr) {
+			return &CypherExitError{Code: exitErr.ExitCode(), Err: err}
+		}
+		return fmt.Errorf("failed to start cypher: %w", err)
+	}
+	return nil
+}

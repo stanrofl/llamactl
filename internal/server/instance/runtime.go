@@ -43,9 +43,18 @@ func clientURL(port int) string {
 	return fmt.Sprintf("http://localhost:%d", port)
 }
 
+// LookupModelName queries the server's /v1/models endpoint and returns the first model ID.
+func LookupModelName(port int) string {
+	return lookupModelNameAt(clientURL(port))
+}
+
 func lookupModelName(port int) string {
+	return LookupModelName(port)
+}
+
+func lookupModelNameAt(baseURL string) string {
 	client := &http.Client{Timeout: modelLookupTimeout}
-	response, err := client.Get(clientURL(port) + "/v1/models")
+	response, err := client.Get(baseURL + "/v1/models")
 	if err != nil {
 		return ""
 	}

@@ -20,6 +20,8 @@ A CLI tool for installing, updating, and running [llama.cpp](https://github.com/
 ./build.sh
 # Or build for release to $HOME/bin:
 ./build.sh --release
+# Include the optional cypher coding agent (requires Rust/Cargo):
+./build.sh --release --with-cypher
 ```
 
 **Windows (PowerShell):**
@@ -28,6 +30,8 @@ A CLI tool for installing, updating, and running [llama.cpp](https://github.com/
 .\build.ps1
 # Or build for release to $HOME/bin:
 .\build.ps1 -Release
+# Include the optional cypher coding agent (requires Rust/Cargo):
+.\build.ps1 -Release -WithCypher
 ```
 
 ### 3. Install Inference Engines
@@ -67,6 +71,7 @@ history; a missing or ambiguous number is rejected.
 ```sh
 llamactl <profile> [options]
 llamactl --model <org/model[:quant]> [options]
+llamactl cypher [<profile>] [options] [-- <cypher-args...>]
 llamactl stop [--port <number>]
 llamactl list
 llamactl install [--engine <llama.cpp|splash|all>]
@@ -110,6 +115,12 @@ llamactl stop
 
 # List tracked background servers
 llamactl list
+
+# Launch the cypher coding agent (reuses a running server on --port or starts agentic)
+llamactl cypher
+
+# Launch cypher with a custom port, ephemeral server, and pass-through cypher args
+llamactl cypher --port 8889 --ephemeral -- --sandbox read-only "Fix failing unit tests"
 ```
 
 Options can appear before or after the profile name, and `--flag=value` syntax is supported. A profile name cannot be combined with `--model`.
@@ -168,4 +179,5 @@ start/stop commands; do not mix old and new versions concurrently.
 | `--template <path>` | Path to a custom Jinja chat template file |
 | `--multimodal` | Enable multimodal projection (`mmproj` / vision is disabled by default) |
 | `--disable-reasoning` | Disable model reasoning (`--reasoning off` / `--reasoning-effort none`) |
+| `--ephemeral` | Stop the server when `cypher` exits (only if started by `llamactl cypher`) |
 | `--verbose` | Run in the foreground with console output instead of background mode (background logs: `~/.llamactl/llama-server-<port>.log`) |

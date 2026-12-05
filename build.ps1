@@ -1,10 +1,12 @@
 # Build script for llamactl Go project
 # Usage:
-#   .\build.ps1              - Build binary
-#   .\build.ps1 -Release     - Build binary to $HOME/bin
+#   .\build.ps1                  - Build binary
+#   .\build.ps1 -Release         - Build binary to $HOME/bin
+#   .\build.ps1 -WithCypher      - Also build optional cypher coding agent
 
 param (
-    [switch]$Release
+    [switch]$Release,
+    [switch]$WithCypher
 )
 
 $ErrorActionPreference = "Stop"
@@ -86,3 +88,29 @@ if ($buildExitCode -ne 0) {
 Write-Host ""
 Write-Host "Build successful!" -ForegroundColor Green
 Write-Host "Binary: $OutputPath" -ForegroundColor Cyan
+
+if ($WithCypher) {
+    Write-Host ""
+    Write-Host "Building cypher..." -ForegroundColor Yellow
+    $cargoVersion = cargo --version 2>&1
+    if ($LASTEXITCODE -ne 0) {
+        Write-Host "Error: Cargo is not installed or not in PATH (required for -WithCypher)." -ForegroundColor Red
+        exit 1
+    }
+    Write-Host "Cargo: $cargoVersion" -ForegroundColor Green
+    $cypherManifest = Join-Path $ProjectRoot "cypher\Cargo.toml"
+    cargo build --release --manifest-path $cypherManifest
+    if ($LASTEXITCODE -ne 0) {
+        Write-Host "cypher build failed." -ForegroundColor Red
+        exit 1
+    }
+    $cypherBuilt = Join-Path $ProjectRoot "cypher\target\release\cypher.exe"
+    if ($Release) {
+        $cypherOutput = Join-Path $OutputDir "cypher.exe"
+        Copy-Item -LiteralPath $cypherBuilt -Destination $cypherOutput -Force
+        Write-Host "Cypher binary: $cypherOutput" -ForegroundColor Cyan
+    }
+    else {
+        Write-Host "Cypher binary: $cypherBuilt" -ForegroundColor Cyan
+    }
+}

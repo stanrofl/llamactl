@@ -1,0 +1,339 @@
+use std::fmt::Write as _;
+
+use anyhow::{anyhow, Result};
+use futures_util::StreamExt;
+use tokio_util::sync::CancellationToken;
+
+use super::session::{estimate_tokens, Session};
+use crate::llm::{CompletionDelta, CompletionRequest, LlmProvider, Message};
+
+const COMPACT_SYSTEM_PROMPT: &str = "\
+You are summarizing an earlier portion of an engineering conversation so work can continue seamlessly.
+Produce a concise, accurate handoff summary using exactly these five numbered sections:
+1. Primary Goal
+2. Technical Constraints
+3. Completed Changes & Files Modified
+4. Current State / Failing Tests
+5. Immediate Next Step
+
+Preserve exact file paths, symbol names, command outputs, and error messages that remain relevant. Omit stale chatter.";
+
+const COMPACT_USER_PREFIX: &str = "\
+Summarize the following conversation history into the 5-part handoff format:\n\n";
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CompactionStats {
+    pub before_tokens: usize,
+    pub after_tokens: usize,
+    pub compacted_messages: usize,
+}
+
+pub fn should_compact(current_tokens: usize, context_window: usize) -> bool {
+    if context_window == 0 {
+        return false;
+    }
+    current_tokens.saturating_mul(100) >= context_window.saturating_mul(85)
+}
+
+/// Compacts older turns of `session.history` in memory via `provider`, keeping recent turns
+/// verbatim and leaving any on-disk JSONL log untouched. Returns `Ok(None)` when there are
+/// no older turns to compact.
+pub async fn compact_session(
+    provider: &dyn LlmProvider,
+    model: &str,
+    session: &mut Session,
+    context_window: usize,
+    cancellation: &CancellationToken,
+) -> Result<Option<CompactionStats>> {
+    let before_tokens = session.current_tokens();
+    let preserve_budget = ((before_tokens.min(context_window)) / 5).max(1);
+    let Some((system_end, split_idx)) = partition_history(&session.history, preserve_budget) else {
+        return Ok(None);
+    };
+
+    let older = &session.history[system_end..split_idx];
+    let transcript = format_messages_for_compaction(older);
+    let summary = request_summary(provider, model, &transcript, cancellation).await?;
+    let summary = summary.trim();
+    if summary.is_empty() {
+        return Err(anyhow!("compaction returned an empty summary"));
+    }
+
+    let compacted_messages = split_idx - system_end;
+    let preserved_starts_with_user =
+        matches!(session.history.get(split_idx), Some(Message::User { .. }));
+
+    let mut replacement = vec![Message::User {
+        content: format!("<compacted_history>\n{summary}\n</compacted_history>"),
+    }];
+    if preserved_starts_with_user {
+        replacement.push(Message::Assistant {
+            content: Some("Understood. Continuing from compacted context.".to_owned()),
+            reasoning_content: None,
+            tool_calls: Vec::new(),
+        });
+    }
+
+    session.history.splice(system_end..split_idx, replacement);
+    session.reset_usage();
+    let after_tokens = session.current_tokens();
+
+    Ok(Some(CompactionStats {
+        before_tokens,
+        after_tokens,
+        compacted_messages,
+    }))
+}
+
+/// Finds `(system_end, split_idx)` partitioning `history` into `[system]`, `[older]`, and
+/// `[preserved_recent_turns]` without ever splitting tool-call / tool-result pairs.
+pub(crate) fn partition_history(
+    history: &[Message],
+    preserve_budget: usize,
+) -> Option<(usize, usize)> {
+    let system_end = usize::from(matches!(history.first(), Some(Message::System { .. })));
+    if history.len() <= system_end + 1 {
+        return None;
+    }
+
+    // Prefer splitting at a User turn boundary so complete turns stay intact.
+    let user_boundaries: Vec<usize> = ((system_end + 1)..history.len())
+        .filter(|&i| matches!(history[i], Message::User { .. }))
+        .collect();
+
+    if let Some(&split) = user_boundaries
+        .iter()
+        .find(|&&i| estimate_tokens(&history[i..]) <= preserve_budget)
+    {
+        return Some((system_end, split));
+    }
+
+    // If the most recent turn alone exceeds `preserve_budget`, keep all of it if there are
+    // earlier User turns to compact.
+    if let Some(&last_user) = user_boundaries.last() {
+        return Some((system_end, last_user));
+    }
+
+    // Single-turn fallback: split only right before an Assistant step (which is always after all
+    // prior Tool results, never between an Assistant tool_call and its Tool responses).
+    let assistant_boundaries: Vec<usize> = ((system_end + 2)..history.len())
+        .filter(|&i| matches!(history[i], Message::Assistant { .. }))
+        .collect();
+
+    if let Some(&split) = assistant_boundaries
+        .iter()
+        .find(|&&i| estimate_tokens(&history[i..]) <= preserve_budget)
+        .or_else(|| assistant_boundaries.last())
+    {
+        return Some((system_end, split));
+    }
+
+    None
+}
+
+fn format_messages_for_compaction(messages: &[Message]) -> String {
+    let mut out = String::from(COMPACT_USER_PREFIX);
+    for message in messages {
+        match message {
+            Message::System { content } => {
+                let _ = writeln!(out, "[system]\n{content}\n");
+            }
+            Message::User { content } => {
+                let _ = writeln!(out, "[user]\n{content}\n");
+            }
+            Message::Assistant {
+                content,
+                tool_calls,
+                ..
+            } => {
+                let _ = writeln!(out, "[assistant]");
+                if let Some(text) = content.as_deref().filter(|s| !s.is_empty()) {
+                    let _ = writeln!(out, "{text}");
+                }
+                for call in tool_calls {
+                    let _ = writeln!(
+                        out,
+                        "-> tool_call {}({}): {}",
+                        call.function.name, call.id, call.function.arguments
+                    );
+                }
+                out.push('\n');
+            }
+            Message::Tool {
+                tool_call_id,
+                content,
+            } => {
+                let _ = writeln!(out, "[tool {tool_call_id}]\n{content}\n");
+            }
+        }
+    }
+    out
+}
+
+async fn request_summary(
+    provider: &dyn LlmProvider,
+    model: &str,
+    transcript: &str,
+    cancellation: &CancellationToken,
+) -> Result<String> {
+    let messages = [
+        Message::System {
+            content: COMPACT_SYSTEM_PROMPT.to_owned(),
+        },
+        Message::User {
+            content: transcript.to_owned(),
+        },
+    ];
+    let request = CompletionRequest {
+        model,
+        messages: &messages,
+        tools: &[],
+        stream: true,
+    };
+    let mut stream = tokio::select! {
+        biased;
+        _ = cancellation.cancelled() => return Err(anyhow!("compaction cancelled")),
+        response = provider.stream(request) => response?,
+    };
+    let mut summary = String::new();
+    loop {
+        let delta = tokio::select! {
+            biased;
+            _ = cancellation.cancelled() => return Err(anyhow!("compaction cancelled")),
+            next = stream.next() => next,
+        };
+        let Some(delta) = delta else { break };
+        match delta? {
+            CompletionDelta::AssistantText(text) => summary.push_str(&text),
+            CompletionDelta::Finished(_) => break,
+            CompletionDelta::Reasoning(_)
+            | CompletionDelta::ToolCall { .. }
+            | CompletionDelta::Usage { .. } => {}
+        }
+    }
+    Ok(summary)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+    use std::sync::Arc;
+
+    use tokio_util::sync::CancellationToken;
+
+    use super::{compact_session, partition_history, should_compact};
+    use crate::agent::session::Session;
+    use crate::llm::{CompletionDelta, FinishReason, Message, ToolCall};
+    use crate::test_support::{response, ScriptedProvider, TempWorkspace};
+    use crate::tools::ToolRegistry;
+
+    fn turn_with_tool(user: &str, id: &str, result: &str, reply: &str) -> [Message; 4] {
+        [
+            Message::User {
+                content: user.into(),
+            },
+            Message::Assistant {
+                content: None,
+                reasoning_content: None,
+                tool_calls: vec![ToolCall::new(id.into(), "bash".into(), "{}".into())],
+            },
+            Message::Tool {
+                tool_call_id: id.into(),
+                content: result.into(),
+            },
+            Message::Assistant {
+                content: Some(reply.into()),
+                reasoning_content: None,
+                tool_calls: vec![],
+            },
+        ]
+    }
+
+    #[test]
+    fn threshold_triggers_at_85_percent() {
+        assert!(!should_compact(849, 1000));
+        assert!(should_compact(850, 1000));
+        assert!(should_compact(13_600, 16_000));
+    }
+
+    #[test]
+    fn partition_never_splits_tool_call_and_result_pairs() {
+        let mut history = vec![Message::System {
+            content: "sys".into(),
+        }];
+        history.extend(turn_with_tool("t1", "c1", &"x".repeat(400), "r1"));
+        history.extend(turn_with_tool("t2", "c2", &"y".repeat(400), "r2"));
+        history.extend(turn_with_tool("t3", "c3", &"z".repeat(400), "r3"));
+
+        let (sys_end, split) = partition_history(&history, 200).unwrap();
+        assert_eq!(sys_end, 1);
+        assert!(matches!(history[split], Message::User { .. }));
+        // Verify no orphan Message::Tool at start of preserved slice.
+        assert!(!matches!(history[split], Message::Tool { .. }));
+    }
+
+    #[tokio::test]
+    async fn compaction_replaces_older_history_while_preserving_jsonl_log() {
+        let temp = TempWorkspace::new();
+        let sessions_dir = temp.0.join("sessions");
+        let mut session = Session::new("sys", ToolRegistry::default()).with_persistence(
+            sessions_dir,
+            Some(temp.0.clone()),
+            Some("local".into()),
+        );
+        for (i, msg) in turn_with_tool("goal", "c1", &"a".repeat(2000), "done1")
+            .into_iter()
+            .enumerate()
+        {
+            let _ = i;
+            session.push_message(msg);
+        }
+        for msg in turn_with_tool("second", "c2", &"b".repeat(2000), "done2") {
+            session.push_message(msg);
+        }
+        for msg in turn_with_tool("latest", "c3", "ok", "done3") {
+            session.push_message(msg);
+        }
+
+        let log_path = session.log_path().unwrap().to_path_buf();
+        let raw_log_before = fs::read_to_string(&log_path).unwrap();
+
+        let summary = "1. Primary Goal\nFix bug\n2. Technical Constraints\nRust\n3. Completed Changes & Files Modified\nNone\n4. Current State / Failing Tests\nPassing\n5. Immediate Next Step\nFinish";
+        let provider = Arc::new(ScriptedProvider::new(vec![response(vec![
+            CompletionDelta::AssistantText(summary.into()),
+            CompletionDelta::Finished(FinishReason::Stop),
+        ])]));
+
+        let stats = compact_session(
+            provider.as_ref(),
+            "local",
+            &mut session,
+            1000,
+            &CancellationToken::new(),
+        )
+        .await
+        .unwrap()
+        .expect("compaction should run");
+
+        assert!(stats.after_tokens < stats.before_tokens);
+        assert!(matches!(
+            &session.history[1],
+            Message::User { content } if content.contains("<compacted_history>") && content.contains("1. Primary Goal")
+        ));
+        assert!(session
+            .history
+            .iter()
+            .any(|m| matches!(m, Message::User { content } if content == "latest")));
+
+        // Verify disk JSONL log was untouched and remains full/uncompacted.
+        let raw_log_after = fs::read_to_string(&log_path).unwrap();
+        assert_eq!(raw_log_before, raw_log_after);
+
+        // Verify new turns after compaction still append to the same JSONL log.
+        session.push_message(Message::User {
+            content: "after compact".into(),
+        });
+        let raw_log_grown = fs::read_to_string(&log_path).unwrap();
+        assert!(raw_log_grown.contains("after compact"));
+    }
+}

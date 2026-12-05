@@ -134,16 +134,3 @@ func TestWaitUntilReadyTimesOut(t *testing.T) {
 		t.Fatalf("expected timeout without error, got ready=%t err=%v", ready, err)
 	}
 }
-
-func TestTailFileReturnsLastLines(t *testing.T) {
-	path := filepath.Join(t.TempDir(), logFileName)
-	if err := os.WriteFile(path, []byte("1\n2\n3\n4\n5\n"), 0600); err != nil {
-		t.Fatal(err)
-	}
-	if got := tailFile(path, 2); got != "4\n5" {
-		t.Fatalf("tailFile returned %q", got)
-	}
-	if got := tailFile(filepath.Join(t.TempDir(), "missing.log"), 2); got != "(log unavailable)" {
-		t.Fatalf("expected placeholder for missing log, got %q", got)
-	}
-}

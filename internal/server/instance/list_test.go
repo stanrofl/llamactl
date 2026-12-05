@@ -31,7 +31,7 @@ func TestListManagedInstancesByPortAndStatus(t *testing.T) {
 	}
 	stopping.Stopper = &processOwner{PID: os.Getpid(), Identity: ownerIdentity}
 	for _, state := range []instanceState{stale, running, stopping} {
-		path, _ := instancePaths(dir, state.Port)
+		path := instancePath(dir, state.Port)
 		if err := saveState(instanceRef{path: path, state: state}); err != nil {
 			t.Fatal(err)
 		}
@@ -42,7 +42,7 @@ func TestListManagedInstancesByPortAndStatus(t *testing.T) {
 	if err := os.WriteFile(legacyPath, legacyData, 0600); err != nil {
 		t.Fatal(err)
 	}
-	corruptPath, _ := instancePaths(dir, 6000)
+	corruptPath := instancePath(dir, 6000)
 	corruptData := []byte("not-json")
 	if err := os.WriteFile(corruptPath, corruptData, 0600); err != nil {
 		t.Fatal(err)
@@ -110,7 +110,7 @@ func TestListResolvesModelFromServerForOldState(t *testing.T) {
 	if err := os.MkdirAll(dir, 0700); err != nil {
 		t.Fatal(err)
 	}
-	statePath, _ := instancePaths(dir, port)
+	statePath := instancePath(dir, port)
 	if err := saveState(instanceRef{path: statePath, state: testState(t, port)}); err != nil {
 		t.Fatal(err)
 	}
@@ -131,7 +131,7 @@ func TestListReportsConflictingState(t *testing.T) {
 		t.Fatal(err)
 	}
 	const port = 9100
-	statePath, _ := instancePaths(dir, port)
+	statePath := instancePath(dir, port)
 	state := testState(t, port)
 	if err := saveState(instanceRef{path: statePath, state: state}); err != nil {
 		t.Fatal(err)

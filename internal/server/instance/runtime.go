@@ -107,10 +107,7 @@ func LaunchBackgroundWithOptions(binary string, args []string, opts LaunchOption
 
 	ready, err := waitUntilReadyAt(clientURL(opts.Port), healthPath, label, launch.exited, readyTimeout)
 	if err != nil {
-		return errors.Join(
-			fmt.Errorf("%w\nLast log lines (%s):\n%s", err, launch.logPath, tailFile(launch.logPath, 20)),
-			cleanupInstance(launch.ref()),
-		)
+		return errors.Join(err, cleanupInstance(launch.ref()))
 	}
 	if err := verifyLaunch(launch.ref()); err != nil {
 		return err
@@ -118,7 +115,7 @@ func LaunchBackgroundWithOptions(binary string, args []string, opts LaunchOption
 	if ready {
 		fmt.Printf("%s%s is ready.%s\n", terminal.ColorGreen, label, terminal.ColorReset)
 	} else {
-		fmt.Printf("%s%s is still loading after %s; progress is in %s%s\n", terminal.ColorYellow, label, readyTimeout, launch.logPath, terminal.ColorReset)
+		fmt.Printf("%s%s is still loading after %s.%s\n", terminal.ColorYellow, label, readyTimeout, terminal.ColorReset)
 	}
 
 	// Print summary info
@@ -131,7 +128,6 @@ func LaunchBackgroundWithOptions(binary string, args []string, opts LaunchOption
 	}
 	fmt.Printf("%s  Port:        %d%s\n", terminal.ColorCyan, opts.Port, terminal.ColorReset)
 	fmt.Printf("%s  Client:      %s%s\n", terminal.ColorCyan, clientURL(opts.Port), terminal.ColorReset)
-	fmt.Printf("%s  Log:         %s%s\n", terminal.ColorCyan, launch.logPath, terminal.ColorReset)
 
 	return nil
 }
@@ -177,19 +173,6 @@ func isHealthyAt(client *http.Client, baseURL, healthPath string) bool {
 	}
 	defer resp.Body.Close()
 	return resp.StatusCode == http.StatusOK
-}
-
-// tailFile returns the last lines of a file, or a placeholder if it cannot be read.
-func tailFile(path string, lines int) string {
-	data, err := os.ReadFile(path)
-	if err != nil {
-		return "(log unavailable)"
-	}
-	all := strings.Split(strings.TrimRight(string(data), "\n"), "\n")
-	if len(all) > lines {
-		all = all[len(all)-lines:]
-	}
-	return strings.Join(all, "\n")
 }
 
 // LaunchForeground launches llama-server in the foreground (blocking)

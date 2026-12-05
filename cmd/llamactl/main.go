@@ -509,7 +509,7 @@ func printInstanceList(output io.Writer, instances []server.InstanceInfo) error 
 	if len(instances) == 0 {
 		return nil
 	}
-	if _, err := fmt.Fprintln(output, "PORT\tENGINE\tMODEL\tPID\tSTATUS\tLOG"); err != nil {
+	if _, err := fmt.Fprintln(output, "PORT\tENGINE\tMODEL\tPID\tSTATUS"); err != nil {
 		return err
 	}
 	for _, instance := range instances {
@@ -525,7 +525,7 @@ func printInstanceList(output io.Writer, instances []server.InstanceInfo) error 
 		if instance.Legacy {
 			status += " (legacy)"
 		}
-		if _, err := fmt.Fprintf(output, "%d\t%s\t%s\t%d\t%s\t%s\n", instance.Port, engine, model, instance.PID, status, instance.LogPath); err != nil {
+		if _, err := fmt.Fprintf(output, "%d\t%s\t%s\t%d\t%s\n", instance.Port, engine, model, instance.PID, status); err != nil {
 			return err
 		}
 		if instance.Problem != "" {

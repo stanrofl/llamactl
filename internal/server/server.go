@@ -28,6 +28,14 @@ type LlamaCPPConfig struct {
 	LazyMode   string
 }
 
+// SplashConfig holds splash-specific options for a model preset.
+type SplashConfig struct {
+	KVFormat     string
+	CachedStates string
+	Activations  string
+	DisableANE   bool
+}
+
 // ModelConfig holds the configuration for a model type
 type ModelConfig struct {
 	Engine      string
@@ -38,6 +46,7 @@ type ModelConfig struct {
 	TopP        float64
 	MinP        float64
 	RepeatPen   float64
+	Splash      SplashConfig
 	LlamaCPP    LlamaCPPConfig
 }
 
@@ -66,6 +75,12 @@ var modelConfigs = map[string]ModelConfig{
 		TopK:        0,
 		TopP:        1.0,
 		MinP:        0.08,
+		Splash: SplashConfig{
+			KVFormat:     "bf16",
+			CachedStates: "exact",
+			Activations:  "bf16",
+			DisableANE:   true,
+		},
 		LlamaCPP: LlamaCPPConfig{
 			SpecDecode: "MTP",
 			SDModel:    "unsloth/Qwen4-35B-A3B-GGUF:UD-Q8_K_XL",
@@ -106,7 +121,7 @@ var modelConfigs = map[string]ModelConfig{
 	},
 	"rp": {
 		Engine:      "llama.cpp",
-		Model:       "huihui-ai/Huihui-gemma-4-26B-A4B-it-qat-q4_0-unquantized-abliterated-GGUF:Q4_0",
+		Model:       "synthetic0x/Qwen4-35B-A3B-Heretic-GGUF:Q4_K_M",
 		ContextSize: 262144,
 		Temperature: 1.0,
 		TopK:        0,
@@ -117,8 +132,8 @@ var modelConfigs = map[string]ModelConfig{
 			DryBase:    2.0,
 			DryMulti:   0.8,
 			SpecDecode: "MTP",
-			LoadMode:   "mlock",
-			LazyMode:   "off",
+			LoadMode:   "mmap",
+			LazyMode:   "on",
 		},
 	},
 	"va": {
@@ -446,6 +461,18 @@ func buildSplashArgsForConfig(config ModelConfig, ctxSize int, temp float64, por
 	}
 	if config.RepeatPen != 0 {
 		args = append(args, "--sampling-default", "repetition_penalty="+formatFloat(config.RepeatPen))
+	}
+	if config.Splash.KVFormat != "" {
+		args = append(args, "--kv-format", config.Splash.KVFormat)
+	}
+	if config.Splash.CachedStates != "" {
+		args = append(args, "--cached-states", config.Splash.CachedStates)
+	}
+	if config.Splash.Activations != "" {
+		args = append(args, "--activations", config.Splash.Activations)
+	}
+	if config.Splash.DisableANE {
+		args = append(args, "--disable-ane")
 	}
 	return args
 }

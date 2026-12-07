@@ -7,7 +7,24 @@ import (
 	"reflect"
 	"strings"
 	"testing"
+
+	"llamactl/internal/executil"
 )
+
+func installSplashForTest(paths splashPaths, goos, goarch string, runner executil.CommandRunner) error {
+	return installSplashWithTooling(
+		paths,
+		goos,
+		goarch,
+		runner,
+		func(string, ...string) (string, error) { return "", nil },
+		func(file string) (string, error) { return "/usr/bin/" + file, nil },
+	)
+}
+
+func updateSplashForTest(paths splashPaths, goos, goarch string, runner executil.CommandRunner) error {
+	return updateSplashWithTarget(paths, goos, goarch, "", runner, executil.ExecuteCommandOutput)
+}
 
 func TestSplashPathsForHome(t *testing.T) {
 	paths := splashPathsForHome("/home/user")
@@ -85,7 +102,7 @@ func TestInstallSplashClonesAndBuilds(t *testing.T) {
 		}
 		return nil
 	}
-	if err := installSplash(paths, "darwin", "arm64", runner); err != nil {
+	if err := installSplashForTest(paths, "darwin", "arm64", runner); err != nil {
 		t.Fatal(err)
 	}
 	plan, err := sourceBuildPlanForPlatform("darwin", "arm64", paths)
@@ -115,7 +132,7 @@ func TestUpdateSplashPullsMainAndRebuilds(t *testing.T) {
 		commands = append(commands, commandInvocation{name: name, args: append([]string(nil), args...)})
 		return nil
 	}
-	if err := updateSplash(paths, "darwin", "arm64", runner); err != nil {
+	if err := updateSplashForTest(paths, "darwin", "arm64", runner); err != nil {
 		t.Fatal(err)
 	}
 	plan, err := sourceBuildPlanForPlatform("darwin", "arm64", paths)
@@ -370,11 +387,63 @@ func TestUpdateSplashRequiresInstalledArtifacts(t *testing.T) {
 		commandCount++
 		return nil
 	}
-	err := updateSplash(paths, "darwin", "arm64", runner)
+	err := updateSplashForTest(paths, "darwin", "arm64", runner)
 	if err == nil || !strings.Contains(err.Error(), "llamactl install --engine splash") {
 		t.Fatalf("expected missing artifact error, got %v", err)
 	}
 	if commandCount != 0 {
 		t.Fatalf("expected no commands before missing-artifact error, got %d", commandCount)
+	}
+}
+
+func TestResolvedLaunchTargetResolvesParentDirSymlink(t *testing.T) {
+	root := t.TempDir()
+	cellarDir := filepath.Join(root, "Cellar", "splash", "1.7.8")
+	optLink := filepath.Join(root, "opt", "splash")
+	if err := os.MkdirAll(filepath.Dir(optLink), 0755); err != nil {
+		t.Fatal(err)
+	}
+	realPython := filepath.Join(cellarDir, "libexec", "python", "bin", "python3.13")
+	if err := os.MkdirAll(filepath.Dir(realPython), 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(realPython, []byte("mock"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("python3.13", filepath.Join(filepath.Dir(realPython), "python3")); err != nil {
+		t.Fatal(err)
+	}
+	launcher := filepath.Join(cellarDir, "libexec", "install", "launcher.py")
+	if err := os.MkdirAll(filepath.Dir(launcher), 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(launcher, []byte("mock"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(cellarDir, optLink); err != nil {
+		t.Fatal(err)
+	}
+
+	optPython := filepath.Join(optLink, "libexec", "python", "bin", "python3")
+	optLauncher := filepath.Join(optLink, "libexec", "install", "launcher.py")
+	inst := splashInstallation{
+		kind:           installKindHomebrew,
+		pythonBinary:   optPython,
+		launcherScript: optLauncher,
+		prefixArgs:     []string{"-B", "-u", optLauncher},
+	}
+
+	gotBinary, gotArgs := resolvedLaunchTarget(inst)
+	resolvedCellar, err := filepath.EvalSymlinks(cellarDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantBinary := filepath.Join(resolvedCellar, "libexec", "python", "bin", "python3")
+	wantLauncher := filepath.Join(resolvedCellar, "libexec", "install", "launcher.py")
+	if gotBinary != wantBinary {
+		t.Fatalf("binary = %q, want %q", gotBinary, wantBinary)
+	}
+	if !reflect.DeepEqual(gotArgs, []string{"-B", "-u", wantLauncher}) {
+		t.Fatalf("prefixArgs = %v, want %v", gotArgs, []string{"-B", "-u", wantLauncher})
 	}
 }

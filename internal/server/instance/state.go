@@ -12,6 +12,8 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+
+	"llamactl/internal/engine"
 )
 
 const (
@@ -22,6 +24,7 @@ var errProcessNotFound = errors.New("process no longer exists or identity has ch
 
 type processIdentity struct {
 	Executable string `json:"executable"`
+	ExecPath   string `json:"exec_path,omitempty"`
 	Started    string `json:"started"`
 }
 
@@ -68,22 +71,35 @@ func newLaunchToken() (string, error) {
 }
 
 func validIdentity(identity processIdentity) bool {
-	return filepath.IsAbs(identity.Executable) && identity.Started != ""
-}
-
-func validEngine(engine string) bool {
-	return engine == "" || engine == "llama.cpp" || engine == "splash"
-}
-
-func normalizedEngine(engine string) string {
-	if engine == "" {
-		return "llama.cpp"
+	if !filepath.IsAbs(identity.Executable) || identity.Started == "" {
+		return false
 	}
-	return engine
+	return identity.ExecPath == "" || filepath.IsAbs(identity.ExecPath)
 }
 
-func serverLabel(engine string) string {
-	if normalizedEngine(engine) == "splash" {
+func sameProcessIdentity(expected, actual processIdentity) bool {
+	if expected.Started == "" || actual.Started != expected.Started {
+		return false
+	}
+	if actual.Executable == expected.Executable {
+		return true
+	}
+	return expected.ExecPath != "" && actual.ExecPath == expected.ExecPath
+}
+
+func validEngine(e string) bool {
+	return e == "" || engine.IsSupported(e)
+}
+
+func normalizedEngine(e string) string {
+	if e == "" {
+		return engine.LlamaCPP
+	}
+	return e
+}
+
+func serverLabel(e string) string {
+	if normalizedEngine(e) == engine.Splash {
 		return "splash"
 	}
 	return "llama-server"
@@ -266,7 +282,7 @@ func matchingProcess(state instanceState) (processIdentity, error) {
 		if !isLlamaServerProcessName(identity.Executable) {
 			return processIdentity{}, errProcessNotFound
 		}
-	} else if identity != state.Identity {
+	} else if !sameProcessIdentity(state.Identity, identity) {
 		return processIdentity{}, errProcessNotFound
 	}
 	return identity, nil

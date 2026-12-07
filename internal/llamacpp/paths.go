@@ -1,14 +1,13 @@
 package llamacpp
 
 import (
-	"errors"
 	"fmt"
-	"os"
 	"os/exec"
 	"path/filepath"
 	"runtime"
 	"strings"
 
+	"llamactl/internal/executil"
 	"llamactl/internal/terminal"
 )
 
@@ -39,39 +38,19 @@ func llamaPathsForHome(home, goos string) llamaPaths {
 }
 
 func currentLlamaPaths() (llamaPaths, error) {
-	home, err := os.UserHomeDir()
+	home, err := executil.HomeDir()
 	if err != nil {
-		return llamaPaths{}, fmt.Errorf("find home directory: %w", err)
-	}
-	if home == "" {
-		return llamaPaths{}, errors.New("home directory is not set")
+		return llamaPaths{}, err
 	}
 	return llamaPathsForHome(home, runtime.GOOS), nil
 }
 
 func validateLlamaCheckout(repoDir string) error {
-	info, err := os.Stat(repoDir)
-	if err != nil {
-		return fmt.Errorf("llama.cpp checkout not found at %s: %w", repoDir, err)
-	}
-	if !info.IsDir() {
-		return fmt.Errorf("llama.cpp checkout path is not a directory: %s", repoDir)
-	}
-	if _, err := os.Stat(filepath.Join(repoDir, ".git")); err != nil {
-		return fmt.Errorf("path is not a git checkout: %s", repoDir)
-	}
-	return nil
+	return executil.ValidateGitCheckout(repoDir, "llama.cpp")
 }
 
 func validateServerBinary(path string) error {
-	info, err := os.Stat(path)
-	if err != nil {
-		return err
-	}
-	if !info.Mode().IsRegular() {
-		return fmt.Errorf("not a regular file: %s", path)
-	}
-	return nil
+	return executil.ValidateRegularFile(path)
 }
 
 func managedServerBinary() (string, error) {

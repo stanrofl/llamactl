@@ -8,6 +8,7 @@ import (
 	"runtime"
 	"strings"
 
+	"llamactl/internal/executil"
 	"llamactl/internal/terminal"
 )
 
@@ -40,45 +41,7 @@ func sourceBuildPlanForPlatform(goos, goarch string, paths splashPaths) (sourceB
 	}, nil
 }
 
-type commandRunner func(name string, args ...string) error
-type commandOutputRunner func(name string, args ...string) (string, error)
-type pathLookup func(file string) (string, error)
-
-func executeCommand(name string, args ...string) error {
-	cmd := exec.Command(name, args...)
-	cmd.Stdout = os.Stdout
-	cmd.Stderr = os.Stderr
-	return cmd.Run()
-}
-
-func executeCommandOutput(name string, args ...string) (string, error) {
-	output, err := exec.Command(name, args...).CombinedOutput()
-	return string(output), err
-}
-
-func runCommand(runner commandRunner, name string, args ...string) error {
-	commandLine := strings.Join(append([]string{name}, args...), " ")
-	fmt.Printf("%s> %s%s\n", terminal.ColorGray, commandLine, terminal.ColorReset)
-	if err := runner(name, args...); err != nil {
-		return fmt.Errorf("command %q failed: %w", commandLine, err)
-	}
-	return nil
-}
-
-func runCommandOutput(runner commandOutputRunner, name string, args ...string) (string, error) {
-	commandLine := strings.Join(append([]string{name}, args...), " ")
-	fmt.Printf("%s> %s%s\n", terminal.ColorGray, commandLine, terminal.ColorReset)
-	output, err := runner(name, args...)
-	if err != nil {
-		if detail := strings.TrimSpace(output); detail != "" {
-			return "", fmt.Errorf("command %q failed: %w: %s", commandLine, err, detail)
-		}
-		return "", fmt.Errorf("command %q failed: %w", commandLine, err)
-	}
-	return strings.TrimSpace(output), nil
-}
-
-func checkSourceBuildTooling(lookPath pathLookup, outputRunner commandOutputRunner) string {
+func checkSourceBuildTooling(lookPath executil.PathLookup, outputRunner executil.CommandOutputRunner) string {
 	if _, err := lookPath("xcrun"); err != nil {
 		return "Xcode with Metal tools is required (missing xcrun)"
 	}
@@ -106,17 +69,17 @@ func checkSourceBuildTooling(lookPath pathLookup, outputRunner commandOutputRunn
 	return ""
 }
 
-func buildSplash(paths splashPaths, goos, goarch string, runner commandRunner) error {
+func buildSplash(paths splashPaths, goos, goarch string, runner executil.CommandRunner) error {
 	plan, err := sourceBuildPlanForPlatform(goos, goarch, paths)
 	if err != nil {
 		return err
 	}
 	fmt.Printf("%sSetting up Splash Python environment...%s\n", terminal.ColorBlue, terminal.ColorReset)
-	if err := runCommand(runner, "make", plan.envArgs...); err != nil {
+	if err := executil.RunCommand(runner, "make", plan.envArgs...); err != nil {
 		return fmt.Errorf("prepare splash environment: %w", err)
 	}
 	fmt.Printf("%sBuilding Splash Metal engine...%s\n", terminal.ColorBlue, terminal.ColorReset)
-	if err := runCommand(runner, "make", plan.buildArgs...); err != nil {
+	if err := executil.RunCommand(runner, "make", plan.buildArgs...); err != nil {
 		return fmt.Errorf("build splash: %w", err)
 	}
 	if err := validateInstalledArtifacts(paths); err != nil {
@@ -125,12 +88,12 @@ func buildSplash(paths splashPaths, goos, goarch string, runner commandRunner) e
 	return nil
 }
 
-func installSplashHomebrew(missingReason string, runner commandRunner, outputRunner commandOutputRunner, lookPath pathLookup) error {
+func installSplashHomebrew(missingReason string, runner executil.CommandRunner, outputRunner executil.CommandOutputRunner, lookPath executil.PathLookup) error {
 	if _, err := lookPath("brew"); err != nil {
 		return fmt.Errorf("%s, and Homebrew ('brew') was not found for fallback installation", missingReason)
 	}
 	fmt.Printf("%s%s; falling back to Homebrew (%s)...%s\n", terminal.ColorYellow, missingReason, splashBrewFormula, terminal.ColorReset)
-	if err := runCommand(runner, "brew", "install", splashBrewFormula); err != nil {
+	if err := executil.RunCommand(runner, "brew", "install", splashBrewFormula); err != nil {
 		return fmt.Errorf("install splash via Homebrew: %w", err)
 	}
 	prefix, err := detectHomebrewPrefix(lookPath, outputRunner)
@@ -151,21 +114,10 @@ func Install() error {
 	if err != nil {
 		return err
 	}
-	return installSplashWithTooling(paths, runtime.GOOS, runtime.GOARCH, executeCommand, executeCommandOutput, exec.LookPath)
+	return installSplashWithTooling(paths, runtime.GOOS, runtime.GOARCH, executil.ExecuteCommand, executil.ExecuteCommandOutput, exec.LookPath)
 }
 
-func installSplash(paths splashPaths, goos, goarch string, runner commandRunner) error {
-	return installSplashWithTooling(
-		paths,
-		goos,
-		goarch,
-		runner,
-		func(string, ...string) (string, error) { return "", nil },
-		func(file string) (string, error) { return "/usr/bin/" + file, nil },
-	)
-}
-
-func installSplashWithTooling(paths splashPaths, goos, goarch string, runner commandRunner, outputRunner commandOutputRunner, lookPath pathLookup) error {
+func installSplashWithTooling(paths splashPaths, goos, goarch string, runner executil.CommandRunner, outputRunner executil.CommandOutputRunner, lookPath executil.PathLookup) error {
 	if _, err := sourceBuildPlanForPlatform(goos, goarch, paths); err != nil {
 		return err
 	}
@@ -178,7 +130,7 @@ func installSplashWithTooling(paths splashPaths, goos, goarch string, runner com
 
 	if _, err := os.Stat(paths.repoDir); errors.Is(err, os.ErrNotExist) {
 		fmt.Printf("%sCloning splash into %s...%s\n", terminal.ColorBlue, paths.repoDir, terminal.ColorReset)
-		if err := runCommand(runner, "git", "clone", "--branch", splashBranch, "--single-branch", splashRepositoryURL, paths.repoDir); err != nil {
+		if err := executil.RunCommand(runner, "git", "clone", "--branch", splashBranch, "--single-branch", splashRepositoryURL, paths.repoDir); err != nil {
 			return fmt.Errorf("clone splash: %w", err)
 		}
 	} else if err != nil {
@@ -187,7 +139,7 @@ func installSplashWithTooling(paths splashPaths, goos, goarch string, runner com
 	if err := validateSplashCheckout(paths.repoDir); err != nil {
 		return err
 	}
-	if err := runCommand(runner, "git", "-C", paths.repoDir, "switch", splashBranch); err != nil {
+	if err := executil.RunCommand(runner, "git", "-C", paths.repoDir, "switch", splashBranch); err != nil {
 		return fmt.Errorf("switch splash to %s: %w", splashBranch, err)
 	}
 	if err := buildSplash(paths, goos, goarch, runner); err != nil {
@@ -203,14 +155,10 @@ func Update(commit string) error {
 	if err != nil {
 		return err
 	}
-	return updateSplashWithTooling(paths, runtime.GOOS, runtime.GOARCH, commit, executeCommand, executeCommandOutput, exec.LookPath)
+	return updateSplashWithTooling(paths, runtime.GOOS, runtime.GOARCH, commit, executil.ExecuteCommand, executil.ExecuteCommandOutput, exec.LookPath)
 }
 
-func updateSplash(paths splashPaths, goos, goarch string, runner commandRunner) error {
-	return updateSplashWithTarget(paths, goos, goarch, "", runner, executeCommandOutput)
-}
-
-func updateSplashWithTarget(paths splashPaths, goos, goarch, commit string, runner commandRunner, outputRunner commandOutputRunner) error {
+func updateSplashWithTarget(paths splashPaths, goos, goarch, commit string, runner executil.CommandRunner, outputRunner executil.CommandOutputRunner) error {
 	return updateSplashWithState(
 		paths,
 		goos,
@@ -224,15 +172,15 @@ func updateSplashWithTarget(paths splashPaths, goos, goarch, commit string, runn
 			}
 			return "/usr/bin/" + file, nil
 		},
-		func(pathLookup, commandOutputRunner) string { return "" },
+		func(executil.PathLookup, executil.CommandOutputRunner) string { return "" },
 	)
 }
 
-func updateSplashWithTooling(paths splashPaths, goos, goarch, commit string, runner commandRunner, outputRunner commandOutputRunner, lookPath pathLookup) error {
+func updateSplashWithTooling(paths splashPaths, goos, goarch, commit string, runner executil.CommandRunner, outputRunner executil.CommandOutputRunner, lookPath executil.PathLookup) error {
 	return updateSplashWithState(paths, goos, goarch, commit, runner, outputRunner, lookPath, checkSourceBuildTooling)
 }
 
-func updateSplashWithState(paths splashPaths, goos, goarch, commit string, runner commandRunner, outputRunner commandOutputRunner, lookPath pathLookup, checkTooling func(pathLookup, commandOutputRunner) string) error {
+func updateSplashWithState(paths splashPaths, goos, goarch, commit string, runner executil.CommandRunner, outputRunner executil.CommandOutputRunner, lookPath executil.PathLookup, checkTooling func(executil.PathLookup, executil.CommandOutputRunner) string) error {
 	commit = strings.TrimSpace(commit)
 
 	if _, err := sourceBuildPlanForPlatform(goos, goarch, paths); err != nil {
@@ -271,23 +219,23 @@ func updateSplashWithState(paths splashPaths, goos, goarch, commit string, runne
 
 		if commit == "" {
 			fmt.Printf("%sUpdating splash on %s...%s\n", terminal.ColorBlue, splashBranch, terminal.ColorReset)
-			if err := runCommand(runner, "git", "-C", paths.repoDir, "switch", splashBranch); err != nil {
+			if err := executil.RunCommand(runner, "git", "-C", paths.repoDir, "switch", splashBranch); err != nil {
 				return fmt.Errorf("switch splash to %s: %w", splashBranch, err)
 			}
-			if err := runCommand(runner, "git", "-C", paths.repoDir, "pull", "--ff-only", "origin", splashBranch); err != nil {
+			if err := executil.RunCommand(runner, "git", "-C", paths.repoDir, "pull", "--ff-only", "origin", splashBranch); err != nil {
 				return fmt.Errorf("pull splash %s: %w", splashBranch, err)
 			}
 		} else {
 			fmt.Printf("%sFetching splash %s history...%s\n", terminal.ColorBlue, splashBranch, terminal.ColorReset)
-			if err := runCommand(runner, "git", "-C", paths.repoDir, "fetch", "--tags", "origin", splashBranch); err != nil {
+			if err := executil.RunCommand(runner, "git", "-C", paths.repoDir, "fetch", "--tags", "origin", splashBranch); err != nil {
 				return fmt.Errorf("fetch splash %s: %w", splashBranch, err)
 			}
-			resolvedCommit, err := resolveCommit(paths.repoDir, commit, outputRunner)
+			resolvedCommit, err := executil.ResolveGitCommit(paths.repoDir, commit, "splash", outputRunner)
 			if err != nil {
 				return err
 			}
 			fmt.Printf("%sUsing splash commit %s%s\n", terminal.ColorCyan, resolvedCommit, terminal.ColorReset)
-			if err := runCommand(runner, "git", "-C", paths.repoDir, "switch", "--detach", resolvedCommit); err != nil {
+			if err := executil.RunCommand(runner, "git", "-C", paths.repoDir, "switch", "--detach", resolvedCommit); err != nil {
 				return fmt.Errorf("check out splash commit %s: %w", resolvedCommit, err)
 			}
 		}
@@ -305,8 +253,8 @@ func updateSplashWithState(paths splashPaths, goos, goarch, commit string, runne
 	return updateSplashHomebrew(brewPaths, runner)
 }
 
-func updateSplashHomebrew(brewPaths homebrewSplashPaths, runner commandRunner) error {
-	if err := runCommand(runner, "brew", "upgrade", splashBrewFormula); err != nil {
+func updateSplashHomebrew(brewPaths homebrewSplashPaths, runner executil.CommandRunner) error {
+	if err := executil.RunCommand(runner, "brew", "upgrade", splashBrewFormula); err != nil {
 		return fmt.Errorf("upgrade splash via Homebrew: %w", err)
 	}
 	if err := validateHomebrewArtifacts(brewPaths); err != nil {
@@ -314,15 +262,4 @@ func updateSplashHomebrew(brewPaths homebrewSplashPaths, runner commandRunner) e
 	}
 	fmt.Printf("%ssplash update complete.%s\n", terminal.ColorGreen, terminal.ColorReset)
 	return nil
-}
-
-func resolveCommit(repoDir, commit string, runner commandOutputRunner) (string, error) {
-	resolved, err := runCommandOutput(runner, "git", "-C", repoDir, "rev-parse", "--verify", "--end-of-options", commit+"^{commit}")
-	if err != nil {
-		return "", fmt.Errorf("resolve splash commit %q: %w", commit, err)
-	}
-	if resolved == "" {
-		return "", fmt.Errorf("resolve splash commit %q: git returned an empty commit hash", commit)
-	}
-	return resolved, nil
 }

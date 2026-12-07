@@ -231,7 +231,7 @@ func TestParseArgsEngineOverride(t *testing.T) {
 	}
 }
 
-func TestParseArgsDefaultsToVAProfile(t *testing.T) {
+func TestParseArgsDefaultsToVoiceProfile(t *testing.T) {
 	opts, err := parseArgs([]string{})
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
@@ -281,7 +281,7 @@ func TestParseArgsRejectsProfileWithModel(t *testing.T) {
 }
 
 func TestParseArgsRejectsExtraPositionalArguments(t *testing.T) {
-	if _, err := parseArgs([]string{"creative", "rp"}); err == nil {
+	if _, err := parseArgs([]string{"writing", "voice"}); err == nil {
 		t.Fatal("expected a second profile to be rejected")
 	}
 }
@@ -400,7 +400,7 @@ func TestParseArgsAcceptsExistingTemplate(t *testing.T) {
 	if err := os.WriteFile(templatePath, []byte("template"), 0600); err != nil {
 		t.Fatal(err)
 	}
-	opts, err := parseArgs([]string{"rp", "--template", templatePath})
+	opts, err := parseArgs([]string{"voice", "--template", templatePath})
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
@@ -421,5 +421,17 @@ func TestFileExistsRequiresRegularFile(t *testing.T) {
 	}
 	if !fileExists(temporaryFile) {
 		t.Fatal("expected regular template file to be accepted")
+	}
+}
+
+func TestFormatUsageIncludesConfiguredProfiles(t *testing.T) {
+	usage := formatUsage()
+	wantProfiles := strings.Join(server.SupportedModelTypes(), ", ")
+	wantChat := strings.Join(server.CypherChatModelTypes(), "/")
+	if !strings.Contains(usage, wantProfiles) {
+		t.Fatalf("usage missing configured profiles %q:\n%s", wantProfiles, usage)
+	}
+	if !strings.Contains(usage, wantChat+" use chat mode") {
+		t.Fatalf("usage missing chat-mode profiles %q:\n%s", wantChat, usage)
 	}
 }

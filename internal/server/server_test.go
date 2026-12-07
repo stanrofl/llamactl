@@ -11,7 +11,7 @@ import (
 )
 
 func TestBuildArgsBindsToAllInterfaces(t *testing.T) {
-	args := buildArgsForConfig(ModelConfig{Model: "model", TopP: 1.0}, 4096, 0.7, 8888, "", false, false)
+	args := buildArgsForConfig(ModelConfig{Model: "model", TopP: floatPtr(1.0)}, 4096, 0.7, 8888, "", false, false)
 	if !hasArgPair(args, "--host", "0.0.0.0") {
 		t.Fatalf("expected --host 0.0.0.0 in args: %v", args)
 	}
@@ -56,7 +56,7 @@ func TestBuildArgsUsesHostDevice(t *testing.T) {
 }
 
 func TestBuildArgsUsesRuntimeReasoningOverride(t *testing.T) {
-	config := ModelConfig{Model: "model", TopP: 1.0}
+	config := ModelConfig{Model: "model", TopP: floatPtr(1.0)}
 	args := buildArgsForConfig(config, 4096, 0.7, 9000, "", false, false)
 	if hasArg(args, "--reasoning") {
 		t.Fatalf("did not expect reasoning argument by default: %v", args)
@@ -69,7 +69,7 @@ func TestBuildArgsUsesRuntimeReasoningOverride(t *testing.T) {
 }
 
 func TestBuildArgsDoesNotDuplicateReasoningOverride(t *testing.T) {
-	config := ModelConfig{Model: "model", TopP: 1.0}
+	config := ModelConfig{Model: "model", TopP: floatPtr(1.0)}
 	args := buildArgsForConfig(config, 4096, 0.7, 9000, "", true, false)
 	count := 0
 	for _, arg := range args {
@@ -83,7 +83,7 @@ func TestBuildArgsDoesNotDuplicateReasoningOverride(t *testing.T) {
 }
 
 func TestBuildArgsDefaultsReasoningOnForAllProfiles(t *testing.T) {
-	for _, modelType := range []string{"agentic", "rp", "thinking", "va", "writing"} {
+	for _, modelType := range []string{"agentic", "thinking", "voice", "writing"} {
 		args := buildArgsForConfig(modelConfigs[modelType], 4096, 0.7, 9000, "", false, false)
 		if hasArg(args, "--reasoning") {
 			t.Fatalf("did not expect reasoning override by default for %s: %v", modelType, args)
@@ -93,11 +93,10 @@ func TestBuildArgsDefaultsReasoningOnForAllProfiles(t *testing.T) {
 
 func TestBuildArgsUsesConfiguredLoadMode(t *testing.T) {
 	for modelType, want := range map[string]string{
-		"va":       "mlock",
+		"voice":    "mlock",
 		"agentic":  "mmap",
 		"thinking": "mlock",
 		"writing":  "mlock",
-		"rp":       "mlock",
 	} {
 		args := buildArgsForConfig(modelConfigs[modelType], 4096, 0.7, 9000, "", false, false)
 		if !hasArgPair(args, "--load-mode", want) {
@@ -108,11 +107,10 @@ func TestBuildArgsUsesConfiguredLoadMode(t *testing.T) {
 
 func TestBuildArgsUsesConfiguredLazyMode(t *testing.T) {
 	for modelType, want := range map[string]string{
-		"va":       "off",
+		"voice":    "off",
 		"agentic":  "on",
 		"thinking": "off",
 		"writing":  "off",
-		"rp":       "off",
 	} {
 		args := buildArgsForConfig(modelConfigs[modelType], 4096, 0.7, 9000, "", false, false)
 		if !hasArgPair(args, "--lazy-mode", want) {
@@ -132,14 +130,14 @@ func TestBuildArgsUsesTemplateFileFlag(t *testing.T) {
 }
 
 func TestSupportedModelTypesAreStable(t *testing.T) {
-	expected := []string{"agentic", "rp", "thinking", "va", "writing"}
+	expected := []string{"agentic", "thinking", "voice", "writing"}
 	if actual := SupportedModelTypes(); !reflect.DeepEqual(actual, expected) {
 		t.Fatalf("expected model types %v, got %v", expected, actual)
 	}
 }
 
 func TestBuildArgsIncludesPort(t *testing.T) {
-	args := buildArgsForConfig(ModelConfig{Model: "model", TopP: 1.0}, 4096, 0.7, 9000, "", false, false)
+	args := buildArgsForConfig(ModelConfig{Model: "model", TopP: floatPtr(1.0)}, 4096, 0.7, 9000, "", false, false)
 	if !hasArgPair(args, "--port", strconv.Itoa(9000)) {
 		t.Fatalf("expected port argument: %v", args)
 	}
@@ -148,10 +146,10 @@ func TestBuildArgsIncludesPort(t *testing.T) {
 func TestBuildArgsIncludesModelConfigFlags(t *testing.T) {
 	config := ModelConfig{
 		Model:     "model",
-		RepeatPen: 1.2,
-		TopK:      0,
-		TopP:      1.0,
-		MinP:      0.08,
+		RepeatPen: floatPtr(1.2),
+		TopK:      intPtr(0),
+		TopP:      floatPtr(1.0),
+		MinP:      floatPtr(0.08),
 		LlamaCPP: LlamaCPPConfig{
 			DryBase:  0.5,
 			DryMulti: 1.2,
@@ -179,7 +177,7 @@ func TestBuildArgsIncludesModelConfigFlags(t *testing.T) {
 }
 
 func TestBuildArgsUsesConfiguredModel(t *testing.T) {
-	config := ModelConfig{Model: "org/custom-model", TopP: 1.0}
+	config := ModelConfig{Model: "org/custom-model", TopP: floatPtr(1.0)}
 	args := buildArgsForConfig(config, 4096, 0.7, 9000, "", false, false)
 
 	if !hasArgPair(args, "-hf", "org/custom-model") {
@@ -226,7 +224,7 @@ func TestBuildArgsForCustomModelUsesExplicitOverrides(t *testing.T) {
 }
 
 func TestBuildArgsControlsMultimodalAtRuntime(t *testing.T) {
-	for _, modelType := range []string{"agentic", "rp", "thinking", "va", "writing"} {
+	for _, modelType := range []string{"agentic", "thinking", "voice", "writing"} {
 		config := modelConfigs[modelType]
 		args := buildArgsForConfig(config, 4096, 0.7, 9000, "", false, false)
 		if !hasArg(args, "--no-mmproj") {
@@ -240,10 +238,10 @@ func TestBuildArgsControlsMultimodalAtRuntime(t *testing.T) {
 }
 
 func TestBuildArgsOmitsUnsetOptionalModelConfigFlags(t *testing.T) {
-	config := ModelConfig{Model: "model", TopP: 1.0}
+	config := ModelConfig{Model: "model"}
 	args := buildArgsForConfig(config, 4096, 0.7, 9000, "", false, false)
 
-	for _, flag := range []string{"--load-mode", "--repeat-penalty", "--dry-base", "--dry-multiplier", "--lazy-mode", "--spec-draft-hf"} {
+	for _, flag := range []string{"--load-mode", "--top-k", "--top-p", "--min-p", "--repeat-penalty", "--dry-base", "--dry-multiplier", "--lazy-mode", "--spec-draft-hf"} {
 		for _, arg := range args {
 			if arg == flag {
 				t.Errorf("did not expect unset optional flag %s in args: %v", flag, args)
@@ -252,15 +250,28 @@ func TestBuildArgsOmitsUnsetOptionalModelConfigFlags(t *testing.T) {
 	}
 }
 
-func TestBuildArgsScopesSpeculativeDecodingToProfiles(t *testing.T) {
-	mtpArgs := buildArgsForConfig(modelConfigs["va"], 4096, 0.7, 9000, "", false, false)
-	if !hasArgPair(mtpArgs, "--spec-type", "draft-mtp") || !hasArgPair(mtpArgs, "--spec-draft-n-max", "2") {
-		t.Fatalf("expected MTP flags for va profile: %v", mtpArgs)
+func TestBuildArgsSupportsLlamaCPPKVCacheOverrides(t *testing.T) {
+	defaultArgs := buildArgsForConfig(ModelConfig{Model: "model"}, 4096, 0.7, 9000, "", false, false)
+	if !hasArgPair(defaultArgs, "--cache-type-k", "q8_0") || !hasArgPair(defaultArgs, "--cache-type-v", "q8_0") {
+		t.Fatalf("expected default q8_0 KV cache args: %v", defaultArgs)
 	}
 
-	rpArgs := buildArgsForConfig(modelConfigs["rp"], 4096, 0.5, 9000, "", false, false)
-	if !hasArgPair(rpArgs, "--spec-type", "draft-mtp") || !hasArgPair(rpArgs, "--spec-draft-n-max", "2") {
-		t.Fatalf("expected MTP flags for rp profile: %v", rpArgs)
+	bf16Args := buildArgsForConfig(ModelConfig{
+		Model: "model",
+		LlamaCPP: LlamaCPPConfig{
+			CacheTypeK: "bf16",
+			CacheTypeV: "bf16",
+		},
+	}, 4096, 0.7, 9000, "", false, false)
+	if !hasArgPair(bf16Args, "--cache-type-k", "bf16") || !hasArgPair(bf16Args, "--cache-type-v", "bf16") {
+		t.Fatalf("expected bf16 KV cache override args: %v", bf16Args)
+	}
+}
+
+func TestBuildArgsScopesSpeculativeDecodingToProfiles(t *testing.T) {
+	mtpArgs := buildArgsForConfig(modelConfigs["voice"], 4096, 0.7, 9000, "", false, false)
+	if !hasArgPair(mtpArgs, "--spec-type", "draft-mtp") || !hasArgPair(mtpArgs, "--spec-draft-n-max", "2") {
+		t.Fatalf("expected MTP flags for voice profile: %v", mtpArgs)
 	}
 
 	writingArgs := buildArgsForConfig(modelConfigs["writing"], 4096, 1.0, 9000, "", false, false)
@@ -287,7 +298,7 @@ func TestPrintRuntimeInfoIncludesVersionAndFlags(t *testing.T) {
 		t.Fatalf("failed to create output pipe: %v", err)
 	}
 	os.Stdout = writer
-	printRuntimeInfo("1.2.3", []string{"--ctx-size", "4096", "--reasoning", "off"})
+	printEngineRuntimeInfo(EngineLlamaCPP, "1.2.3", []string{"--ctx-size", "4096", "--reasoning", "off"})
 	writer.Close()
 	os.Stdout = originalStdout
 
@@ -310,9 +321,8 @@ func TestPresetEngineAssignments(t *testing.T) {
 	want := map[string]string{
 		"agentic":  "splash",
 		"thinking": "splash",
+		"voice":    "llama.cpp",
 		"writing":  "llama.cpp",
-		"rp":       "llama.cpp",
-		"va":       "llama.cpp",
 	}
 	for _, profile := range SupportedModelTypes() {
 		config := modelConfigs[profile]
@@ -405,7 +415,7 @@ func TestBuildSplashArgsForConfig(t *testing.T) {
 	if !hasArg(args, "--language-only") {
 		t.Errorf("expected --language-only when multimodal is false: %v", args)
 	}
-	for _, sampling := range []string{"temperature=1", "top_k=0", "top_p=1", "min_p=0.08"} {
+	for _, sampling := range []string{"temperature=1", "top_k=20", "top_p=0.95", "min_p=0"} {
 		if !hasArgPair(args, "--sampling-default", sampling) {
 			t.Errorf("expected --sampling-default %s in splash args: %v", sampling, args)
 		}
@@ -428,6 +438,20 @@ func TestBuildSplashArgsForConfig(t *testing.T) {
 	for _, splashFlag := range []string{"--kv-format", "--cached-states", "--activations", "--disable-ane"} {
 		if hasArg(thinkingArgs, splashFlag) {
 			t.Errorf("did not expect %s when Splash overrides are unset: %v", splashFlag, thinkingArgs)
+		}
+	}
+
+	voiceSplashArgs := buildSplashArgsForConfig(modelConfigs["voice"], 262144, 1.0, 8888, "", false, false)
+	if !hasArgPair(voiceSplashArgs, "--sampling-default", "min_p=0") {
+		t.Errorf("expected explicit min_p=0 in splash args for voice: %v", voiceSplashArgs)
+	}
+
+	unsetSplashArgs := buildSplashArgsForConfig(ModelConfig{Model: "org/model"}, 4096, 0.7, 8888, "", false, false)
+	for _, sampling := range []string{"top_k=", "top_p=", "min_p=", "repetition_penalty="} {
+		for index := 0; index+1 < len(unsetSplashArgs); index++ {
+			if unsetSplashArgs[index] == "--sampling-default" && strings.HasPrefix(unsetSplashArgs[index+1], sampling) {
+				t.Errorf("did not expect unset sampling override %q in splash args: %v", unsetSplashArgs[index+1], unsetSplashArgs)
+			}
 		}
 	}
 }

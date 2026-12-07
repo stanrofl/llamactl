@@ -64,6 +64,7 @@ func TestInstanceStateRoundTripAndValidation(t *testing.T) {
 		{"token", func(s *instanceState) { s.Token = "invalid" }},
 		{"creation", func(s *instanceState) { s.Identity.Started = "" }},
 		{"executable", func(s *instanceState) { s.Identity.Executable = "relative" }},
+		{"exec_path", func(s *instanceState) { s.Identity.ExecPath = "relative" }},
 		{"status", func(s *instanceState) { s.Status = "invalid" }},
 		{"stop-owner", func(s *instanceState) { s.Status = "stopping" }},
 		{"engine", func(s *instanceState) { s.Engine = "vllm" }},
@@ -111,7 +112,7 @@ func TestCorruptAndConflictingStateIsNotDiscarded(t *testing.T) {
 	if err := Stop(port); err == nil {
 		t.Fatal("corrupt state should fail")
 	}
-	if _, err := startBackground(testBinary(t), nil, "", port); err == nil {
+	if _, err := startBackgroundForEngine(testBinary(t), nil, "", "", port); err == nil {
 		t.Fatal("launch should not overwrite corrupt state")
 	}
 	if got, err := os.ReadFile(path); err != nil || string(got) != string(data) {
@@ -165,5 +166,87 @@ func TestStateReadErrorPreservesPath(t *testing.T) {
 	}
 	if info, err := os.Stat(path); err != nil || !info.IsDir() {
 		t.Fatalf("inspection error changed path: %v", err)
+	}
+}
+
+func TestSameProcessIdentity(t *testing.T) {
+	base := processIdentity{
+		Executable: "/opt/homebrew/Cellar/splash/0.1.0/libexec/python/bin/python3.13",
+		ExecPath:   "/opt/homebrew/opt/splash/libexec/python/bin/python3",
+		Started:    "1796700000:123456",
+	}
+
+	tests := []struct {
+		name     string
+		expected processIdentity
+		actual   processIdentity
+		want     bool
+	}{
+		{
+			name:     "exact match",
+			expected: base,
+			actual:   base,
+			want:     true,
+		},
+		{
+			name:     "symlink updated while running",
+			expected: base,
+			actual: processIdentity{
+				Executable: "/opt/homebrew/Cellar/splash/0.2.0/libexec/python/bin/python3.13",
+				ExecPath:   base.ExecPath,
+				Started:    base.Started,
+			},
+			want: true,
+		},
+		{
+			name: "legacy identity without exec path matches exact executable",
+			expected: processIdentity{
+				Executable: base.Executable,
+				Started:    base.Started,
+			},
+			actual: base,
+			want:   true,
+		},
+		{
+			name: "legacy identity without exec path rejects changed executable",
+			expected: processIdentity{
+				Executable: base.Executable,
+				Started:    base.Started,
+			},
+			actual: processIdentity{
+				Executable: "/opt/homebrew/Cellar/splash/0.2.0/libexec/python/bin/python3.13",
+				ExecPath:   base.ExecPath,
+				Started:    base.Started,
+			},
+			want: false,
+		},
+		{
+			name:     "started mismatch rejected even when exec path matches",
+			expected: base,
+			actual: processIdentity{
+				Executable: base.Executable,
+				ExecPath:   base.ExecPath,
+				Started:    "1796700001:000000",
+			},
+			want: false,
+		},
+		{
+			name:     "executable and exec path mismatch rejected",
+			expected: base,
+			actual: processIdentity{
+				Executable: "/usr/bin/python3",
+				ExecPath:   "/usr/bin/python3",
+				Started:    base.Started,
+			},
+			want: false,
+		},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			if got := sameProcessIdentity(test.expected, test.actual); got != test.want {
+				t.Fatalf("sameProcessIdentity(%+v, %+v) = %t, want %t", test.expected, test.actual, got, test.want)
+			}
+		})
 	}
 }

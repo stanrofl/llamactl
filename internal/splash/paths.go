@@ -3,12 +3,12 @@ package splash
 import (
 	"errors"
 	"fmt"
-	"os"
 	"os/exec"
 	"path/filepath"
 	"runtime"
 	"strings"
 
+	"llamactl/internal/executil"
 	"llamactl/internal/terminal"
 )
 
@@ -87,39 +87,19 @@ func homebrewSplashPathsForPrefix(prefix string) homebrewSplashPaths {
 }
 
 func currentSplashPaths() (splashPaths, error) {
-	home, err := os.UserHomeDir()
+	home, err := executil.HomeDir()
 	if err != nil {
-		return splashPaths{}, fmt.Errorf("find home directory: %w", err)
-	}
-	if home == "" {
-		return splashPaths{}, errors.New("home directory is not set")
+		return splashPaths{}, err
 	}
 	return splashPathsForHome(home), nil
 }
 
 func validateSplashCheckout(repoDir string) error {
-	info, err := os.Stat(repoDir)
-	if err != nil {
-		return fmt.Errorf("splash checkout not found at %s: %w", repoDir, err)
-	}
-	if !info.IsDir() {
-		return fmt.Errorf("splash checkout path is not a directory: %s", repoDir)
-	}
-	if _, err := os.Stat(filepath.Join(repoDir, ".git")); err != nil {
-		return fmt.Errorf("path is not a git checkout: %s", repoDir)
-	}
-	return nil
+	return executil.ValidateGitCheckout(repoDir, "splash")
 }
 
 func validateRegularFile(path string) error {
-	info, err := os.Stat(path)
-	if err != nil {
-		return err
-	}
-	if !info.Mode().IsRegular() {
-		return fmt.Errorf("not a regular file: %s", path)
-	}
-	return nil
+	return executil.ValidateRegularFile(path)
 }
 
 func validateInstalledArtifacts(paths splashPaths) error {
@@ -157,7 +137,7 @@ func validateHomebrewArtifacts(paths homebrewSplashPaths) error {
 	return nil
 }
 
-func detectHomebrewPrefix(lookPath pathLookup, outputRunner commandOutputRunner) (string, error) {
+func detectHomebrewPrefix(lookPath executil.PathLookup, outputRunner executil.CommandOutputRunner) (string, error) {
 	if _, err := lookPath("brew"); err != nil {
 		return "", err
 	}
@@ -172,7 +152,7 @@ func detectHomebrewPrefix(lookPath pathLookup, outputRunner commandOutputRunner)
 	return prefix, nil
 }
 
-func findInstalledSplash(paths splashPaths, goos, goarch string, lookPath pathLookup, outputRunner commandOutputRunner) (splashInstallation, error) {
+func findInstalledSplash(paths splashPaths, goos, goarch string, lookPath executil.PathLookup, outputRunner executil.CommandOutputRunner) (splashInstallation, error) {
 	if !isSupportedPlatform(goos, goarch) {
 		return splashInstallation{}, fmt.Errorf("splash is only supported on Apple Silicon (darwin/arm64), not %s/%s", goos, goarch)
 	}
@@ -209,7 +189,7 @@ func managedInstallation() (splashInstallation, error) {
 	if err != nil {
 		return splashInstallation{}, err
 	}
-	return findInstalledSplash(paths, runtime.GOOS, runtime.GOARCH, exec.LookPath, executeCommandOutput)
+	return findInstalledSplash(paths, runtime.GOOS, runtime.GOARCH, exec.LookPath, executil.ExecuteCommandOutput)
 }
 
 // IsInstalled reports whether a managed Splash build (source or Homebrew) exists on this host.
@@ -256,6 +236,26 @@ func Version() (string, error) {
 	return version, nil
 }
 
+func resolveParentDirSymlinks(path string) string {
+	dir, err := filepath.EvalSymlinks(filepath.Dir(path))
+	if err != nil {
+		return path
+	}
+	return filepath.Join(filepath.Clean(dir), filepath.Base(path))
+}
+
+func resolvedLaunchTarget(inst splashInstallation) (string, []string) {
+	pythonBinary := resolveParentDirSymlinks(inst.pythonBinary)
+	launcherScript := resolveParentDirSymlinks(inst.launcherScript)
+	prefixArgs := append([]string(nil), inst.prefixArgs...)
+	for index, arg := range prefixArgs {
+		if arg == inst.launcherScript {
+			prefixArgs[index] = launcherScript
+		}
+	}
+	return pythonBinary, prefixArgs
+}
+
 // CheckServerInstalled returns the managed Python executable and launcher prefix args and prints Splash's version.
 // Invoking the python runtime directly avoids a /bin/sh -> python executable-change race during process inspection.
 func CheckServerInstalled() (string, []string, error) {
@@ -269,5 +269,6 @@ func CheckServerInstalled() (string, []string, error) {
 	} else {
 		fmt.Printf("%ssplash version: %s%s\n", terminal.ColorCyan, version, terminal.ColorReset)
 	}
-	return inst.pythonBinary, inst.prefixArgs, nil
+	binary, prefixArgs := resolvedLaunchTarget(inst)
+	return binary, prefixArgs, nil
 }

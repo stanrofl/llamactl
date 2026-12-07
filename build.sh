@@ -4,21 +4,16 @@ set -eu
 
 usage() {
     printf '%s\n' \
-        'Usage: ./build.sh [--release] [--with-cypher]' \
-        '  --release      Write binaries to $HOME/bin' \
-        '  --with-cypher  Also build the optional cypher coding agent (requires Rust/Cargo)'
+        'Usage: ./build.sh [--release]' \
+        '  --release  Write binaries to $HOME/bin'
 }
 
 release=0
-with_cypher=0
 
 while [ "$#" -gt 0 ]; do
     case "$1" in
         --release)
             release=1
-            ;;
-        --with-cypher)
-            with_cypher=1
             ;;
         --help|-h)
             usage
@@ -53,6 +48,12 @@ if ! go_version=$(go version 2>&1); then
 fi
 printf 'Go: %s\n' "$go_version"
 
+if ! cargo_version=$(cargo --version 2>&1); then
+    printf '%s\n' 'Error: Cargo is not installed or not in PATH.' >&2
+    exit 1
+fi
+printf 'Cargo: %s\n' "$cargo_version"
+
 # Identify the build by its local build time and the current commit.
 build_time=$(date +%Y%m%d%H%M)
 commit_hash=""
@@ -67,36 +68,31 @@ fi
 version=$build_time-$commit_hash
 
 ldflags="-X main.version=$version"
-printf '%s\n' 'Building binary...'
+printf '%s\n' 'Building llamactl...'
 
 mkdir -p "$resolved_out_dir"
 printf 'Running: go build -o %s -ldflags %s ./cmd/llamactl\n' "$output_path" "$ldflags"
 printf 'Version: %s\n' "$version"
 if ! (cd "$project_root" && go build -o "$output_path" -ldflags "$ldflags" ./cmd/llamactl); then
-    printf '%s\n' 'Build failed.' >&2
+    printf '%s\n' 'llamactl build failed.' >&2
     exit 1
 fi
 
-printf '\n%s\n' 'Build successful!'
-printf 'Binary: %s\n' "$output_path"
-
-if [ "$with_cypher" -eq 1 ]; then
-    printf '\n%s\n' 'Building cypher...'
-    if ! cargo_version=$(cargo --version 2>&1); then
-        printf '%s\n' 'Error: Cargo is not installed or not in PATH (required for --with-cypher).' >&2
-        exit 1
-    fi
-    printf 'Cargo: %s\n' "$cargo_version"
-    if ! cargo build --release --manifest-path "$project_root/cypher/Cargo.toml"; then
-        printf '%s\n' 'cypher build failed.' >&2
-        exit 1
-    fi
-    if [ "$release" -eq 1 ]; then
-        cypher_out="$resolved_out_dir/cypher"
-        cp "$project_root/cypher/target/release/cypher" "$cypher_out"
-        chmod +x "$cypher_out"
-        printf 'Cypher binary: %s\n' "$cypher_out"
-    else
-        printf 'Cypher binary: %s\n' "$project_root/cypher/target/release/cypher"
-    fi
+printf '\n%s\n' 'Building cypher...'
+printf 'Running: cargo build --release --locked --manifest-path %s\n' "$project_root/cypher/Cargo.toml"
+if ! cargo build --release --locked --manifest-path "$project_root/cypher/Cargo.toml"; then
+    printf '%s\n' 'cypher build failed.' >&2
+    exit 1
 fi
+
+if [ "$release" -eq 1 ]; then
+    cypher_out="$resolved_out_dir/cypher"
+    cp "$project_root/cypher/target/release/cypher" "$cypher_out"
+    chmod +x "$cypher_out"
+else
+    cypher_out="$project_root/cypher/target/release/cypher"
+fi
+
+printf '\n%s\n' 'Build successful!'
+printf 'llamactl binary: %s\n' "$output_path"
+printf 'cypher binary:   %s\n' "$cypher_out"

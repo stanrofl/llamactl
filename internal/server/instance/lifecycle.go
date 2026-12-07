@@ -138,7 +138,7 @@ func Stop(port int) (err error) {
 		if existing.state.Status == "stopping" {
 			owner := existing.state.Stopper
 			actual, err := inspectProcess(owner.PID)
-			if err == nil && actual == owner.Identity {
+			if err == nil && sameProcessIdentity(owner.Identity, actual) {
 				return fmt.Errorf("instance on port %d is already stopping", port)
 			}
 			if err != nil && !errors.Is(err, errProcessNotFound) {

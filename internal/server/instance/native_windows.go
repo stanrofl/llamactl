@@ -90,7 +90,7 @@ func terminateProcess(pid int, expected processIdentity, force bool) error {
 	if err != nil {
 		return err
 	}
-	if actual != expected {
+	if !sameProcessIdentity(expected, actual) {
 		return fmt.Errorf("process %d identity changed: %w", pid, errProcessNotFound)
 	}
 	// The same handle binds inspection and termination to one process object.

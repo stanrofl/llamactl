@@ -120,6 +120,26 @@ func testBinary(t *testing.T) string {
 	return binary
 }
 
+func copyTestBinary(t *testing.T, dest string) {
+	t.Helper()
+	if err := os.MkdirAll(filepath.Dir(dest), 0755); err != nil {
+		t.Fatal(err)
+	}
+	source, err := os.Open(testBinary(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	target, err := os.OpenFile(dest, os.O_CREATE|os.O_WRONLY|os.O_EXCL, 0700)
+	if err != nil {
+		source.Close()
+		t.Fatal(err)
+	}
+	_, copyErr := io.Copy(target, source)
+	if err := errors.Join(copyErr, source.Close(), target.Close()); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func registerProcessCleanup(t *testing.T, state instanceState) {
 	t.Helper()
 	t.Cleanup(func() {
@@ -516,5 +536,66 @@ func TestStopForcesTerminationWhenGracefulSignalIsIgnored(t *testing.T) {
 	}
 	if ref := readTestInstance(t, port); ref != nil {
 		t.Fatal("forced termination left state")
+	}
+}
+
+func TestStopAfterSymlinkedExecutableUpdate(t *testing.T) {
+	useTempHome(t)
+	root := t.TempDir()
+	v1Dir := filepath.Join(root, "v1")
+	v2Dir := filepath.Join(root, "v2")
+	currentLink := filepath.Join(root, "current")
+	if err := os.MkdirAll(v1Dir, 0755); err != nil {
+		t.Fatal(err)
+	}
+	v1Bin := filepath.Join(v1Dir, "python3.13")
+	copyTestBinary(t, v1Bin)
+	if err := os.Symlink("python3.13", filepath.Join(v1Dir, "python3")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(v1Dir, currentLink); err != nil {
+		t.Fatal(err)
+	}
+
+	port := freeTestPort(t)
+	launchBinary := filepath.Join(currentLink, "python3")
+	launch, err := startBackgroundForEngine(launchBinary, helperArgs("server", port, "splash-update"), "splash", "org/model", port)
+	if err != nil {
+		t.Fatal(err)
+	}
+	registerProcessCleanup(t, launch.state)
+	ready, err := waitUntilReadyAt(clientURL(port), "/health", "splash", launch.exited, 10*time.Second)
+	if err != nil || !ready {
+		t.Fatalf("helper did not become ready: ready=%t err=%v", ready, err)
+	}
+
+	v2Bin := filepath.Join(v2Dir, "python3.14")
+	copyTestBinary(t, v2Bin)
+	if err := os.Symlink("python3.14", filepath.Join(v2Dir, "python3")); err != nil {
+		t.Fatal(err)
+	}
+	nextLink := currentLink + ".next"
+	if err := os.Symlink(v2Dir, nextLink); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(nextLink, currentLink); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.RemoveAll(v1Dir); err != nil {
+		t.Fatal(err)
+	}
+
+	instances, err := List()
+	if err != nil || len(instances) != 1 || instances[0].Status != "running" {
+		t.Fatalf("expected running splash instance after update, got %+v, err=%v", instances, err)
+	}
+	if err := Stop(port); err != nil {
+		t.Fatalf("Stop failed after symlinked executable update: %v", err)
+	}
+	if _, err := matchingProcess(launch.state); !errors.Is(err, errProcessNotFound) {
+		t.Fatalf("process survived Stop after update: %v", err)
+	}
+	if ref := readTestInstance(t, port); ref != nil {
+		t.Fatal("Stop left instance state behind")
 	}
 }

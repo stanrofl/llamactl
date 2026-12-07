@@ -24,6 +24,7 @@ var errProcessNotFound = errors.New("process no longer exists or identity has ch
 
 type processIdentity struct {
 	Executable string `json:"executable"`
+	ExecPath   string `json:"exec_path,omitempty"`
 	Started    string `json:"started"`
 }
 
@@ -70,7 +71,20 @@ func newLaunchToken() (string, error) {
 }
 
 func validIdentity(identity processIdentity) bool {
-	return filepath.IsAbs(identity.Executable) && identity.Started != ""
+	if !filepath.IsAbs(identity.Executable) || identity.Started == "" {
+		return false
+	}
+	return identity.ExecPath == "" || filepath.IsAbs(identity.ExecPath)
+}
+
+func sameProcessIdentity(expected, actual processIdentity) bool {
+	if expected.Started == "" || actual.Started != expected.Started {
+		return false
+	}
+	if actual.Executable == expected.Executable {
+		return true
+	}
+	return expected.ExecPath != "" && actual.ExecPath == expected.ExecPath
 }
 
 func validEngine(e string) bool {
@@ -268,7 +282,7 @@ func matchingProcess(state instanceState) (processIdentity, error) {
 		if !isLlamaServerProcessName(identity.Executable) {
 			return processIdentity{}, errProcessNotFound
 		}
-	} else if identity != state.Identity {
+	} else if !sameProcessIdentity(state.Identity, identity) {
 		return processIdentity{}, errProcessNotFound
 	}
 	return identity, nil

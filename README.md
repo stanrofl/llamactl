@@ -20,6 +20,8 @@ A CLI tool for installing, updating, and running [llama.cpp](https://github.com/
 ./build.sh
 # Or build for release to $HOME/bin:
 ./build.sh --release
+# Include the optional cypher coding agent (requires Rust/Cargo):
+./build.sh --release --with-cypher
 ```
 
 **Windows (PowerShell):**
@@ -28,6 +30,8 @@ A CLI tool for installing, updating, and running [llama.cpp](https://github.com/
 .\build.ps1
 # Or build for release to $HOME/bin:
 .\build.ps1 -Release
+# Include the optional cypher coding agent (requires Rust/Cargo):
+.\build.ps1 -Release -WithCypher
 ```
 
 ### 3. Install Inference Engines
@@ -67,6 +71,7 @@ history; a missing or ambiguous number is rejected.
 ```sh
 llamactl <profile> [options]
 llamactl --model <org/model[:quant]> [options]
+llamactl cypher [<profile>] [options] [-- <cypher-args...>]
 llamactl stop [--port <number>]
 llamactl list
 llamactl install [--engine <llama.cpp|splash|all>]
@@ -110,6 +115,15 @@ llamactl stop
 
 # List tracked background servers
 llamactl list
+
+# Launch cypher (reuses a running server on --port or starts agentic; writing/rp/va launch in chat mode)
+llamactl cypher
+
+# Launch cypher with a writing profile (automatically uses --mode chat)
+llamactl cypher writing
+
+# Launch cypher with a custom port, ephemeral server, and pass-through cypher args
+llamactl cypher --port 8889 --ephemeral -- --sandbox read-only "Fix failing unit tests"
 ```
 
 Options can appear before or after the profile name, and `--flag=value` syntax is supported. A profile name cannot be combined with `--model`.
@@ -118,14 +132,14 @@ Options can appear before or after the profile name, and `--flag=value` syntax i
 
 Each background instance is managed by its port. Start multiple instances on
 different ports, subject to available GPU and system memory. Starting another
-managed instance on an occupied port fails without changing its state or log.
+managed instance on an occupied port fails without changing its state.
 All instances continue to listen on `0.0.0.0` for network-wide access.
 
 Use `llamactl stop --port 9000` (or `llamactl --port 9000 stop`) to stop only that
 instance. Bare `llamactl stop` always targets port `8888`; it does not select an
 arbitrary instance or stop every instance. Only `--port` is accepted with `stop`.
 Use `llamactl list` to show tracked background instances in port order, with
-their model identifier, PID, running/stopping/stale/unknown status, and log path.
+their model identifier, PID, and running/stopping/stale/unknown status.
 For older live records without a stored model identifier, `list` queries the
 server endpoint when available. Legacy instances are marked as such. Corrupt
 state and process-inspection errors are displayed and cause the command to
@@ -134,22 +148,20 @@ Foreground instances started with `--verbose` remain terminal-managed and
 are not included in the list; they should be stopped from their terminal.
 Instances started outside llamactl are not listed.
 
-Background state and logs are stored separately for each port:
+Background state is stored separately for each port:
 
 - `~/.llamactl/llama-server-<port>.json`: process identity and lifecycle state.
-- `~/.llamactl/llama-server-<port>.log`: server output.
 - `~/.llamactl/state.lock`: shared metadata lock; do not delete this file while
   commands are running.
 
-Logs are retained after stopping and truncated when a new instance starts on
-the same port. State changes are protected by a cross-process lock. New
+State changes are protected by a cross-process lock. New
 instances record their executable and process creation identity so stale PID
 files do not identify an unrelated process merely because its name matches.
 Inspection errors and corrupt or conflicting state are reported rather than
 silently discarded.
 
 Instances started by older versions using `~/.llamactl/llama-server.pid` remain
-stoppable by their recorded port. Their shared `llama-server.log` is preserved.
+stoppable by their recorded port.
 Stopping a legacy instance prints a warning: its original creation identity was
 not recorded, so it cannot receive the same PID-reuse verification as a new
 instance. A stop in progress may upgrade the legacy record's representation
@@ -168,4 +180,5 @@ start/stop commands; do not mix old and new versions concurrently.
 | `--template <path>` | Path to a custom Jinja chat template file |
 | `--multimodal` | Enable multimodal projection (`mmproj` / vision is disabled by default) |
 | `--disable-reasoning` | Disable model reasoning (`--reasoning off` / `--reasoning-effort none`) |
-| `--verbose` | Run in the foreground with console output instead of background mode (background logs: `~/.llamactl/llama-server-<port>.log`) |
+| `--ephemeral` | Stop the server when `cypher` exits (only if started by `llamactl cypher`) |
+| `--verbose` | Run in the foreground with console output instead of background mode |

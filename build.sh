@@ -4,16 +4,21 @@ set -eu
 
 usage() {
     printf '%s\n' \
-        'Usage: ./build.sh [--release]' \
-        '  --release   Write the binary to $HOME/bin'
+        'Usage: ./build.sh [--release] [--with-cypher]' \
+        '  --release      Write binaries to $HOME/bin' \
+        '  --with-cypher  Also build the optional cypher coding agent (requires Rust/Cargo)'
 }
 
 release=0
+with_cypher=0
 
 while [ "$#" -gt 0 ]; do
     case "$1" in
         --release)
             release=1
+            ;;
+        --with-cypher)
+            with_cypher=1
             ;;
         --help|-h)
             usage
@@ -74,3 +79,24 @@ fi
 
 printf '\n%s\n' 'Build successful!'
 printf 'Binary: %s\n' "$output_path"
+
+if [ "$with_cypher" -eq 1 ]; then
+    printf '\n%s\n' 'Building cypher...'
+    if ! cargo_version=$(cargo --version 2>&1); then
+        printf '%s\n' 'Error: Cargo is not installed or not in PATH (required for --with-cypher).' >&2
+        exit 1
+    fi
+    printf 'Cargo: %s\n' "$cargo_version"
+    if ! cargo build --release --manifest-path "$project_root/cypher/Cargo.toml"; then
+        printf '%s\n' 'cypher build failed.' >&2
+        exit 1
+    fi
+    if [ "$release" -eq 1 ]; then
+        cypher_out="$resolved_out_dir/cypher"
+        cp "$project_root/cypher/target/release/cypher" "$cypher_out"
+        chmod +x "$cypher_out"
+        printf 'Cypher binary: %s\n' "$cypher_out"
+    else
+        printf 'Cypher binary: %s\n' "$project_root/cypher/target/release/cypher"
+    fi
+fi

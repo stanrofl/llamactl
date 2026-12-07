@@ -101,7 +101,7 @@ func TestParseArgsHelpAndVersionCommands(t *testing.T) {
 func TestPrintInstanceList(t *testing.T) {
 	var output bytes.Buffer
 	instances := []server.InstanceInfo{
-		{Port: 9000, Engine: "splash", Model: "org/model:Q4_K_M", PID: 123, Status: "running", LogPath: "/tmp/llama-server-9000.log"},
+		{Port: 9000, Engine: "splash", Model: "org/model:Q4_K_M", PID: 123, Status: "running"},
 		{Port: 8888, Engine: "llama.cpp", PID: 456, Status: "stale", Legacy: true, Problem: "process identity changed"},
 	}
 	if err := printInstanceList(&output, instances); err != nil {
@@ -109,8 +109,8 @@ func TestPrintInstanceList(t *testing.T) {
 	}
 	text := output.String()
 	for _, want := range []string{
-		"PORT\tENGINE\tMODEL\tPID\tSTATUS\tLOG",
-		"9000\tsplash\torg/model:Q4_K_M\t123\trunning\t/tmp/llama-server-9000.log",
+		"PORT\tENGINE\tMODEL\tPID\tSTATUS",
+		"9000\tsplash\torg/model:Q4_K_M\t123\trunning",
 		"8888\tllama.cpp\t-\t456\tstale (legacy)",
 		"process identity changed",
 	} {
@@ -319,6 +319,53 @@ func TestParseArgsStopCommand(t *testing.T) {
 	} {
 		if _, err := parseArgs(args); err == nil {
 			t.Errorf("expected stop combined with arguments %v to be rejected", args)
+		}
+	}
+}
+
+func TestParseArgsCypherCommand(t *testing.T) {
+	opts, err := parseArgs([]string{"cypher"})
+	if err != nil {
+		t.Fatalf("unexpected error for bare cypher: %v", err)
+	}
+	if !opts.cypherMode || opts.profile != "agentic" || opts.port != 8888 || opts.ephemeral {
+		t.Fatalf("unexpected bare cypher options: %+v", opts)
+	}
+
+	opts, err = parseArgs([]string{"cypher", "thinking", "--port", "9001", "--ephemeral", "--", "--sandbox", "read-only", "fix tests"})
+	if err != nil {
+		t.Fatalf("unexpected error for cypher with args: %v", err)
+	}
+	if !opts.cypherMode || opts.profile != "thinking" || opts.port != 9001 || !opts.ephemeral {
+		t.Fatalf("unexpected cypher options: %+v", opts)
+	}
+	wantPassThrough := []string{"--sandbox", "read-only", "fix tests"}
+	if len(opts.cypherArgs) != len(wantPassThrough) {
+		t.Fatalf("cypherArgs = %v, want %v", opts.cypherArgs, wantPassThrough)
+	}
+	for i := range wantPassThrough {
+		if opts.cypherArgs[i] != wantPassThrough[i] {
+			t.Fatalf("cypherArgs[%d] = %q, want %q", i, opts.cypherArgs[i], wantPassThrough[i])
+		}
+	}
+
+	opts, err = parseArgs([]string{"cypher", "--model", "org/model:Q4_K_M", "--ctx", "65536"})
+	if err != nil {
+		t.Fatalf("unexpected error for cypher --model: %v", err)
+	}
+	if opts.model != "org/model:Q4_K_M" || opts.ctxSize != 65536 {
+		t.Fatalf("unexpected cypher --model options: %+v", opts)
+	}
+
+	for _, args := range [][]string{
+		{"--port", "9000", "cypher"},
+		{"cypher", "--verbose"},
+		{"cypher", "thinking", "--model", "org/model"},
+		{"cypher", "agentic", "extra"},
+		{"cypher", "--port", "0"},
+	} {
+		if _, err := parseArgs(args); err == nil {
+			t.Errorf("expected cypher args %v to be rejected", args)
 		}
 	}
 }

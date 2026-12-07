@@ -391,10 +391,16 @@ func TestBuildSplashArgsForConfig(t *testing.T) {
 		"--max-context":        "262144",
 		"--reasoning-effort":   "none",
 		"--chat-template-file": "chat.jinja",
+		"--kv-format":          "bf16",
+		"--cached-states":      "exact",
+		"--activations":        "bf16",
 	} {
 		if !hasArgPair(args, flag, value) {
 			t.Errorf("expected %s %s in splash args: %v", flag, value, args)
 		}
+	}
+	if !hasArg(args, "--disable-ane") {
+		t.Errorf("expected --disable-ane in splash args for agentic: %v", args)
 	}
 	if !hasArg(args, "--language-only") {
 		t.Errorf("expected --language-only when multimodal is false: %v", args)
@@ -416,6 +422,13 @@ func TestBuildSplashArgsForConfig(t *testing.T) {
 	}
 	if hasArg(multimodalArgs, "--reasoning-effort") {
 		t.Errorf("did not expect --reasoning-effort when disableReasoning is false: %v", multimodalArgs)
+	}
+
+	thinkingArgs := buildSplashArgsForConfig(modelConfigs["thinking"], 262144, 1.0, 8888, "", false, false)
+	for _, splashFlag := range []string{"--kv-format", "--cached-states", "--activations", "--disable-ane"} {
+		if hasArg(thinkingArgs, splashFlag) {
+			t.Errorf("did not expect %s when Splash overrides are unset: %v", splashFlag, thinkingArgs)
+		}
 	}
 }
 

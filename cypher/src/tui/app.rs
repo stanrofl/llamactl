@@ -1,0 +1,1230 @@
+use std::collections::VecDeque;
+use std::path::Path;
+use std::time::Instant;
+
+use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+use tui_textarea::TextArea;
+
+use crate::agent::events::{describe_call, AgentEvent};
+use crate::agent::runtime::{ApprovalDecision, ApprovalPrompt};
+use crate::config::{AgentMode, SandboxMode};
+use crate::llm::Message;
+use crate::tools::OutputStream;
+
+const MAX_ENTRIES: usize = 512;
+const MAX_TRANSCRIPT_BYTES: usize = 256 * 1024;
+const MAX_ENTRY_BYTES: usize = 4096;
+const MAX_PROSE_ENTRY_BYTES: usize = 64 * 1024;
+const MAX_INPUT_BYTES: usize = 64 * 1024;
+const MAX_CALL_OUTPUT_BYTES: usize = 16 * 1024;
+const MAX_INPUT_HISTORY: usize = 200;
+const CLIPPED_OUTPUT: &str = "[... output clipped; latest output below ...]";
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CompletionItem {
+    pub replace_prefix: String,
+    pub insertion: String,
+    pub description: String,
+}
+
+pub const SLASH_COMMANDS: &[(&str, &str)] = &[
+    ("/help", "Show available commands and shortcuts"),
+    ("/mode", "Show or switch mode: /mode [agent|chat]"),
+    ("/preset", "Show or apply a preset: /preset [name]"),
+    ("/system", "Show or set system prompt: /system [text]"),
+    ("/retry", "Regenerate the last assistant response"),
+    ("/edit", "Edit the last user prompt and rerun"),
+    ("/undo", "Remove the last user turn from history"),
+    (
+        "/attach",
+        "Attach a workspace file to context: /attach <path>",
+    ),
+    ("/export", "Export conversation as Markdown: /export <path>"),
+    ("/copy", "Copy last reply (or '/copy code') to clipboard"),
+    ("/thinking", "Toggle collapsed thinking blocks (Ctrl+T)"),
+    ("/mouse", "Toggle terminal mouse capture for text selection"),
+    ("/sessions", "List recent saved sessions"),
+    ("/resume", "Resume a saved session: /resume [id|latest]"),
+    ("/compact", "Summarize older turns in memory"),
+    ("/model", "Show or switch model: /model [name]"),
+    (
+        "/sandbox",
+        "Show or switch sandbox: /sandbox [read-only|workspace-write|off]",
+    ),
+    ("/clear", "Clear conversation and start fresh log"),
+    ("/quit", "Exit Cypher"),
+];
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum Action {
+    None,
+    /// The input is ready to send; the caller takes it with `take_input`.
+    Submit,
+    /// Answers the pending approval request.
+    Answer(ApprovalDecision),
+    Cancel,
+    Quit,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EntryKind {
+    User,
+    Assistant,
+    Thinking,
+    Tool,
+    Diff,
+    Stdout,
+    Stderr,
+    Status,
+    Error,
+}
+
+pub struct Entry {
+    pub kind: EntryKind,
+    pub text: String,
+    /// Wrapped line count at a width, kept by the renderer and cleared when `text` changes.
+    pub(super) height: Option<(u16, usize)>,
+}
+
+impl Entry {
+    fn new(kind: EntryKind, text: String) -> Self {
+        Self {
+            kind,
+            text,
+            height: None,
+        }
+    }
+
+    fn text_mut(&mut self) -> &mut String {
+        self.height = None;
+        &mut self.text
+    }
+}
+
+fn new_textarea() -> TextArea<'static> {
+    let mut textarea = TextArea::default();
+    textarea.set_cursor_line_style(ratatui::style::Style::default());
+    textarea
+}
+
+pub struct App {
+    pub mode: AgentMode,
+    pub model: String,
+    pub shell: String,
+    pub sandbox_mode: SandboxMode,
+    pub context_window: usize,
+    pub current_tokens: usize,
+    pub thinking_collapsed: bool,
+    pub tools_collapsed: bool,
+    pub mouse_capture: bool,
+    pub entries: VecDeque<Entry>,
+    pub textarea: TextArea<'static>,
+    pub active: bool,
+    pub approval: Option<ApprovalPrompt>,
+    pub scroll: usize,
+    pub workspace_files: Vec<String>,
+    pub last_tok_per_sec: Option<f64>,
+    pub last_ttft_ms: Option<u64>,
+    turn_started: Option<Instant>,
+    first_token_at: Option<Instant>,
+    streamed_chars: usize,
+    input_history: Vec<String>,
+    history_cursor: Option<usize>,
+    history_draft: String,
+    shell_active: bool,
+    bytes: usize,
+    call_output: usize,
+    tail: Option<usize>,
+    streamed: bool,
+}
+
+impl App {
+    pub fn new(model: String, shell: String) -> Self {
+        Self {
+            mode: AgentMode::Agent,
+            model,
+            shell,
+            sandbox_mode: SandboxMode::WorkspaceWrite,
+            context_window: 0,
+            current_tokens: 0,
+            thinking_collapsed: true,
+            tools_collapsed: false,
+            mouse_capture: true,
+            entries: VecDeque::new(),
+            textarea: new_textarea(),
+            active: false,
+            approval: None,
+            scroll: 0,
+            workspace_files: Vec::new(),
+            last_tok_per_sec: None,
+            last_ttft_ms: None,
+            turn_started: None,
+            first_token_at: None,
+            streamed_chars: 0,
+            input_history: Vec::new(),
+            history_cursor: None,
+            history_draft: String::new(),
+            shell_active: false,
+            bytes: 0,
+            call_output: 0,
+            tail: None,
+            streamed: false,
+        }
+    }
+
+    pub fn with_mode(mut self, mode: AgentMode) -> Self {
+        self.mode = mode;
+        self
+    }
+
+    pub fn with_context_window(mut self, context_window: usize) -> Self {
+        self.context_window = context_window;
+        self
+    }
+
+    pub fn with_sandbox_mode(mut self, mode: SandboxMode) -> Self {
+        self.sandbox_mode = mode;
+        self
+    }
+
+    pub fn reload_from_history(&mut self, history: &[Message]) {
+        self.entries.clear();
+        self.bytes = 0;
+        self.scroll = 0;
+        self.load_history(history);
+    }
+
+    pub fn load_history(&mut self, history: &[Message]) {
+        for message in history {
+            match message {
+                Message::System { .. } => {}
+                Message::User { content } => self.push(EntryKind::User, content.clone()),
+                Message::Assistant {
+                    content,
+                    tool_calls,
+                    ..
+                } => {
+                    if let Some(text) = content.as_deref().filter(|s| !s.is_empty()) {
+                        self.push(EntryKind::Assistant, text.to_owned());
+                    }
+                    for call in tool_calls {
+                        self.push(EntryKind::Tool, describe_call(call));
+                    }
+                }
+                Message::Tool { content, .. } => {
+                    let line = content.lines().next().unwrap_or_default().to_owned();
+                    let kind = if content.starts_with("Error:") {
+                        EntryKind::Error
+                    } else {
+                        EntryKind::Status
+                    };
+                    self.push(kind, line);
+                }
+            }
+        }
+    }
+
+    pub fn set_textarea_text(&mut self, text: &str) {
+        self.textarea = new_textarea();
+        self.textarea.insert_str(text);
+    }
+
+    pub fn refresh_workspace_files(&mut self, root: &Path) {
+        let mut files = Vec::new();
+        collect_workspace_paths(root, root, &mut files, 2000);
+        files.sort();
+        self.workspace_files = files;
+    }
+
+    pub fn completions(&self) -> Vec<CompletionItem> {
+        if self.active || self.approval.is_some() {
+            return Vec::new();
+        }
+        let text = self.input_text();
+        if text.starts_with('/') && !text.contains('\n') && !text.contains(' ') {
+            return SLASH_COMMANDS
+                .iter()
+                .filter(|(cmd, _)| cmd.starts_with(&text))
+                .take(6)
+                .map(|(cmd, desc)| CompletionItem {
+                    replace_prefix: text.clone(),
+                    insertion: (*cmd).to_owned(),
+                    description: (*desc).to_owned(),
+                })
+                .collect();
+        }
+        if self.mode == AgentMode::Agent {
+            if let Some(token) = at_token_at_cursor(&self.textarea) {
+                let query = &token[1..];
+                return self
+                    .workspace_files
+                    .iter()
+                    .filter(|path| {
+                        query.is_empty()
+                            || path
+                                .to_ascii_lowercase()
+                                .contains(&query.to_ascii_lowercase())
+                    })
+                    .take(6)
+                    .map(|path| CompletionItem {
+                        replace_prefix: token.clone(),
+                        insertion: format!("@{path}"),
+                        description: "workspace file".to_owned(),
+                    })
+                    .collect();
+            }
+        }
+        Vec::new()
+    }
+
+    pub fn toggle_thinking(&mut self) {
+        self.thinking_collapsed = !self.thinking_collapsed;
+        for entry in &mut self.entries {
+            if entry.kind == EntryKind::Thinking {
+                entry.height = None;
+            }
+        }
+    }
+
+    pub fn toggle_tools_collapsed(&mut self) {
+        self.tools_collapsed = !self.tools_collapsed;
+        for entry in &mut self.entries {
+            if matches!(entry.kind, EntryKind::Stdout | EntryKind::Stderr) {
+                entry.height = None;
+            }
+        }
+    }
+
+    pub fn last_assistant_text(&self) -> Option<&str> {
+        self.entries
+            .iter()
+            .rev()
+            .find(|entry| entry.kind == EntryKind::Assistant)
+            .map(|entry| entry.text.as_str())
+    }
+
+    pub fn last_assistant_code_block(&self) -> Option<String> {
+        let text = self.last_assistant_text()?;
+        let mut last_block = None;
+        let mut current: Option<String> = None;
+        for line in text.lines() {
+            if line.trim_start().starts_with("```") {
+                if let Some(buf) = current.take() {
+                    last_block = Some(buf);
+                } else {
+                    current = Some(String::new());
+                }
+            } else if let Some(buf) = current.as_mut() {
+                if !buf.is_empty() {
+                    buf.push('\n');
+                }
+                buf.push_str(line);
+            }
+        }
+        last_block
+    }
+
+    pub fn live_tok_per_sec(&self) -> Option<f64> {
+        if let (Some(first), true) = (self.first_token_at, self.active && self.streamed_chars > 0) {
+            let elapsed = first.elapsed().as_secs_f64();
+            if elapsed >= 0.25 {
+                let est_tokens = self.streamed_chars as f64 / 3.5;
+                return Some(est_tokens / elapsed);
+            }
+        }
+        self.last_tok_per_sec
+    }
+
+    pub fn input_text(&self) -> String {
+        self.textarea.lines().join("\n")
+    }
+
+    pub fn scroll_up(&mut self, lines: usize) {
+        self.scroll = self.scroll.saturating_add(lines);
+    }
+
+    pub fn scroll_down(&mut self, lines: usize) {
+        self.scroll = self.scroll.saturating_sub(lines);
+    }
+
+    pub fn begin_turn(&mut self, prompt: String) {
+        self.active = true;
+        self.scroll = 0;
+        self.turn_started = Some(Instant::now());
+        self.first_token_at = None;
+        self.streamed_chars = 0;
+        self.push(EntryKind::User, prompt);
+    }
+
+    /// Shows the approval modal for `prompt`.
+    pub fn request_approval(&mut self, prompt: ApprovalPrompt) {
+        self.approval = Some(prompt);
+        self.scroll = 0;
+    }
+
+    pub fn key(&mut self, key: KeyEvent) -> Action {
+        if key.kind == KeyEventKind::Release {
+            return Action::None;
+        }
+        if key.modifiers.contains(KeyModifiers::CONTROL)
+            && matches!(key.code, KeyCode::Char('c' | 'C'))
+        {
+            return if self.active {
+                Action::Cancel
+            } else {
+                Action::Quit
+            };
+        }
+        if self.approval.is_some() {
+            return match key.code {
+                KeyCode::Char('y' | 'Y') => {
+                    self.approval = None;
+                    Action::Answer(ApprovalDecision::AllowOnce)
+                }
+                KeyCode::Char('a' | 'A') => {
+                    self.approval = None;
+                    Action::Answer(ApprovalDecision::AllowForSession)
+                }
+                KeyCode::Char('n' | 'N') | KeyCode::Esc => {
+                    self.approval = None;
+                    Action::Answer(ApprovalDecision::Deny)
+                }
+                _ => Action::None,
+            };
+        }
+        if key.modifiers.contains(KeyModifiers::CONTROL)
+            && matches!(key.code, KeyCode::Char('t' | 'T'))
+        {
+            self.toggle_thinking();
+            return Action::None;
+        }
+        if key.modifiers.contains(KeyModifiers::CONTROL)
+            && matches!(key.code, KeyCode::Char('o' | 'O'))
+        {
+            self.toggle_tools_collapsed();
+            return Action::None;
+        }
+        match key.code {
+            KeyCode::Esc if !self.active => Action::Quit,
+            KeyCode::PageUp => {
+                self.scroll_up(10);
+                Action::None
+            }
+            KeyCode::PageDown => {
+                self.scroll_down(10);
+                Action::None
+            }
+            KeyCode::End if self.active || (self.scroll > 0 && self.input_text().is_empty()) => {
+                self.scroll = 0;
+                Action::None
+            }
+            _ if self.active => Action::None,
+            KeyCode::Tab => {
+                self.apply_top_completion();
+                Action::None
+            }
+            KeyCode::Up if self.textarea.cursor().0 == 0 => {
+                self.history_prev();
+                Action::None
+            }
+            KeyCode::Down
+                if self.history_cursor.is_some()
+                    && self.textarea.cursor().0 + 1 >= self.textarea.lines().len() =>
+            {
+                self.history_next();
+                Action::None
+            }
+            KeyCode::Enter
+                if key
+                    .modifiers
+                    .intersects(KeyModifiers::SHIFT | KeyModifiers::ALT) =>
+            {
+                if self.input_text().len() < MAX_INPUT_BYTES {
+                    self.textarea.insert_newline();
+                }
+                Action::None
+            }
+            KeyCode::Enter => {
+                if self.input_text().trim().is_empty() {
+                    Action::None
+                } else {
+                    Action::Submit
+                }
+            }
+            // Windows reports AltGr as Ctrl+Alt, and those keys type text.
+            KeyCode::Char(character)
+                if key.modifiers.contains(KeyModifiers::CONTROL)
+                    && key.modifiers.contains(KeyModifiers::ALT) =>
+            {
+                if self.input_text().len() + character.len_utf8() <= MAX_INPUT_BYTES {
+                    self.textarea.insert_char(character);
+                }
+                Action::None
+            }
+            KeyCode::Char('u' | 'U') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                self.textarea = new_textarea();
+                self.history_cursor = None;
+                Action::None
+            }
+            KeyCode::Char(character)
+                if !key.modifiers.contains(KeyModifiers::CONTROL)
+                    && !key.modifiers.contains(KeyModifiers::ALT) =>
+            {
+                if self.input_text().len() + character.len_utf8() <= MAX_INPUT_BYTES {
+                    self.textarea.insert_char(character);
+                }
+                Action::None
+            }
+            _ => {
+                self.textarea.input(key);
+                Action::None
+            }
+        }
+    }
+
+    fn apply_top_completion(&mut self) {
+        let Some(item) = self.completions().into_iter().next() else {
+            return;
+        };
+        if item.replace_prefix.starts_with('/') {
+            let suffix = if matches!(
+                item.insertion.as_str(),
+                "/mode"
+                    | "/preset"
+                    | "/system"
+                    | "/attach"
+                    | "/export"
+                    | "/resume"
+                    | "/model"
+                    | "/sandbox"
+            ) {
+                " "
+            } else {
+                ""
+            };
+            self.set_textarea_text(&format!("{}{suffix}", item.insertion));
+            return;
+        }
+        // Replace the `@...` token immediately before the cursor.
+        let (row, col) = self.textarea.cursor();
+        let mut lines: Vec<String> = self.textarea.lines().to_vec();
+        if let Some(line) = lines.get_mut(row) {
+            let char_idx: usize = line
+                .char_indices()
+                .nth(col)
+                .map_or(line.len(), |(idx, _)| idx);
+            let prefix_len = item.replace_prefix.len();
+            if char_idx >= prefix_len {
+                let start = char_idx - prefix_len;
+                if line[start..char_idx] == item.replace_prefix {
+                    line.replace_range(start..char_idx, &format!("{} ", item.insertion));
+                    let new_text = lines.join("\n");
+                    self.set_textarea_text(&new_text);
+                }
+            }
+        }
+    }
+
+    fn history_prev(&mut self) {
+        if self.input_history.is_empty() {
+            return;
+        }
+        let next_idx = match self.history_cursor {
+            None => {
+                self.history_draft = self.input_text();
+                self.input_history.len() - 1
+            }
+            Some(0) => 0,
+            Some(idx) => idx - 1,
+        };
+        self.history_cursor = Some(next_idx);
+        let value = self.input_history[next_idx].clone();
+        self.set_textarea_text(&value);
+    }
+
+    fn history_next(&mut self) {
+        let Some(idx) = self.history_cursor else {
+            return;
+        };
+        if idx + 1 >= self.input_history.len() {
+            self.history_cursor = None;
+            let draft = std::mem::take(&mut self.history_draft);
+            self.set_textarea_text(&draft);
+        } else {
+            let next_idx = idx + 1;
+            self.history_cursor = Some(next_idx);
+            let value = self.input_history[next_idx].clone();
+            self.set_textarea_text(&value);
+        }
+    }
+
+    pub fn take_input(&mut self) -> String {
+        let text = self.input_text();
+        if !text.trim().is_empty()
+            && self.input_history.last().map(String::as_str) != Some(text.as_str())
+        {
+            self.input_history.push(text.clone());
+            if self.input_history.len() > MAX_INPUT_HISTORY {
+                self.input_history.remove(0);
+            }
+        }
+        self.history_cursor = None;
+        self.history_draft.clear();
+        self.textarea = new_textarea();
+        text
+    }
+
+    pub fn paste(&mut self, text: &str) {
+        if self.active {
+            return;
+        }
+        let current_len = self.input_text().len();
+        let mut accepted = String::new();
+        for character in text.replace("\r\n", "\n").chars() {
+            let character = match character {
+                '\r' | '\n' => '\n',
+                other if other.is_control() => ' ',
+                other => other,
+            };
+            if current_len + accepted.len() + character.len_utf8() > MAX_INPUT_BYTES {
+                break;
+            }
+            accepted.push(character);
+        }
+        self.textarea.insert_str(&accepted);
+    }
+
+    pub fn clear(&mut self) {
+        self.entries.clear();
+        self.bytes = 0;
+        self.scroll = 0;
+        self.push(EntryKind::Status, "Conversation cleared".to_owned());
+    }
+
+    pub fn apply(&mut self, event: AgentEvent) {
+        match event {
+            AgentEvent::AssistantDelta(text) => {
+                let text = display_text(text);
+                self.note_stream_delta(&text);
+                self.append(EntryKind::Assistant, &text);
+            }
+            AgentEvent::ReasoningDelta(text) => {
+                let text = display_text(text);
+                self.note_stream_delta(&text);
+                self.append(EntryKind::Thinking, &text);
+            }
+            AgentEvent::ToolStarted(call) => {
+                self.shell_active = call.function.name == self.shell;
+                self.call_output = 0;
+                self.tail = None;
+                self.streamed = false;
+                self.push(EntryKind::Tool, describe_call(&call));
+            }
+            AgentEvent::ToolOutput { stream, chunk, .. } => {
+                let kind = match stream {
+                    OutputStream::Stdout => EntryKind::Stdout,
+                    OutputStream::Stderr => EntryKind::Stderr,
+                };
+                self.streamed = true;
+                self.tool_output(kind, &display_text(chunk));
+            }
+            AgentEvent::ToolFinished(result) => {
+                self.shell_active = false;
+                // Streamed output is already shown; keep only the status line.
+                let content = if std::mem::take(&mut self.streamed) {
+                    result.content.lines().next().unwrap_or_default().to_owned()
+                } else {
+                    result.content
+                };
+                self.push(
+                    if result.is_error {
+                        EntryKind::Error
+                    } else {
+                        EntryKind::Status
+                    },
+                    content,
+                );
+                if let Some(diff) = result.diff {
+                    if !diff.is_empty() {
+                        self.push(EntryKind::Diff, diff);
+                    }
+                }
+            }
+            AgentEvent::Status(text) => {
+                self.push(EntryKind::Status, text);
+            }
+            AgentEvent::Error(error) => {
+                self.finish_telemetry();
+                self.active = false;
+                self.approval = None;
+                self.push(EntryKind::Error, error.to_string());
+            }
+            AgentEvent::Cancelled => {
+                self.finish_telemetry();
+                self.active = false;
+                self.approval = None;
+                let message = if self.shell_active {
+                    "Turn cancelled; shell resetting to workspace root"
+                } else {
+                    "Turn cancelled"
+                };
+                self.shell_active = false;
+                self.push(EntryKind::Status, message.to_owned());
+            }
+            AgentEvent::Completed => {
+                self.finish_telemetry();
+                self.active = false;
+                self.approval = None;
+                self.push(EntryKind::Status, "Turn complete".to_owned());
+            }
+        }
+    }
+
+    fn note_stream_delta(&mut self, text: &str) {
+        if text.is_empty() {
+            return;
+        }
+        if self.first_token_at.is_none() {
+            let now = Instant::now();
+            self.first_token_at = Some(now);
+            if let Some(started) = self.turn_started {
+                self.last_ttft_ms = Some(now.saturating_duration_since(started).as_millis() as u64);
+            }
+        }
+        self.streamed_chars = self.streamed_chars.saturating_add(text.chars().count());
+    }
+
+    fn finish_telemetry(&mut self) {
+        if let Some(first) = self.first_token_at.take() {
+            let elapsed = first.elapsed().as_secs_f64();
+            if elapsed > 0.05 && self.streamed_chars > 0 {
+                self.last_tok_per_sec = Some((self.streamed_chars as f64 / 3.5) / elapsed);
+            }
+        }
+        self.turn_started = None;
+    }
+
+    pub fn push(&mut self, kind: EntryKind, text: String) {
+        let limit = entry_limit(kind);
+        let text = display_text(text);
+        let text = if text.len() > limit {
+            format!("{} [clipped]", prefix(&text, limit - 10))
+        } else {
+            text
+        };
+        self.bytes += text.len();
+        self.entries.push_back(Entry::new(kind, text));
+        self.trim();
+    }
+
+    /// Adds text to the transcript, continuing the last entry when it has the same kind.
+    fn append(&mut self, kind: EntryKind, mut text: &str) {
+        let limit = entry_limit(kind);
+        while !text.is_empty() {
+            let room = match self.entries.back() {
+                Some(last) if last.kind == kind => limit.saturating_sub(last.text.len()),
+                _ => 0,
+            };
+            let continues = !prefix(text, room).is_empty();
+            let part = prefix(text, if continues { room } else { limit });
+            match self.entries.back_mut() {
+                Some(last) if continues => last.text_mut().push_str(part),
+                _ => self.entries.push_back(Entry::new(kind, part.to_owned())),
+            }
+            self.bytes += part.len();
+            text = &text[part.len()..];
+        }
+        self.trim();
+    }
+
+    /// Shows a call's first MAX_CALL_OUTPUT_BYTES, then only its latest MAX_ENTRY_BYTES.
+    fn tool_output(&mut self, kind: EntryKind, text: &str) {
+        let mut rest = text;
+        if self.tail.is_none() {
+            let head = prefix(rest, MAX_CALL_OUTPUT_BYTES.saturating_sub(self.call_output));
+            self.call_output += head.len();
+            self.append(kind, head);
+            rest = &rest[head.len()..];
+            if rest.is_empty() {
+                return;
+            }
+            self.push(EntryKind::Status, CLIPPED_OUTPUT.to_owned());
+            self.tail = Some(0);
+        }
+        let mut count = self.tail.unwrap_or_default().min(self.entries.len());
+        match self.entries.back_mut() {
+            Some(last) if count > 0 && last.kind == kind => last.text_mut().push_str(rest),
+            _ => {
+                self.entries.push_back(Entry::new(kind, rest.to_owned()));
+                count += 1;
+            }
+        }
+        self.bytes += rest.len();
+        let tail_bytes: usize = self
+            .entries
+            .iter()
+            .rev()
+            .take(count)
+            .map(|entry| entry.text.len())
+            .sum();
+        let mut excess = tail_bytes.saturating_sub(MAX_ENTRY_BYTES);
+        while excess > 0 && count > 0 {
+            let index = self.entries.len() - count;
+            let entry = &mut self.entries[index];
+            if entry.text.len() <= excess {
+                excess -= entry.text.len();
+                self.bytes -= entry.text.len();
+                self.entries.remove(index);
+                count -= 1;
+            } else {
+                let mut cut = excess;
+                while !entry.text.is_char_boundary(cut) {
+                    cut += 1;
+                }
+                entry.text_mut().drain(..cut);
+                self.bytes -= cut;
+                excess = 0;
+            }
+        }
+        self.tail = Some(count);
+        self.trim();
+    }
+
+    fn trim(&mut self) {
+        while self.entries.len() > MAX_ENTRIES || self.bytes > MAX_TRANSCRIPT_BYTES {
+            if let Some(entry) = self.entries.pop_front() {
+                self.bytes -= entry.text.len();
+            }
+        }
+    }
+}
+
+fn entry_limit(kind: EntryKind) -> usize {
+    match kind {
+        EntryKind::User | EntryKind::Assistant | EntryKind::Thinking => MAX_PROSE_ENTRY_BYTES,
+        _ => MAX_ENTRY_BYTES,
+    }
+}
+
+fn at_token_at_cursor(textarea: &TextArea<'static>) -> Option<String> {
+    let (row, col) = textarea.cursor();
+    let line = textarea.lines().get(row)?;
+    let byte_idx = line
+        .char_indices()
+        .nth(col)
+        .map_or(line.len(), |(idx, _)| idx);
+    let before = &line[..byte_idx];
+    let token_start = before.rfind(char::is_whitespace).map_or(0, |idx| idx + 1);
+    let token = &before[token_start..];
+    token.starts_with('@').then(|| token.to_owned())
+}
+
+fn collect_workspace_paths(root: &Path, dir: &Path, out: &mut Vec<String>, limit: usize) {
+    if out.len() >= limit {
+        return;
+    }
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        if out.len() >= limit {
+            break;
+        }
+        let path = entry.path();
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
+        if ft.is_symlink() {
+            continue;
+        }
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if ft.is_dir() {
+            if matches!(name.as_ref(), ".git" | "target" | "node_modules" | ".hg") {
+                continue;
+            }
+            collect_workspace_paths(root, &path, out, limit);
+        } else if ft.is_file() {
+            if let Ok(rel) = path.strip_prefix(root) {
+                out.push(rel.to_string_lossy().replace('\\', "/"));
+            }
+        }
+    }
+}
+
+fn display_text(text: String) -> String {
+    text.chars()
+        .filter(|character| *character != '\r')
+        .map(|character| {
+            if character.is_control() && character != '\n' {
+                ' '
+            } else {
+                character
+            }
+        })
+        .collect()
+}
+
+fn prefix(text: &str, limit: usize) -> &str {
+    let mut end = text.len().min(limit);
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    &text[..end]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::agent::runtime::ApprovalKind;
+    use crate::llm::ToolCall;
+    use crate::tools::ToolResult;
+
+    fn key(code: KeyCode) -> KeyEvent {
+        KeyEvent::new(code, KeyModifiers::NONE)
+    }
+
+    fn approval_prompt() -> ApprovalPrompt {
+        ApprovalPrompt {
+            call: ToolCall::new("id".into(), "bash".into(), "{}".into()),
+            kind: ApprovalKind::PreCall,
+            summary: "bash: ls".into(),
+            detail: Some("ls".into()),
+            session_pattern: "bash:ls".into(),
+        }
+    }
+
+    #[test]
+    fn displays_streamed_events_and_terminal_state() {
+        let mut app = App::new("local".into(), "pwsh".into());
+        app.begin_turn("inspect".into());
+        app.apply(AgentEvent::AssistantDelta("first ".into()));
+        app.apply(AgentEvent::AssistantDelta("part".into()));
+        assert_eq!(app.entries.back().unwrap().text, "first part");
+        app.apply(AgentEvent::ToolStarted(ToolCall::new(
+            "id".into(),
+            "pwsh".into(),
+            "{}".into(),
+        )));
+        app.apply(AgentEvent::ToolOutput {
+            call_id: "id".into(),
+            stream: OutputStream::Stderr,
+            chunk: "warning".into(),
+        });
+        app.apply(AgentEvent::ToolFinished(ToolResult {
+            call_id: "id".into(),
+            content: "exit code: 0".into(),
+            is_error: false,
+            diff: None,
+        }));
+        app.apply(AgentEvent::Completed);
+        assert!(!app.active);
+        assert_eq!(app.entries[3].kind, EntryKind::Stderr);
+        assert!(app.entries.back().unwrap().text.contains("complete"));
+    }
+
+    #[test]
+    fn caps_transcript_without_cutting_utf8() {
+        let mut app = App::new("local".into(), "bash".into());
+        for _ in 0..600 {
+            app.push(EntryKind::Stdout, "é".repeat(3000));
+        }
+        assert!(app.entries.len() <= MAX_ENTRIES);
+        assert!(app.bytes <= MAX_TRANSCRIPT_BYTES);
+        assert!(app
+            .entries
+            .iter()
+            .all(|entry| entry.text.len() <= MAX_ENTRY_BYTES));
+        assert!(app.entries.back().unwrap().text.ends_with("[clipped]"));
+    }
+
+    #[test]
+    fn altgr_characters_are_typed_and_pastes_keep_newlines() {
+        let mut app = App::new("local".into(), "pwsh".into());
+        app.key(KeyEvent::new(
+            KeyCode::Char('@'),
+            KeyModifiers::CONTROL | KeyModifiers::ALT,
+        ));
+        app.paste("one\r\ntwo\tthree");
+        assert_eq!(app.input_text(), "@one\ntwo three");
+        app.key(KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL));
+        assert!(app.input_text().is_empty());
+    }
+
+    #[test]
+    fn shift_or_alt_enter_inserts_newline_while_enter_submits() {
+        let mut app = App::new("local".into(), "bash".into());
+        app.key(key(KeyCode::Char('a')));
+        assert_eq!(
+            app.key(KeyEvent::new(KeyCode::Enter, KeyModifiers::SHIFT)),
+            Action::None
+        );
+        app.key(key(KeyCode::Char('b')));
+        assert_eq!(
+            app.key(KeyEvent::new(KeyCode::Enter, KeyModifiers::ALT)),
+            Action::None
+        );
+        app.key(key(KeyCode::Char('c')));
+        assert_eq!(app.input_text(), "a\nb\nc");
+        assert_eq!(app.key(key(KeyCode::Enter)), Action::Submit);
+        assert_eq!(app.take_input(), "a\nb\nc");
+    }
+
+    #[test]
+    fn shows_commands_merges_output_and_clips_long_calls() {
+        let output = |chunk: String| AgentEvent::ToolOutput {
+            call_id: "id".into(),
+            stream: OutputStream::Stdout,
+            chunk,
+        };
+        let mut app = App::new("local".into(), "pwsh".into());
+        app.begin_turn("run".into());
+        app.apply(AgentEvent::ToolStarted(ToolCall::new(
+            "id".into(),
+            "pwsh".into(),
+            r#"{"command":"cargo test"}"#.into(),
+        )));
+        assert_eq!(app.entries.back().unwrap().text, "pwsh: cargo test");
+        for _ in 0..3 {
+            app.apply(output("line\n".into()));
+        }
+        assert_eq!(app.entries.back().unwrap().text, "line\nline\nline\n");
+        for index in 0..200 {
+            app.apply(output(format!("{index:0>200}\n")));
+        }
+        let marker = app
+            .entries
+            .iter()
+            .position(|entry| entry.text == CLIPPED_OUTPUT)
+            .expect("clipped marker");
+        let head: usize = app
+            .entries
+            .iter()
+            .take(marker)
+            .skip(2)
+            .map(|entry| entry.text.len())
+            .sum();
+        let tail: usize = app
+            .entries
+            .iter()
+            .skip(marker + 1)
+            .map(|entry| entry.text.len())
+            .sum();
+        assert!(
+            head <= MAX_CALL_OUTPUT_BYTES && tail <= MAX_ENTRY_BYTES,
+            "{head} {tail}"
+        );
+        assert!(app.entries.back().unwrap().text.ends_with("199\n"));
+
+        app.apply(AgentEvent::ToolFinished(ToolResult {
+            call_id: "id".into(),
+            content: "exit code: 0\nstdout:\nline\n".into(),
+            is_error: false,
+            diff: None,
+        }));
+        assert_eq!(app.entries.back().unwrap().text, "exit code: 0");
+    }
+
+    #[test]
+    fn reasoning_is_shown_as_a_separate_thinking_entry() {
+        let mut app = App::new("local".into(), "pwsh".into());
+        app.begin_turn("plan".into());
+        app.apply(AgentEvent::ReasoningDelta("step one, ".into()));
+        app.apply(AgentEvent::ReasoningDelta("step two".into()));
+        app.apply(AgentEvent::AssistantDelta("answer".into()));
+        let entries: Vec<_> = app
+            .entries
+            .iter()
+            .map(|entry| (entry.kind, entry.text.as_str()))
+            .collect();
+        assert_eq!(
+            entries,
+            [
+                (EntryKind::User, "plan"),
+                (EntryKind::Thinking, "step one, step two"),
+                (EntryKind::Assistant, "answer"),
+            ]
+        );
+    }
+
+    #[test]
+    fn keeps_the_remainder_of_a_split_assistant_delta() {
+        let mut app = App::new("local".into(), "bash".into());
+        app.apply(AgentEvent::AssistantDelta(
+            "a".repeat(MAX_PROSE_ENTRY_BYTES - 2),
+        ));
+        app.apply(AgentEvent::AssistantDelta("é next".into()));
+        assert_eq!(app.entries.len(), 2);
+        let joined = app
+            .entries
+            .iter()
+            .map(|entry| entry.text.as_str())
+            .collect::<String>();
+        assert!(joined.ends_with("é next"));
+
+        // Normal >4 KiB responses remain a single intact entry for Markdown rendering.
+        let mut prose = App::new("local".into(), "bash".into());
+        prose.apply(AgentEvent::AssistantDelta(
+            "x".repeat(MAX_ENTRY_BYTES + 500),
+        ));
+        assert_eq!(prose.entries.len(), 1);
+    }
+
+    #[test]
+    fn supports_input_history_completions_and_toggles() {
+        let mut app = App::new("local".into(), "bash".into());
+        app.workspace_files = vec!["src/main.rs".into(), "src/tui/ui.rs".into()];
+
+        app.paste("first prompt");
+        assert_eq!(app.key(key(KeyCode::Enter)), Action::Submit);
+        assert_eq!(app.take_input(), "first prompt");
+
+        app.paste("second prompt");
+        assert_eq!(app.key(key(KeyCode::Enter)), Action::Submit);
+        assert_eq!(app.take_input(), "second prompt");
+
+        app.key(key(KeyCode::Up));
+        assert_eq!(app.input_text(), "second prompt");
+        app.key(key(KeyCode::Up));
+        assert_eq!(app.input_text(), "first prompt");
+        app.key(key(KeyCode::Down));
+        assert_eq!(app.input_text(), "second prompt");
+        app.key(key(KeyCode::Down));
+        assert!(app.input_text().is_empty());
+
+        app.paste("/mo");
+        assert!(app
+            .completions()
+            .iter()
+            .any(|item| item.insertion == "/mode"));
+        app.key(key(KeyCode::Tab));
+        assert_eq!(app.input_text(), "/mode ");
+
+        app.key(KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL));
+        app.paste("check @ui");
+        assert_eq!(app.completions()[0].insertion, "@src/tui/ui.rs");
+        app.key(key(KeyCode::Tab));
+        assert_eq!(app.input_text(), "check @src/tui/ui.rs ");
+
+        assert!(app.thinking_collapsed);
+        app.key(KeyEvent::new(KeyCode::Char('t'), KeyModifiers::CONTROL));
+        assert!(!app.thinking_collapsed);
+        assert!(!app.tools_collapsed);
+        app.key(KeyEvent::new(KeyCode::Char('o'), KeyModifiers::CONTROL));
+        assert!(app.tools_collapsed);
+    }
+
+    #[test]
+    fn edits_utf8_input_and_submits_only_when_idle() {
+        let mut app = App::new("local".into(), "pwsh".into());
+        app.key(key(KeyCode::Char('a')));
+        app.key(key(KeyCode::Char('é')));
+        app.key(key(KeyCode::Left));
+        app.key(key(KeyCode::Char('b')));
+        assert_eq!(app.input_text(), "abé");
+        app.key(key(KeyCode::Delete));
+        assert_eq!(app.input_text(), "ab");
+        assert_eq!(app.key(key(KeyCode::Enter)), Action::Submit);
+        assert_eq!(app.take_input(), "ab");
+        app.begin_turn("ab".into());
+        assert_eq!(app.key(key(KeyCode::Char('x'))), Action::None);
+        assert!(app.input_text().is_empty());
+        assert_eq!(
+            app.key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL)),
+            Action::Cancel
+        );
+        app.apply(AgentEvent::Cancelled);
+        assert_eq!(app.key(key(KeyCode::Esc)), Action::Quit);
+    }
+
+    #[test]
+    fn approval_keys_answer_only_while_a_request_is_pending() {
+        let mut app = App::new("local".into(), "pwsh".into());
+        app.begin_turn("run".into());
+        assert_eq!(app.key(key(KeyCode::Char('y'))), Action::None);
+        app.request_approval(approval_prompt());
+        assert_eq!(app.key(key(KeyCode::Char('x'))), Action::None);
+        assert_eq!(
+            app.key(key(KeyCode::Char('y'))),
+            Action::Answer(ApprovalDecision::AllowOnce)
+        );
+        assert!(app.approval.is_none());
+        app.request_approval(approval_prompt());
+        assert_eq!(
+            app.key(key(KeyCode::Char('a'))),
+            Action::Answer(ApprovalDecision::AllowForSession)
+        );
+        assert!(app.approval.is_none());
+        app.request_approval(approval_prompt());
+        assert_eq!(
+            app.key(key(KeyCode::Esc)),
+            Action::Answer(ApprovalDecision::Deny)
+        );
+        app.request_approval(approval_prompt());
+        assert_eq!(
+            app.key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL)),
+            Action::Cancel
+        );
+        app.apply(AgentEvent::Cancelled);
+        assert!(app.approval.is_none());
+        assert!(app.input_text().is_empty());
+    }
+
+    #[test]
+    fn scrolls_independently_of_input_and_respects_empty_prompt() {
+        let mut app = App::new("local".into(), "bash".into());
+        app.key(key(KeyCode::Char(' ')));
+        assert_eq!(app.key(key(KeyCode::Enter)), Action::None);
+        app.key(key(KeyCode::PageUp));
+        assert_eq!(app.scroll, 10);
+        app.key(key(KeyCode::PageDown));
+        assert_eq!(app.scroll, 0);
+    }
+
+    #[test]
+    fn indicates_shell_reset_only_when_a_shell_call_was_active() {
+        let mut app = App::new("local".into(), "pwsh".into());
+        app.begin_turn("run".into());
+        app.apply(AgentEvent::ToolStarted(ToolCall::new(
+            "id".into(),
+            "pwsh".into(),
+            "{}".into(),
+        )));
+        app.apply(AgentEvent::Cancelled);
+        assert!(app.entries.back().unwrap().text.contains("shell resetting"));
+
+        app.begin_turn("another".into());
+        app.apply(AgentEvent::Cancelled);
+        assert_eq!(app.entries.back().unwrap().text, "Turn cancelled");
+    }
+
+    #[test]
+    fn preserves_two_turns_and_filters_terminal_control_chars() {
+        let mut app = App::new("local".into(), "bash".into());
+        app.begin_turn("first".into());
+        app.apply(AgentEvent::AssistantDelta("reply\x1b[31m\r\n".into()));
+        app.apply(AgentEvent::Completed);
+        app.begin_turn("second".into());
+        app.apply(AgentEvent::AssistantDelta("another reply".into()));
+        app.apply(AgentEvent::Completed);
+        assert_eq!(
+            app.entries
+                .iter()
+                .filter(|entry| entry.kind == EntryKind::User)
+                .count(),
+            2
+        );
+        assert_eq!(
+            app.entries
+                .iter()
+                .filter(|entry| entry.kind == EntryKind::Assistant)
+                .count(),
+            2
+        );
+        assert!(app
+            .entries
+            .iter()
+            .all(|entry| !entry.text.contains('\x1b') && !entry.text.contains('\r')));
+        assert!(!app.active);
+    }
+}

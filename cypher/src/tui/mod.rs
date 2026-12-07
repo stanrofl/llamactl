@@ -1,0 +1,1758 @@
+pub mod app;
+pub mod ui;
+
+use std::collections::BTreeMap;
+use std::fs;
+use std::io::{self, Stdout, Write};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Duration;
+
+use anyhow::{Context, Result};
+use async_trait::async_trait;
+use crossterm::cursor::Show;
+use crossterm::event::{
+    DisableMouseCapture, EnableMouseCapture, Event, EventStream, KeyCode, KeyEvent, KeyEventKind,
+    KeyModifiers, MouseEventKind,
+};
+use crossterm::execute;
+use crossterm::terminal::{
+    disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen,
+};
+use futures_util::{Stream, StreamExt};
+use ratatui::backend::{Backend, CrosstermBackend};
+use ratatui::Terminal;
+use tokio::sync::{mpsc, oneshot, Mutex};
+use tokio::task::JoinHandle;
+use tokio::time::MissedTickBehavior;
+use tokio_util::sync::CancellationToken;
+
+use self::app::{Action, App, EntryKind, SLASH_COMMANDS};
+use crate::agent::compact;
+use crate::agent::events::{AgentError, AgentEvent};
+use crate::agent::runtime::{Agent, ApprovalDecision, ApprovalPrompt, Approver, TurnOutcome};
+use crate::agent::session::{list_sessions, resolve_session_path, Session};
+use crate::cli::registered_tools;
+use crate::config::{AgentMode, PresetConfig, SandboxMode, WorkspaceConfig};
+use crate::llm::Message;
+use crate::tools::shell::Shell;
+use crate::tools::{Tool, ToolRegistry};
+use crate::workspace::Workspace;
+
+// Keys arriving this soon after Enter are a paste, so Enter becomes a newline.
+const PASTE_WINDOW: Duration = Duration::from_millis(15);
+
+struct TerminalGuard(Terminal<CrosstermBackend<Stdout>>);
+
+impl TerminalGuard {
+    fn enter() -> Result<Self> {
+        enable_raw_mode().context("cannot enable terminal raw mode")?;
+        if let Err(error) = execute!(io::stdout(), EnterAlternateScreen, EnableMouseCapture) {
+            let _ = disable_raw_mode();
+            return Err(error).context("cannot enter alternate screen");
+        }
+        // Windows consoles deliver pastes as key events instead.
+        #[cfg(not(windows))]
+        let _ = execute!(io::stdout(), crossterm::event::EnableBracketedPaste);
+        match Terminal::new(CrosstermBackend::new(io::stdout())) {
+            Ok(terminal) => Ok(Self(terminal)),
+            Err(error) => {
+                restore_terminal();
+                Err(error).context("cannot initialize terminal")
+            }
+        }
+    }
+}
+
+impl Drop for TerminalGuard {
+    fn drop(&mut self) {
+        restore_terminal();
+    }
+}
+
+fn restore_terminal() {
+    let _ = disable_raw_mode();
+    #[cfg(not(windows))]
+    let _ = execute!(io::stdout(), crossterm::event::DisableBracketedPaste);
+    let _ = execute!(
+        io::stdout(),
+        DisableMouseCapture,
+        LeaveAlternateScreen,
+        Show
+    );
+}
+
+type PanicHook = Box<dyn Fn(&std::panic::PanicHookInfo<'_>) + Sync + Send + 'static>;
+
+/// Restores the terminal before a UI-thread panic message prints, so it stays visible.
+struct PanicRestore(Arc<PanicHook>);
+
+impl PanicRestore {
+    fn install() -> Self {
+        let previous: Arc<PanicHook> = Arc::new(std::panic::take_hook());
+        let ui_thread = std::thread::current().id();
+        let chained = previous.clone();
+        std::panic::set_hook(Box::new(move |info| {
+            if std::thread::current().id() == ui_thread {
+                restore_terminal();
+            }
+            chained(info);
+        }));
+        Self(previous)
+    }
+}
+
+impl Drop for PanicRestore {
+    fn drop(&mut self) {
+        // The hook cannot be replaced while this thread is panicking.
+        if !std::thread::panicking() {
+            let previous = self.0.clone();
+            std::panic::set_hook(Box::new(move |info| previous(info)));
+        }
+    }
+}
+
+pub struct RunOptions {
+    pub model: String,
+    pub workspace: WorkspaceConfig,
+    pub presets: BTreeMap<String, PresetConfig>,
+    pub sessions_dir: Option<PathBuf>,
+    pub confirm: bool,
+    pub shell: Option<Arc<Shell>>,
+}
+
+pub async fn run(agent: Agent, session: Session, opts: RunOptions) -> Result<Option<Arc<Shell>>> {
+    let (approver, approvals) = mpsc::unbounded_channel();
+    let agent = agent
+        .with_approver(Arc::new(ChannelApprover(approver)))
+        .with_precall_confirmation(opts.confirm);
+    let mut terminal = TerminalGuard::enter()?;
+    let _panic_restore = PanicRestore::install();
+    let mut input = EventStream::new();
+    let mut state = TuiState {
+        workspace: opts.workspace,
+        presets: opts.presets,
+        sessions_dir: opts.sessions_dir,
+        shell: opts.shell,
+        pending_attachments: Vec::new(),
+    };
+    drive(
+        &mut terminal.0,
+        &mut input,
+        Arc::new(agent),
+        Arc::new(Mutex::new(session)),
+        approvals,
+        opts.model,
+        &mut state,
+    )
+    .await?;
+    Ok(state.shell)
+}
+
+struct TuiState {
+    workspace: WorkspaceConfig,
+    presets: BTreeMap<String, PresetConfig>,
+    sessions_dir: Option<PathBuf>,
+    shell: Option<Arc<Shell>>,
+    pending_attachments: Vec<(String, String)>,
+}
+
+impl TuiState {
+    fn shell_name(&self) -> String {
+        self.shell
+            .as_ref()
+            .map(|sh| sh.definition().name().to_owned())
+            .unwrap_or_else(|| {
+                if cfg!(windows) {
+                    "pwsh".to_owned()
+                } else {
+                    "bash".to_owned()
+                }
+            })
+    }
+}
+
+type ApprovalRequest = (ApprovalPrompt, oneshot::Sender<ApprovalDecision>);
+
+/// Forwards approval requests to the UI and waits for the user's answer.
+struct ChannelApprover(mpsc::UnboundedSender<ApprovalRequest>);
+
+#[async_trait]
+impl Approver for ChannelApprover {
+    async fn approve(&self, prompt: &ApprovalPrompt) -> ApprovalDecision {
+        let (answer, reply) = oneshot::channel();
+        if self.0.send((prompt.clone(), answer)).is_ok() {
+            reply.await.unwrap_or(ApprovalDecision::Deny)
+        } else {
+            ApprovalDecision::Deny
+        }
+    }
+}
+
+type Turn = (
+    CancellationToken,
+    JoinHandle<Result<TurnOutcome, AgentError>>,
+);
+
+enum SubmitOutcome {
+    None,
+    Turn(Turn),
+    Quit,
+}
+
+async fn drive<B, S>(
+    terminal: &mut Terminal<B>,
+    input: &mut S,
+    agent: Arc<Agent>,
+    session: Arc<Mutex<Session>>,
+    mut approvals: mpsc::UnboundedReceiver<ApprovalRequest>,
+    model: String,
+    state: &mut TuiState,
+) -> Result<App>
+where
+    B: Backend,
+    S: Stream<Item = io::Result<Event>> + Unpin,
+{
+    let sandbox_mode = state
+        .shell
+        .as_ref()
+        .map_or(state.workspace.sandbox_mode, |s| s.sandbox_mode());
+    let (mode, current_tokens, history_snapshot) = {
+        let locked = session.lock().await;
+        (
+            locked.mode(),
+            locked.current_tokens(),
+            locked.history.clone(),
+        )
+    };
+    let mut app = App::new(model, state.shell_name())
+        .with_mode(mode)
+        .with_sandbox_mode(sandbox_mode)
+        .with_context_window(agent.context_window().unwrap_or(0));
+    app.current_tokens = current_tokens;
+    if !history_snapshot.is_empty() {
+        app.load_history(&history_snapshot);
+    }
+    if state.workspace.root.is_dir() {
+        app.refresh_workspace_files(&state.workspace.root);
+    }
+    let (sender, mut events) = mpsc::channel::<AgentEvent>(64);
+    let mut turn: Option<Turn> = None;
+    let mut approval: Option<oneshot::Sender<ApprovalDecision>> = None;
+    let mut ticker = tokio::time::interval(Duration::from_millis(33));
+    ticker.set_missed_tick_behavior(MissedTickBehavior::Skip);
+    let paste_window = tokio::time::sleep(Duration::ZERO);
+    tokio::pin!(paste_window);
+    let mut pending_submit = false;
+    terminal.draw(|frame| ui::draw(frame, &mut app))?;
+    let mut dirty = false;
+
+    let outcome = loop {
+        tokio::select! {
+            // Input first, so keys queued behind Enter are seen before the paste window closes.
+            biased;
+            next = input.next() => match next {
+                Some(Ok(Event::Key(key))) if key.kind != KeyEventKind::Release => {
+                    if std::mem::take(&mut pending_submit) {
+                        if continues_paste(&key) {
+                            app.paste("\n");
+                        } else {
+                            match submit(&mut app, &agent, &session, &sender, state).await {
+                                SubmitOutcome::Turn(t) => turn = Some(t),
+                                SubmitOutcome::Quit => break Ok(()),
+                                SubmitOutcome::None => {}
+                            }
+                        }
+                    }
+                    match app.key(key) {
+                        Action::None => {}
+                        Action::Quit => break Ok(()),
+                        Action::Cancel => {
+                            if let Some((token, _)) = &turn {
+                                if !token.is_cancelled() {
+                                    token.cancel();
+                                    app.push(EntryKind::Status, "Cancelling turn...".into());
+                                }
+                            }
+                        }
+                        Action::Submit => {
+                            pending_submit = true;
+                            paste_window
+                                .as_mut()
+                                .reset(tokio::time::Instant::now() + PASTE_WINDOW);
+                        }
+                        Action::Answer(decision) => {
+                            if let Some(answer) = approval.take() {
+                                let _ = answer.send(decision);
+                            }
+                        }
+                    }
+                    dirty = true;
+                }
+                Some(Ok(Event::Paste(text))) => {
+                    if std::mem::take(&mut pending_submit) {
+                        app.paste("\n");
+                    }
+                    app.paste(&text);
+                    dirty = true;
+                }
+                Some(Ok(Event::Mouse(mouse))) => {
+                    match mouse.kind {
+                        MouseEventKind::ScrollUp => {
+                            app.scroll_up(3);
+                            dirty = true;
+                        }
+                        MouseEventKind::ScrollDown => {
+                            app.scroll_down(3);
+                            dirty = true;
+                        }
+                        _ => {}
+                    }
+                }
+                Some(Ok(Event::Resize(_, _))) => {
+                    if let Err(error) = terminal.autoresize() {
+                        break Err(error.into());
+                    }
+                    dirty = true;
+                }
+                Some(Ok(_)) => {}
+                Some(Err(error)) => break Err(error.into()),
+                None => break Err(anyhow::anyhow!("terminal input closed")),
+            },
+            () = &mut paste_window, if pending_submit => {
+                pending_submit = false;
+                match submit(&mut app, &agent, &session, &sender, state).await {
+                    SubmitOutcome::Turn(t) => turn = Some(t),
+                    SubmitOutcome::Quit => break Ok(()),
+                    SubmitOutcome::None => {}
+                }
+                dirty = true;
+            }
+            _ = ticker.tick() => {
+                if turn.as_ref().is_some_and(|(_, handle)| handle.is_finished()) {
+                    if let Some((_, handle)) = turn.take() {
+                        if let Err(error) = handle.await {
+                            app.apply(AgentEvent::Error(AgentError::Runtime(format!("agent task failed: {error}"))));
+                            dirty = true;
+                        }
+                    }
+                }
+                if dirty {
+                    if let Err(error) = terminal.draw(|frame| ui::draw(frame, &mut app)) {
+                        break Err(error.into());
+                    }
+                    dirty = false;
+                }
+            }
+            Some(event) = events.recv() => {
+                let finished = matches!(event, AgentEvent::Completed | AgentEvent::Cancelled | AgentEvent::Error(_));
+                app.apply(event);
+                if finished {
+                    approval = None;
+                    if let Some((_, handle)) = turn.take() {
+                        if let Err(error) = handle.await {
+                            app.push(EntryKind::Error, format!("agent task failed: {error}"));
+                        }
+                    }
+                    app.current_tokens = session.lock().await.current_tokens();
+                    if app.mode == AgentMode::Agent && state.workspace.root.is_dir() {
+                        app.refresh_workspace_files(&state.workspace.root);
+                    }
+                }
+                dirty = true;
+            }
+            // After events, so the call being approved is already on screen.
+            Some((prompt, answer)) = approvals.recv(), if approval.is_none() => {
+                app.request_approval(prompt);
+                approval = Some(answer);
+                dirty = true;
+            }
+        }
+    };
+    if let Some((token, handle)) = turn {
+        token.cancel();
+        let _ = handle.await;
+    }
+    outcome?;
+    Ok(app)
+}
+
+fn continues_paste(key: &KeyEvent) -> bool {
+    match key.code {
+        KeyCode::Enter | KeyCode::Tab => true,
+        KeyCode::Char(_) => {
+            !key.modifiers.contains(KeyModifiers::CONTROL)
+                || key.modifiers.contains(KeyModifiers::ALT)
+        }
+        _ => false,
+    }
+}
+
+/// Starts a turn with the pending input, or handles slash commands.
+async fn submit(
+    app: &mut App,
+    agent: &Arc<Agent>,
+    session: &Arc<Mutex<Session>>,
+    sender: &mpsc::Sender<AgentEvent>,
+    state: &mut TuiState,
+) -> SubmitOutcome {
+    let prompt = app.take_input();
+    let trimmed = prompt.trim();
+    if trimmed.starts_with('/') {
+        let (cmd, arg) = match trimmed.split_once(char::is_whitespace) {
+            Some((c, rest)) => (c, rest.trim()),
+            None => (trimmed, ""),
+        };
+        match cmd {
+            "/help" => {
+                let mut text = String::from("Commands:\n");
+                for (name, desc) in SLASH_COMMANDS {
+                    text.push_str(&format!("  {name:<11} {desc}\n"));
+                }
+                text.push_str("Shortcuts:\n  Ctrl+T      Toggle thinking blocks\n  Ctrl+O      Toggle tool stdout/stderr\n  Tab         Complete /command or @file\n  Up/Down     Input history");
+                app.push(EntryKind::Status, text);
+                return SubmitOutcome::None;
+            }
+            "/clear" => {
+                session.lock().await.clear();
+                state.pending_attachments.clear();
+                app.current_tokens = session.lock().await.current_tokens();
+                app.clear();
+                return SubmitOutcome::None;
+            }
+            "/quit" => return SubmitOutcome::Quit,
+            "/thinking" => {
+                app.toggle_thinking();
+                app.push(
+                    EntryKind::Status,
+                    if app.thinking_collapsed {
+                        "Thinking blocks collapsed".to_owned()
+                    } else {
+                        "Thinking blocks expanded".to_owned()
+                    },
+                );
+                return SubmitOutcome::None;
+            }
+            "/mouse" => {
+                app.mouse_capture = !app.mouse_capture;
+                if app.mouse_capture {
+                    let _ = execute!(io::stdout(), EnableMouseCapture);
+                    app.push(EntryKind::Status, "Mouse scroll capture enabled".to_owned());
+                } else {
+                    let _ = execute!(io::stdout(), DisableMouseCapture);
+                    app.push(
+                        EntryKind::Status,
+                        "Mouse capture disabled (native terminal text selection active)".to_owned(),
+                    );
+                }
+                return SubmitOutcome::None;
+            }
+            "/copy" => {
+                let want_code = arg.eq_ignore_ascii_case("code");
+                let target = if want_code {
+                    app.last_assistant_code_block()
+                } else {
+                    app.last_assistant_text().map(str::to_owned)
+                };
+                match target {
+                    Some(text) if !text.is_empty() => match copy_to_clipboard(&text) {
+                        Ok(method) => app.push(
+                            EntryKind::Status,
+                            format!("Copied {} bytes via {method}", text.len()),
+                        ),
+                        Err(err) => app.push(EntryKind::Error, format!("Copy failed: {err:#}")),
+                    },
+                    _ => app.push(
+                        EntryKind::Status,
+                        if want_code {
+                            "No assistant code block to copy".to_owned()
+                        } else {
+                            "No assistant message to copy".to_owned()
+                        },
+                    ),
+                }
+                return SubmitOutcome::None;
+            }
+            "/mode" => {
+                if arg.is_empty() {
+                    app.push(
+                        EntryKind::Status,
+                        format!("Current mode: {}", app.mode.as_str()),
+                    );
+                } else {
+                    match AgentMode::parse(arg) {
+                        Ok(mode) => match switch_mode(app, session, state, mode).await {
+                            Ok(prompt_updated) => {
+                                let detail = if prompt_updated {
+                                    format!(" (system prompt: {})", mode.default_system_prompt())
+                                } else {
+                                    " (kept custom system prompt)".to_owned()
+                                };
+                                app.push(
+                                    EntryKind::Status,
+                                    format!("Switched to {} mode{detail}", mode.as_str()),
+                                );
+                            }
+                            Err(err) => {
+                                app.push(EntryKind::Error, format!("Cannot switch mode: {err:#}"));
+                            }
+                        },
+                        Err(err) => app.push(EntryKind::Error, err.to_string()),
+                    }
+                }
+                return SubmitOutcome::None;
+            }
+            "/system" => {
+                if arg.is_empty() {
+                    let current = session
+                        .lock()
+                        .await
+                        .system_prompt()
+                        .unwrap_or("(none)")
+                        .to_owned();
+                    app.push(EntryKind::Status, format!("System prompt: {current}"));
+                } else {
+                    let mut locked = session.lock().await;
+                    locked.set_system_prompt(arg);
+                    app.current_tokens = locked.current_tokens();
+                    app.push(EntryKind::Status, "System prompt updated".to_owned());
+                }
+                return SubmitOutcome::None;
+            }
+            "/preset" => {
+                if arg.is_empty() {
+                    let names: Vec<_> = state.presets.keys().cloned().collect();
+                    let list = if names.is_empty() {
+                        "(none configured)".to_owned()
+                    } else {
+                        names.join(", ")
+                    };
+                    app.push(EntryKind::Status, format!("Available presets: {list}"));
+                } else if let Some(preset) = state.presets.get(arg).cloned() {
+                    if let Some(mode) = preset.mode {
+                        if let Err(err) = switch_mode(app, session, state, mode).await {
+                            app.push(EntryKind::Error, format!("Preset failed: {err:#}"));
+                            return SubmitOutcome::None;
+                        }
+                    }
+                    let mut locked = session.lock().await;
+                    locked.set_system_prompt(preset.system_prompt);
+                    app.current_tokens = locked.current_tokens();
+                    app.push(
+                        EntryKind::Status,
+                        format!("Applied preset '{arg}' ({} mode)", app.mode.as_str()),
+                    );
+                } else {
+                    app.push(EntryKind::Error, format!("Unknown preset '{arg}'"));
+                }
+                return SubmitOutcome::None;
+            }
+            "/attach" => {
+                if arg.is_empty() {
+                    if state.pending_attachments.is_empty() {
+                        app.push(
+                            EntryKind::Status,
+                            "Usage: /attach <workspace-path>".to_owned(),
+                        );
+                    } else {
+                        let names: Vec<_> = state
+                            .pending_attachments
+                            .iter()
+                            .map(|(p, _)| p.as_str())
+                            .collect();
+                        app.push(
+                            EntryKind::Status,
+                            format!("Pending attachments: {}", names.join(", ")),
+                        );
+                    }
+                } else {
+                    match read_workspace_attachment(&state.workspace.root, arg) {
+                        Ok((rel, text)) => {
+                            let bytes = text.len();
+                            state.pending_attachments.push((rel.clone(), text));
+                            app.push(
+                                EntryKind::Status,
+                                format!("Attached {rel} ({bytes} bytes) for next message"),
+                            );
+                        }
+                        Err(err) => app.push(EntryKind::Error, format!("Attach failed: {err:#}")),
+                    }
+                }
+                return SubmitOutcome::None;
+            }
+            "/export" => {
+                if arg.is_empty() {
+                    app.push(EntryKind::Status, "Usage: /export <filename.md>".to_owned());
+                } else {
+                    let history = session.lock().await.history.clone();
+                    match export_markdown(&state.workspace.root, arg, &history) {
+                        Ok(path) => app.push(
+                            EntryKind::Status,
+                            format!("Exported conversation to {}", path.display()),
+                        ),
+                        Err(err) => app.push(EntryKind::Error, format!("Export failed: {err:#}")),
+                    }
+                }
+                return SubmitOutcome::None;
+            }
+            "/sessions" => {
+                let Some(dir) = state.sessions_dir.as_ref() else {
+                    app.push(
+                        EntryKind::Error,
+                        "Sessions directory unavailable".to_owned(),
+                    );
+                    return SubmitOutcome::None;
+                };
+                match list_sessions(dir) {
+                    Ok(sessions) if sessions.is_empty() => {
+                        app.push(EntryKind::Status, "No saved sessions".to_owned());
+                    }
+                    Ok(sessions) => {
+                        let mut out = String::from("Recent sessions:\n");
+                        for s in sessions.into_iter().take(12) {
+                            let mode = s.mode.map_or("agent", AgentMode::as_str);
+                            let model = s.model.as_deref().unwrap_or("-");
+                            let preview = if s.preview.is_empty() {
+                                "(empty)"
+                            } else {
+                                s.preview.as_str()
+                            };
+                            out.push_str(&format!(
+                                "  {}  [{} / {}]  {} msgs  {}\n",
+                                s.id, mode, model, s.message_count, preview
+                            ));
+                        }
+                        app.push(EntryKind::Status, out.trim_end().to_owned());
+                    }
+                    Err(err) => {
+                        app.push(EntryKind::Error, format!("Cannot list sessions: {err:#}"))
+                    }
+                }
+                return SubmitOutcome::None;
+            }
+            "/resume" => {
+                let Some(dir) = state.sessions_dir.as_ref() else {
+                    app.push(
+                        EntryKind::Error,
+                        "Sessions directory unavailable".to_owned(),
+                    );
+                    return SubmitOutcome::None;
+                };
+                let target = (!arg.is_empty()).then_some(arg);
+                match resolve_session_path(dir, target).and_then(|path| {
+                    let loaded = Session::load(&path, ToolRegistry::default(), None)?;
+                    Ok((path, loaded))
+                }) {
+                    Ok((path, mut loaded)) => {
+                        let loaded_mode = loaded.mode();
+                        if loaded_mode == AgentMode::Agent {
+                            if let Err(err) = ensure_agent_shell(state).await {
+                                app.push(EntryKind::Error, format!("Resume failed: {err:#}"));
+                                return SubmitOutcome::None;
+                            }
+                            if let Ok((tools, sh)) = registered_tools(&state.workspace) {
+                                // Reuse existing shell if already initialized.
+                                if let Some(existing) = state.shell.as_ref() {
+                                    drop(sh);
+                                    let _ = existing;
+                                }
+                                loaded.tools = tools;
+                            }
+                        }
+                        state.pending_attachments.clear();
+                        app.mode = loaded_mode;
+                        app.current_tokens = loaded.current_tokens();
+                        app.reload_from_history(&loaded.history);
+                        *session.lock().await = loaded;
+                        app.push(
+                            EntryKind::Status,
+                            format!(
+                                "Resumed {} ({} mode)",
+                                path.file_name()
+                                    .and_then(|n| n.to_str())
+                                    .unwrap_or("session"),
+                                loaded_mode.as_str()
+                            ),
+                        );
+                    }
+                    Err(err) => app.push(EntryKind::Error, format!("Resume failed: {err:#}")),
+                }
+                return SubmitOutcome::None;
+            }
+            "/retry" => {
+                let prev_prompt = {
+                    let mut locked = session.lock().await;
+                    let res = locked.prepare_retry();
+                    if res.is_some() {
+                        // Also drop the user message so run_turn records cleanly once.
+                        locked.rewind_last_user_turn()
+                    } else {
+                        None
+                    }
+                };
+                let Some(prev_prompt) = prev_prompt else {
+                    app.push(EntryKind::Status, "Nothing to retry".to_owned());
+                    return SubmitOutcome::None;
+                };
+                let (history, tokens) = {
+                    let locked = session.lock().await;
+                    (locked.history.clone(), locked.current_tokens())
+                };
+                app.reload_from_history(&history);
+                app.current_tokens = tokens;
+                return start_turn(
+                    app,
+                    agent,
+                    session,
+                    sender,
+                    prev_prompt.clone(),
+                    prev_prompt,
+                );
+            }
+            "/edit" => {
+                let prev_prompt = {
+                    let mut locked = session.lock().await;
+                    locked.rewind_last_user_turn()
+                };
+                let Some(prev_prompt) = prev_prompt else {
+                    app.push(
+                        EntryKind::Status,
+                        "No previous user prompt to edit".to_owned(),
+                    );
+                    return SubmitOutcome::None;
+                };
+                let (history, tokens) = {
+                    let locked = session.lock().await;
+                    (locked.history.clone(), locked.current_tokens())
+                };
+                app.reload_from_history(&history);
+                app.current_tokens = tokens;
+                let (restored_attachments, editable_prompt) = split_attached_files(&prev_prompt);
+                state.pending_attachments = restored_attachments;
+                app.set_textarea_text(&editable_prompt);
+                app.push(
+                    EntryKind::Status,
+                    "Loaded previous prompt into input".to_owned(),
+                );
+                return SubmitOutcome::None;
+            }
+            "/undo" => {
+                let undone = {
+                    let mut locked = session.lock().await;
+                    locked.rewind_last_user_turn()
+                };
+                if undone.is_none() {
+                    app.push(EntryKind::Status, "Nothing to undo".to_owned());
+                    return SubmitOutcome::None;
+                }
+                let (history, tokens) = {
+                    let locked = session.lock().await;
+                    (locked.history.clone(), locked.current_tokens())
+                };
+                app.reload_from_history(&history);
+                app.current_tokens = tokens;
+                app.push(EntryKind::Status, "Removed last turn".to_owned());
+                return SubmitOutcome::None;
+            }
+            "/compact" => {
+                let context_window = agent.context_window().unwrap_or(128_000);
+                let model = agent.model();
+                let mut locked = session.lock().await;
+                let cancel = CancellationToken::new();
+                match compact::compact_session(
+                    agent.provider().as_ref(),
+                    &model,
+                    &mut locked,
+                    context_window,
+                    &cancel,
+                )
+                .await
+                {
+                    Ok(Some(stats)) => {
+                        app.current_tokens = locked.current_tokens();
+                        app.push(
+                            EntryKind::Status,
+                            format!(
+                                "Compacted context: {} -> {} tokens ({} messages summarized)",
+                                stats.before_tokens, stats.after_tokens, stats.compacted_messages
+                            ),
+                        );
+                    }
+                    Ok(None) => app.push(EntryKind::Status, "Nothing to compact".to_owned()),
+                    Err(error) => {
+                        app.push(EntryKind::Error, format!("Compaction failed: {error:#}"))
+                    }
+                }
+                return SubmitOutcome::None;
+            }
+            "/model" => {
+                if arg.is_empty() {
+                    app.push(
+                        EntryKind::Status,
+                        format!("Current model: {}", agent.model()),
+                    );
+                } else {
+                    agent.set_model(arg);
+                    app.model = arg.to_owned();
+                    app.push(EntryKind::Status, format!("Model switched to {arg}"));
+                }
+                return SubmitOutcome::None;
+            }
+            "/sandbox" => {
+                if arg.is_empty() {
+                    app.push(
+                        EntryKind::Status,
+                        format!("Current sandbox mode: {}", app.sandbox_mode.as_str()),
+                    );
+                } else {
+                    match SandboxMode::parse(arg) {
+                        Ok(mode) => {
+                            if let Some(shell) = state.shell.as_ref() {
+                                shell.set_sandbox_mode(mode).await;
+                            }
+                            state.workspace.sandbox_mode = mode;
+                            app.sandbox_mode = mode;
+                            app.push(
+                                EntryKind::Status,
+                                format!("Sandbox mode set to {}", mode.as_str()),
+                            );
+                        }
+                        Err(error) => app.push(EntryKind::Error, error.to_string()),
+                    }
+                }
+                return SubmitOutcome::None;
+            }
+            _ => {
+                app.push(
+                    EntryKind::Error,
+                    format!("Unknown command '{cmd}'. Type /help for commands."),
+                );
+                return SubmitOutcome::None;
+            }
+        }
+    }
+
+    let mut effective_prompt = String::new();
+    for (rel, body) in state.pending_attachments.drain(..) {
+        effective_prompt.push_str(&format!(
+            "<attached_file path=\"{rel}\">\n{body}\n</attached_file>\n\n"
+        ));
+    }
+    if app.mode == AgentMode::Agent {
+        let extra = expand_at_mentions(&state.workspace.root, &prompt);
+        effective_prompt.push_str(&prompt);
+        if !extra.is_empty() {
+            effective_prompt.push_str("\n\n");
+            effective_prompt.push_str(&extra);
+        }
+    } else {
+        effective_prompt.push_str(&prompt);
+    }
+
+    start_turn(app, agent, session, sender, prompt, effective_prompt)
+}
+
+fn start_turn(
+    app: &mut App,
+    agent: &Arc<Agent>,
+    session: &Arc<Mutex<Session>>,
+    sender: &mpsc::Sender<AgentEvent>,
+    display_prompt: String,
+    model_prompt: String,
+) -> SubmitOutcome {
+    app.begin_turn(display_prompt);
+    let token = CancellationToken::new();
+    let handle = tokio::spawn({
+        let agent = agent.clone();
+        let session = session.clone();
+        let sender = sender.clone();
+        let cancellation = token.clone();
+        async move {
+            let mut session = session.lock().await;
+            agent
+                .run_turn(&mut session, model_prompt, sender, cancellation)
+                .await
+        }
+    });
+    SubmitOutcome::Turn((token, handle))
+}
+
+async fn ensure_agent_shell(state: &mut TuiState) -> Result<()> {
+    if state.shell.is_none() {
+        let (_tools, sh) = registered_tools(&state.workspace)?;
+        sh.prewarm().await;
+        state.shell = Some(sh);
+    }
+    Ok(())
+}
+
+async fn switch_mode(
+    app: &mut App,
+    session: &Arc<Mutex<Session>>,
+    state: &mut TuiState,
+    mode: AgentMode,
+) -> Result<bool> {
+    let prompt_updated = match mode {
+        AgentMode::Agent => {
+            let (tools, sh) = registered_tools(&state.workspace)?;
+            if state.shell.is_none() {
+                sh.prewarm().await;
+                state.shell = Some(sh);
+            } else {
+                sh.shutdown().await;
+            }
+            let mut locked = session.lock().await;
+            locked.set_mode(AgentMode::Agent);
+            let updated = locked.sync_default_system_prompt(mode);
+            if state.shell.as_ref().is_some() {
+                // Re-register with the active shell so all tools share the same instance.
+                let ws = Workspace::new(&state.workspace.root)?;
+                let mut rebuilt = ToolRegistry::default();
+                let active_sh = state.shell.as_ref().unwrap().clone();
+                rebuilt.register(active_sh)?;
+                rebuilt.register(Arc::new(crate::tools::editor::Editor::new(
+                    ws.clone(),
+                    state.workspace.max_tool_output_bytes,
+                )))?;
+                rebuilt.register(Arc::new(crate::tools::search::GlobTool::new(
+                    ws.clone(),
+                    state.workspace.max_tool_output_bytes,
+                )))?;
+                rebuilt.register(Arc::new(crate::tools::search::GrepTool::new(
+                    ws,
+                    state.workspace.max_tool_output_bytes,
+                )))?;
+                locked.tools = rebuilt;
+            } else {
+                locked.tools = tools;
+            }
+            app.current_tokens = locked.current_tokens();
+            if state.workspace.root.is_dir() {
+                app.refresh_workspace_files(&state.workspace.root);
+            }
+            updated
+        }
+        AgentMode::Chat => {
+            let mut locked = session.lock().await;
+            locked.set_mode(AgentMode::Chat);
+            let updated = locked.sync_default_system_prompt(mode);
+            locked.tools = ToolRegistry::default();
+            app.current_tokens = locked.current_tokens();
+            updated
+        }
+    };
+    app.mode = mode;
+    Ok(prompt_updated)
+}
+
+fn read_workspace_attachment(root: &Path, raw: &str) -> Result<(String, String)> {
+    let ws = Workspace::new(root)?;
+    let path = ws.resolve_existing(Path::new(raw))?;
+    let meta = fs::metadata(&path).with_context(|| format!("cannot read {}", path.display()))?;
+    if !meta.is_file() {
+        anyhow::bail!("{} is not a regular file", path.display());
+    }
+    if meta.len() > 64 * 1024 {
+        anyhow::bail!(
+            "file exceeds 64 KiB attachment limit ({} bytes)",
+            meta.len()
+        );
+    }
+    let bytes = fs::read(&path)?;
+    if bytes.contains(&0) {
+        anyhow::bail!("cannot attach binary file");
+    }
+    let text = String::from_utf8(bytes).context("file is not UTF-8")?;
+    let rel = path
+        .strip_prefix(ws.root())
+        .unwrap_or(&path)
+        .to_string_lossy()
+        .replace('\\', "/");
+    Ok((rel, text))
+}
+
+fn split_attached_files(mut text: &str) -> (Vec<(String, String)>, String) {
+    let mut attachments = Vec::new();
+    while let Some(after_open) = text.strip_prefix("<attached_file path=\"") {
+        let Some((path, rest)) = after_open.split_once("\">\n") else {
+            break;
+        };
+        let Some((body, tail)) = rest.split_once("\n</attached_file>\n\n") else {
+            break;
+        };
+        attachments.push((path.to_owned(), body.to_owned()));
+        text = tail;
+    }
+    (attachments, text.to_owned())
+}
+
+fn expand_at_mentions(root: &Path, prompt: &str) -> String {
+    let Ok(ws) = Workspace::new(root) else {
+        return String::new();
+    };
+    let mut attached = String::new();
+    let mut seen = std::collections::HashSet::new();
+    let mut total_bytes = 0usize;
+    for token in prompt.split_whitespace() {
+        let Some(raw) = token.strip_prefix('@') else {
+            continue;
+        };
+        let clean = raw.trim_end_matches([',', '.', ';', ':', ')', ']']);
+        if clean.is_empty() || !seen.insert(clean.to_owned()) {
+            continue;
+        }
+        let Ok(abs) = ws.resolve_existing(Path::new(clean)) else {
+            continue;
+        };
+        let Ok(meta) = fs::metadata(&abs) else {
+            continue;
+        };
+        if !meta.is_file()
+            || meta.len() > 16 * 1024
+            || total_bytes + (meta.len() as usize) > 32 * 1024
+        {
+            continue;
+        }
+        let Ok(bytes) = fs::read(&abs) else {
+            continue;
+        };
+        if bytes.contains(&0) {
+            continue;
+        }
+        let Ok(text) = std::str::from_utf8(&bytes) else {
+            continue;
+        };
+        total_bytes += text.len();
+        let rel = abs
+            .strip_prefix(ws.root())
+            .unwrap_or(&abs)
+            .to_string_lossy()
+            .replace('\\', "/");
+        attached.push_str(&format!(
+            "<attached_file path=\"{rel}\">\n{text}\n</attached_file>\n"
+        ));
+    }
+    attached
+}
+
+fn export_markdown(root: &Path, raw: &str, history: &[Message]) -> Result<PathBuf> {
+    let ws = Workspace::new(root)?;
+    let path = ws.resolve_new_file(Path::new(raw))?;
+    let mut md = String::from("# Cypher Conversation\n\n");
+    for message in history {
+        match message {
+            Message::System { content } => {
+                md.push_str(&format!("_System:_ {content}\n\n---\n\n"));
+            }
+            Message::User { content } => {
+                md.push_str(&format!("## You\n\n{content}\n\n"));
+            }
+            Message::Assistant {
+                content,
+                tool_calls,
+                ..
+            } => {
+                if let Some(text) = content.as_deref().filter(|s| !s.is_empty()) {
+                    md.push_str(&format!("## Assistant\n\n{text}\n\n"));
+                }
+                for call in tool_calls {
+                    md.push_str(&format!(
+                        "> Tool: `{}` `{}`\n\n",
+                        call.function.name, call.function.arguments
+                    ));
+                }
+            }
+            Message::Tool { content, .. } => {
+                let first = content.lines().next().unwrap_or_default();
+                md.push_str(&format!("> Result: `{first}`\n\n"));
+            }
+        }
+    }
+    fs::write(&path, md.as_bytes()).with_context(|| format!("cannot write {}", path.display()))?;
+    Ok(path)
+}
+
+fn copy_to_clipboard(text: &str) -> Result<&'static str> {
+    let encoded = encode_base64(text.as_bytes());
+    let mut stdout = io::stdout();
+    let osc_ok = write!(stdout, "\x1b]52;c;{encoded}\x07")
+        .and_then(|()| stdout.flush())
+        .is_ok();
+
+    #[cfg(target_os = "macos")]
+    let candidates: &[(&str, &[&str])] = &[("pbcopy", &[])];
+    #[cfg(target_os = "linux")]
+    let candidates: &[(&str, &[&str])] = &[
+        ("wl-copy", &[]),
+        ("xclip", &["-selection", "clipboard"]),
+        ("xsel", &["--clipboard", "--input"]),
+    ];
+    #[cfg(windows)]
+    let candidates: &[(&str, &[&str])] = &[("clip.exe", &[])];
+    #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
+    let candidates: &[(&str, &[&str])] = &[];
+
+    for (cmd, args) in candidates {
+        if let Ok(mut child) = std::process::Command::new(cmd)
+            .args(*args)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+        {
+            if let Some(mut stdin) = child.stdin.take() {
+                let _ = stdin.write_all(text.as_bytes());
+            }
+            if child.wait().is_ok_and(|s| s.success()) {
+                return Ok(cmd);
+            }
+        }
+    }
+
+    if osc_ok {
+        Ok("OSC 52")
+    } else {
+        anyhow::bail!("no clipboard utility succeeded")
+    }
+}
+
+fn encode_base64(bytes: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for chunk in bytes.chunks(3) {
+        let b0 = chunk[0];
+        let b1 = *chunk.get(1).unwrap_or(&0);
+        let b2 = *chunk.get(2).unwrap_or(&0);
+        out.push(TABLE[(b0 >> 2) as usize] as char);
+        out.push(TABLE[(((b0 & 0b11) << 4) | (b1 >> 4)) as usize] as char);
+        if chunk.len() > 1 {
+            out.push(TABLE[(((b1 & 0b1111) << 2) | (b2 >> 6)) as usize] as char);
+        } else {
+            out.push('=');
+        }
+        if chunk.len() > 2 {
+            out.push(TABLE[(b2 & 0b11_1111) as usize] as char);
+        } else {
+            out.push('=');
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use async_trait::async_trait;
+    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+    use futures_util::{stream, StreamExt};
+    use ratatui::backend::TestBackend;
+    use serde_json::{json, Value};
+
+    use super::*;
+    use crate::llm::{
+        CompletionDelta, CompletionRequest, CompletionStream, FinishReason, LlmProvider, Message,
+    };
+    use crate::tools::{
+        OutputStream, Tool, ToolContext, ToolDefinition, ToolError, ToolRegistry, ToolResponse,
+    };
+
+    struct UnexpectedProvider;
+
+    struct TwoTurns {
+        calls: AtomicUsize,
+        started: mpsc::UnboundedSender<usize>,
+    }
+
+    struct PendingTurn {
+        started: mpsc::UnboundedSender<()>,
+    }
+
+    struct ToolTurn {
+        requests: AtomicUsize,
+        started: mpsc::UnboundedSender<()>,
+    }
+
+    #[async_trait]
+    impl LlmProvider for ToolTurn {
+        async fn stream(&self, _request: CompletionRequest<'_>) -> Result<CompletionStream> {
+            let number = self.requests.fetch_add(1, Ordering::SeqCst);
+            if number == 0 {
+                self.started.send(()).unwrap();
+                Ok(stream::iter(
+                    [
+                        CompletionDelta::ToolCall {
+                            index: 0,
+                            id: Some("call-1".into()),
+                            name: Some("mock".into()),
+                            arguments: Some("{}".into()),
+                        },
+                        CompletionDelta::Finished(FinishReason::ToolCalls),
+                    ]
+                    .into_iter()
+                    .map(Ok),
+                )
+                .boxed())
+            } else {
+                Ok(stream::iter(
+                    [
+                        CompletionDelta::AssistantText("inspected".into()),
+                        CompletionDelta::Finished(FinishReason::Stop),
+                    ]
+                    .into_iter()
+                    .map(Ok),
+                )
+                .boxed())
+            }
+        }
+    }
+
+    struct StreamingTool;
+
+    #[async_trait]
+    impl Tool for StreamingTool {
+        fn definition(&self) -> ToolDefinition {
+            ToolDefinition::new("mock", "Inspect", json!({"type":"object"}))
+        }
+
+        async fn execute(&self, _: Value, context: ToolContext) -> Result<ToolResponse, ToolError> {
+            context
+                .emit(OutputStream::Stdout, "checking\n")
+                .await
+                .map_err(ToolError::Fatal)?;
+            context
+                .emit(OutputStream::Stderr, "notice\n")
+                .await
+                .map_err(ToolError::Fatal)?;
+            Ok(ToolResponse::success("checked"))
+        }
+    }
+
+    #[async_trait]
+    impl LlmProvider for PendingTurn {
+        async fn stream(&self, _request: CompletionRequest<'_>) -> Result<CompletionStream> {
+            self.started.send(()).unwrap();
+            Ok(stream::pending().boxed())
+        }
+    }
+
+    #[async_trait]
+    impl LlmProvider for TwoTurns {
+        async fn stream(&self, request: CompletionRequest<'_>) -> Result<CompletionStream> {
+            let number = self.calls.fetch_add(1, Ordering::SeqCst) + 1;
+            assert_eq!(request.messages.len(), number * 2 - 1);
+            self.started.send(number).unwrap();
+            Ok(stream::iter([
+                Ok(CompletionDelta::AssistantText(format!("reply {number}"))),
+                Ok(CompletionDelta::Finished(FinishReason::Stop)),
+            ])
+            .boxed())
+        }
+    }
+
+    fn send_key(sender: &mpsc::UnboundedSender<io::Result<Event>>, code: KeyCode) {
+        sender
+            .send(Ok(Event::Key(KeyEvent::new(code, KeyModifiers::NONE))))
+            .unwrap();
+    }
+
+    fn submit(sender: &mpsc::UnboundedSender<io::Result<Event>>, text: &str) {
+        for character in text.chars() {
+            send_key(sender, KeyCode::Char(character));
+        }
+        send_key(sender, KeyCode::Enter);
+    }
+
+    #[async_trait]
+    impl LlmProvider for UnexpectedProvider {
+        async fn stream(&self, _request: CompletionRequest<'_>) -> Result<CompletionStream> {
+            anyhow::bail!("provider should not be called without a task")
+        }
+    }
+
+    fn idle_agent() -> (Arc<Agent>, Arc<Mutex<Session>>) {
+        (
+            Arc::new(Agent::new(Arc::new(UnexpectedProvider), "local", 3)),
+            Arc::new(Mutex::new(Session::new("", ToolRegistry::default()))),
+        )
+    }
+
+    fn test_state() -> TuiState {
+        TuiState {
+            workspace: WorkspaceConfig::default(),
+            presets: crate::config::builtin_presets(),
+            sessions_dir: None,
+            shell: None,
+            pending_attachments: Vec::new(),
+        }
+    }
+
+    #[tokio::test]
+    async fn idle_escape_exits_without_starting_an_agent_turn() {
+        let (agent, session) = idle_agent();
+        let mut terminal = Terminal::new(TestBackend::new(60, 14)).unwrap();
+        let input = stream::iter([Ok(Event::Key(KeyEvent::new(
+            KeyCode::Esc,
+            KeyModifiers::NONE,
+        )))]);
+        let mut state = test_state();
+        let app = drive(
+            &mut terminal,
+            &mut Box::pin(input),
+            agent,
+            session.clone(),
+            no_approvals(),
+            "local".into(),
+            &mut state,
+        )
+        .await
+        .unwrap();
+        assert!(!app.active);
+        assert!(session.lock().await.history.is_empty());
+    }
+
+    #[tokio::test]
+    async fn terminal_input_failure_exits_without_losing_the_error() {
+        let (agent, session) = idle_agent();
+        let mut terminal = Terminal::new(TestBackend::new(60, 14)).unwrap();
+        let input = stream::iter([Err(io::Error::other("input unavailable"))]);
+        let mut state = test_state();
+        let error = drive(
+            &mut terminal,
+            &mut Box::pin(input),
+            agent,
+            session,
+            no_approvals(),
+            "local".into(),
+            &mut state,
+        )
+        .await
+        .err()
+        .unwrap();
+        assert!(error.to_string().contains("input unavailable"));
+    }
+
+    #[tokio::test]
+    async fn submits_two_turns_in_one_session_and_exits_idle() {
+        let (started, mut notified) = mpsc::unbounded_channel();
+        let provider = Arc::new(TwoTurns {
+            calls: AtomicUsize::new(0),
+            started,
+        });
+        let agent = Arc::new(Agent::new(provider.clone(), "local", 4));
+        let session = Arc::new(Mutex::new(Session::new("", ToolRegistry::default())));
+        let (sender, driver) = spawn_driver(agent, session.clone(), no_approvals());
+
+        submit(&sender, "first");
+        assert_eq!(notified.recv().await, Some(1));
+        drop(session.lock().await);
+        submit(&sender, "second");
+        assert_eq!(notified.recv().await, Some(2));
+        drop(session.lock().await);
+        send_key(&sender, KeyCode::Esc);
+
+        let app = tokio::time::timeout(Duration::from_secs(3), driver)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert!(!app.active);
+        assert_eq!(provider.calls.load(Ordering::SeqCst), 2);
+        assert_eq!(session.lock().await.history.len(), 4);
+        assert_eq!(
+            app.entries
+                .iter()
+                .filter(|entry| entry.kind == EntryKind::User)
+                .count(),
+            2
+        );
+        assert!(app.entries.iter().any(|entry| entry.text == "reply 2"));
+    }
+
+    #[tokio::test]
+    async fn ctrl_c_cancels_an_active_turn_then_allows_idle_exit() {
+        let (started, mut notified) = mpsc::unbounded_channel();
+        let agent = Arc::new(Agent::new(Arc::new(PendingTurn { started }), "local", 4));
+        let session = Arc::new(Mutex::new(Session::new("", ToolRegistry::default())));
+        let (sender, driver) = spawn_driver(agent, session.clone(), no_approvals());
+
+        submit(&sender, "cancel me");
+        assert_eq!(notified.recv().await, Some(()));
+        sender
+            .send(Ok(Event::Key(KeyEvent::new(
+                KeyCode::Char('c'),
+                KeyModifiers::CONTROL,
+            ))))
+            .unwrap();
+        drop(session.lock().await);
+        send_key(&sender, KeyCode::Esc);
+
+        let app = tokio::time::timeout(Duration::from_secs(3), driver)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert!(!app.active);
+        assert!(app
+            .entries
+            .iter()
+            .any(|entry| entry.text == "Turn cancelled"));
+        assert_eq!(session.lock().await.history.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn tool_output_reaches_the_tui_during_a_turn() {
+        let (started, mut notified) = mpsc::unbounded_channel();
+        let provider = Arc::new(ToolTurn {
+            requests: AtomicUsize::new(0),
+            started,
+        });
+        let agent = Arc::new(Agent::new(provider, "local", 4));
+        let mut tools = ToolRegistry::default();
+        tools.register(Arc::new(StreamingTool)).unwrap();
+        let session = Arc::new(Mutex::new(Session::new("", tools)));
+        let (sender, driver) = spawn_driver(agent, session.clone(), no_approvals());
+
+        submit(&sender, "inspect");
+        assert_eq!(notified.recv().await, Some(()));
+        drop(session.lock().await);
+        send_key(&sender, KeyCode::Esc);
+
+        let app = tokio::time::timeout(Duration::from_secs(3), driver)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert!(app
+            .entries
+            .iter()
+            .any(|entry| entry.kind == EntryKind::Tool && entry.text.contains("mock")));
+        assert!(app
+            .entries
+            .iter()
+            .any(|entry| entry.kind == EntryKind::Stdout && entry.text.contains("checking")));
+        assert!(app
+            .entries
+            .iter()
+            .any(|entry| entry.kind == EntryKind::Stderr && entry.text.contains("notice")));
+        assert!(app.entries.iter().any(|entry| entry.text == "inspected"));
+        assert_eq!(session.lock().await.history.len(), 4);
+    }
+
+    /// A receiver whose approver is gone, for agents that never ask.
+    fn no_approvals() -> mpsc::UnboundedReceiver<ApprovalRequest> {
+        mpsc::unbounded_channel().1
+    }
+
+    fn spawn_driver(
+        agent: Arc<Agent>,
+        session: Arc<Mutex<Session>>,
+        approvals: mpsc::UnboundedReceiver<ApprovalRequest>,
+    ) -> (
+        mpsc::UnboundedSender<io::Result<Event>>,
+        JoinHandle<Result<App>>,
+    ) {
+        spawn_driver_with_state(agent, session, approvals, test_state())
+    }
+
+    fn spawn_driver_with_state(
+        agent: Arc<Agent>,
+        session: Arc<Mutex<Session>>,
+        approvals: mpsc::UnboundedReceiver<ApprovalRequest>,
+        mut state: TuiState,
+    ) -> (
+        mpsc::UnboundedSender<io::Result<Event>>,
+        JoinHandle<Result<App>>,
+    ) {
+        let (sender, receiver) = mpsc::unbounded_channel();
+        let input = stream::unfold(receiver, |mut receiver| async move {
+            receiver.recv().await.map(|event| (event, receiver))
+        });
+        let driver = tokio::spawn(async move {
+            let mut terminal = Terminal::new(TestBackend::new(60, 14)).unwrap();
+            let app = drive(
+                &mut terminal,
+                &mut Box::pin(input),
+                agent,
+                session,
+                approvals,
+                "local".into(),
+                &mut state,
+            )
+            .await;
+            if let Some(sh) = state.shell {
+                sh.shutdown().await;
+            }
+            app
+        });
+        (sender, driver)
+    }
+
+    #[tokio::test]
+    async fn keys_right_behind_enter_are_pasted_instead_of_submitted() {
+        let (agent, session) = idle_agent();
+        let (sender, driver) = spawn_driver(agent, session.clone(), no_approvals());
+        submit(&sender, "line1");
+        for character in "line2".chars() {
+            send_key(&sender, KeyCode::Char(character));
+        }
+        sender.send(Ok(Event::Paste("\r\nthird".into()))).unwrap();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        send_key(&sender, KeyCode::Esc);
+
+        let app = tokio::time::timeout(Duration::from_secs(3), driver)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_eq!(app.input_text(), "line1\nline2\nthird");
+        assert!(!app
+            .entries
+            .iter()
+            .any(|entry| entry.kind == EntryKind::User));
+        assert!(session.lock().await.history.is_empty());
+    }
+
+    #[tokio::test]
+    async fn clear_command_forgets_the_conversation() {
+        let (started, mut notified) = mpsc::unbounded_channel();
+        let provider = Arc::new(TwoTurns {
+            calls: AtomicUsize::new(0),
+            started,
+        });
+        let agent = Arc::new(Agent::new(provider, "local", 4));
+        let session = Arc::new(Mutex::new(Session::new("", ToolRegistry::default())));
+        let (sender, driver) = spawn_driver(agent, session.clone(), no_approvals());
+        submit(&sender, "first");
+        assert_eq!(notified.recv().await, Some(1));
+        drop(session.lock().await);
+        submit(&sender, "/clear");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        send_key(&sender, KeyCode::Esc);
+
+        let app = tokio::time::timeout(Duration::from_secs(3), driver)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert!(session.lock().await.history.is_empty());
+        assert_eq!(app.entries.len(), 1);
+        assert_eq!(app.entries[0].text, "Conversation cleared");
+    }
+
+    struct GuardedTool(AtomicUsize);
+
+    #[async_trait]
+    impl Tool for GuardedTool {
+        fn definition(&self) -> ToolDefinition {
+            ToolDefinition::new("mock", "Change things", json!({"type":"object"}))
+        }
+
+        fn requires_approval(&self) -> bool {
+            true
+        }
+
+        async fn execute(&self, _: Value, _: ToolContext) -> Result<ToolResponse, ToolError> {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            Ok(ToolResponse::success("changed"))
+        }
+    }
+
+    #[tokio::test]
+    async fn declined_calls_do_not_run_and_the_turn_continues() {
+        let (started, mut notified) = mpsc::unbounded_channel();
+        let provider = Arc::new(ToolTurn {
+            requests: AtomicUsize::new(0),
+            started,
+        });
+        let (approver, approvals) = mpsc::unbounded_channel();
+        let agent = Arc::new(
+            Agent::new(provider, "local", 4).with_approver(Arc::new(ChannelApprover(approver))),
+        );
+        let tool = Arc::new(GuardedTool(AtomicUsize::new(0)));
+        let mut tools = ToolRegistry::default();
+        tools.register(tool.clone()).unwrap();
+        let session = Arc::new(Mutex::new(Session::new("", tools)));
+        let (sender, driver) = spawn_driver(agent, session.clone(), approvals);
+
+        submit(&sender, "change");
+        assert_eq!(notified.recv().await, Some(()));
+        // Let the call reach its approval prompt; unrelated keys must not answer it.
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        send_key(&sender, KeyCode::Char('x'));
+        send_key(&sender, KeyCode::Char('n'));
+        drop(session.lock().await);
+        send_key(&sender, KeyCode::Esc);
+
+        let app = tokio::time::timeout(Duration::from_secs(3), driver)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_eq!(tool.0.load(Ordering::SeqCst), 0);
+        assert!(app
+            .entries
+            .iter()
+            .any(|entry| entry.kind == EntryKind::Error && entry.text.contains("declined")));
+        assert!(app.entries.iter().any(|entry| entry.text == "inspected"));
+        let session = session.lock().await;
+        assert!(matches!(
+            &session.history[2],
+            Message::Tool { content, .. } if content.contains("declined")
+        ));
+    }
+
+    #[tokio::test]
+    async fn slash_commands_switch_model_sandbox_compact_and_quit() {
+        let provider = Arc::new(crate::test_support::ScriptedProvider::new(vec![
+            crate::test_support::response(vec![
+                CompletionDelta::AssistantText(
+                    "1. Primary Goal\nTest\n2. Technical Constraints\nNone\n3. Completed Changes & Files Modified\nNone\n4. Current State / Failing Tests\nOK\n5. Immediate Next Step\nDone".into(),
+                ),
+                CompletionDelta::Finished(FinishReason::Stop),
+            ]),
+        ]));
+        let agent = Arc::new(Agent::new(provider, "local", 4).with_context_window(1000));
+        let mut session_val = Session::new("sys", ToolRegistry::default());
+        session_val.push_message(Message::User {
+            content: "first".into(),
+        });
+        session_val.push_message(Message::Assistant {
+            content: Some("a".repeat(2000)),
+            reasoning_content: None,
+            tool_calls: vec![],
+        });
+        session_val.push_message(Message::User {
+            content: "second".into(),
+        });
+        session_val.push_message(Message::Assistant {
+            content: Some("ok".into()),
+            reasoning_content: None,
+            tool_calls: vec![],
+        });
+        let session = Arc::new(Mutex::new(session_val));
+        let (sender, driver) = spawn_driver(agent.clone(), session.clone(), no_approvals());
+
+        submit(&sender, "/model gpt-test");
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        submit(&sender, "/sandbox read-only");
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        submit(&sender, "/compact");
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        submit(&sender, "/quit");
+
+        let app = tokio::time::timeout(Duration::from_secs(3), driver)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_eq!(agent.model(), "gpt-test");
+        assert_eq!(app.model, "gpt-test");
+        assert_eq!(app.sandbox_mode, SandboxMode::ReadOnly);
+        assert!(app
+            .entries
+            .iter()
+            .any(|e| e.text.contains("Compacted context")));
+    }
+
+    #[tokio::test]
+    async fn chat_and_writing_commands_retry_edit_undo_attach_export_and_presets() {
+        let temp = crate::test_support::TempWorkspace::new();
+        fs::write(temp.0.join("notes.txt"), "reference text").unwrap();
+
+        let provider = Arc::new(crate::test_support::ScriptedProvider::new(vec![
+            crate::test_support::response(vec![
+                CompletionDelta::AssistantText("draft 1".into()),
+                CompletionDelta::Finished(FinishReason::Stop),
+            ]),
+            crate::test_support::response(vec![
+                CompletionDelta::AssistantText("draft 2".into()),
+                CompletionDelta::Finished(FinishReason::Stop),
+            ]),
+        ]));
+        let agent = Arc::new(Agent::new(provider.clone(), "local", 4));
+        let session = Arc::new(Mutex::new(Session::new("initial", ToolRegistry::default())));
+        let mut state = test_state();
+        state.workspace.root = temp.0.clone();
+
+        let (sender, driver) =
+            spawn_driver_with_state(agent, session.clone(), no_approvals(), state);
+
+        submit(&sender, "/preset writing");
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        submit(&sender, "/attach notes.txt");
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        submit(&sender, "write intro");
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        submit(&sender, "/retry");
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        submit(&sender, "/export out.md");
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        submit(&sender, "/edit");
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        send_key(&sender, KeyCode::Esc);
+
+        let app = tokio::time::timeout(Duration::from_secs(3), driver)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_eq!(app.mode, AgentMode::Chat);
+        assert_eq!(app.input_text(), "write intro");
+        assert!(session.lock().await.history.len() == 1);
+        let exported = fs::read_to_string(temp.0.join("out.md")).unwrap();
+        assert!(exported.contains("draft 2"));
+
+        let requests = provider.requests.lock().unwrap();
+        assert_eq!(requests.len(), 2);
+        assert!(matches!(
+            &requests[0].messages[1],
+            Message::User { content } if content.contains("reference text") && content.contains("write intro")
+        ));
+    }
+
+    #[tokio::test]
+    async fn switching_mode_updates_default_system_prompt_but_preserves_custom_prompt() {
+        use crate::config::{DEFAULT_AGENT_SYSTEM_PROMPT, DEFAULT_CHAT_SYSTEM_PROMPT};
+
+        let (agent, _) = idle_agent();
+        let session = Arc::new(Mutex::new(Session::new(
+            DEFAULT_AGENT_SYSTEM_PROMPT,
+            ToolRegistry::default(),
+        )));
+        let (sender, driver) = spawn_driver(agent, session.clone(), no_approvals());
+
+        submit(&sender, "/mode chat");
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        assert_eq!(
+            session.lock().await.system_prompt(),
+            Some(DEFAULT_CHAT_SYSTEM_PROMPT)
+        );
+
+        submit(&sender, "/preset writing");
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        submit(&sender, "/mode agent");
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        assert_eq!(
+            session.lock().await.system_prompt(),
+            Some(DEFAULT_AGENT_SYSTEM_PROMPT)
+        );
+
+        submit(&sender, "/system Custom writer persona");
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        submit(&sender, "/mode chat");
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        assert_eq!(
+            session.lock().await.system_prompt(),
+            Some("Custom writer persona")
+        );
+
+        send_key(&sender, KeyCode::Esc);
+        let app = tokio::time::timeout(Duration::from_secs(3), driver)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_eq!(app.mode, AgentMode::Chat);
+    }
+}

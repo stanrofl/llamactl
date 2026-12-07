@@ -1,0 +1,110 @@
+use std::env;
+use std::fmt::Write as _;
+use std::path::Path;
+
+use anyhow::{bail, Result};
+use tokio::process::Command;
+
+use super::{SandboxPolicy, SandboxRunner};
+
+const SANDBOX_EXEC: &str = "/usr/bin/sandbox-exec";
+
+pub struct MacosSandboxRunner;
+
+impl SandboxRunner for MacosSandboxRunner {
+    fn command(&self, program: &str, args: &[&str], policy: &SandboxPolicy) -> Result<Command> {
+        let profile = build_seatbelt_profile(policy)?;
+        let mut command = Command::new(SANDBOX_EXEC);
+        command.arg("-p").arg(profile).arg(program).args(args);
+        if policy.allow_write {
+            let needs_tmp = env::var_os("TMPDIR")
+                .map(std::path::PathBuf::from)
+                .is_none_or(|tmp| {
+                    !tmp.starts_with(&policy.workspace_root)
+                        && !tmp.starts_with("/tmp")
+                        && !tmp.starts_with("/private/tmp")
+                });
+            if needs_tmp {
+                command.env("TMPDIR", "/tmp");
+            }
+        }
+        Ok(command)
+    }
+}
+
+fn build_seatbelt_profile(policy: &SandboxPolicy) -> Result<String> {
+    let workspace = policy
+        .workspace_root
+        .canonicalize()
+        .unwrap_or_else(|_| policy.workspace_root.clone());
+    let workspace_esc = escape_sbpl_path(&workspace)?;
+
+    let mut read_subpaths = vec![
+        "/System".to_owned(),
+        "/usr".to_owned(),
+        "/bin".to_owned(),
+        "/sbin".to_owned(),
+        "/Library".to_owned(),
+        "/opt/homebrew".to_owned(),
+        "/private/var".to_owned(),
+        "/private/etc".to_owned(),
+        "/etc".to_owned(),
+        "/var".to_owned(),
+        "/dev".to_owned(),
+        "/tmp".to_owned(),
+        "/private/tmp".to_owned(),
+        "/Applications".to_owned(),
+    ];
+
+    if let Some(home) = env::var_os("HOME").map(std::path::PathBuf::from) {
+        for sub in [".rustup", ".cargo", ".local", ".config/git"] {
+            read_subpaths.push(escape_sbpl_path(&home.join(sub))?);
+        }
+    }
+    read_subpaths.push(workspace_esc.clone());
+
+    let mut profile = String::from(
+        "(version 1)\n\
+         (deny default)\n\
+         (import \"bsd.sb\")\n\
+         (allow process-exec process-fork signal process-info*)\n\
+         (allow file-read-metadata)\n\
+         (allow file-read*\n",
+    );
+    for path in read_subpaths {
+        let _ = writeln!(profile, "    (subpath \"{path}\")");
+    }
+    if let Some(home) = env::var_os("HOME").map(std::path::PathBuf::from) {
+        let gitconfig = escape_sbpl_path(&home.join(".gitconfig"))?;
+        let _ = writeln!(profile, "    (literal \"{gitconfig}\")");
+    }
+    profile.push_str(")\n");
+
+    profile.push_str(
+        "(allow file-write*\n\
+         \x20   (literal \"/dev/null\")\n\
+         \x20   (literal \"/dev/tty\")\n",
+    );
+    if policy.allow_write {
+        let _ = writeln!(profile, "    (subpath \"{workspace_esc}\")");
+        profile.push_str("    (subpath \"/tmp\")\n");
+        profile.push_str("    (subpath \"/private/tmp\")\n");
+    }
+    profile.push_str(")\n");
+
+    if policy.allow_network {
+        profile.push_str("(allow network*)\n");
+    } else {
+        profile.push_str("(deny network*)\n");
+    }
+
+    Ok(profile)
+}
+
+fn escape_sbpl_path(path: &Path) -> Result<String> {
+    let text = path.to_string_lossy();
+    if text.contains('\0') {
+        bail!("path contains NUL byte");
+    }
+    Ok(text.replace('\\', "\\\\").replace('"', "\\\""))
+}

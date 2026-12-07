@@ -395,3 +395,55 @@ func TestUpdateSplashRequiresInstalledArtifacts(t *testing.T) {
 		t.Fatalf("expected no commands before missing-artifact error, got %d", commandCount)
 	}
 }
+
+func TestResolvedLaunchTargetResolvesParentDirSymlink(t *testing.T) {
+	root := t.TempDir()
+	cellarDir := filepath.Join(root, "Cellar", "splash", "1.7.8")
+	optLink := filepath.Join(root, "opt", "splash")
+	if err := os.MkdirAll(filepath.Dir(optLink), 0755); err != nil {
+		t.Fatal(err)
+	}
+	realPython := filepath.Join(cellarDir, "libexec", "python", "bin", "python3.13")
+	if err := os.MkdirAll(filepath.Dir(realPython), 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(realPython, []byte("mock"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("python3.13", filepath.Join(filepath.Dir(realPython), "python3")); err != nil {
+		t.Fatal(err)
+	}
+	launcher := filepath.Join(cellarDir, "libexec", "install", "launcher.py")
+	if err := os.MkdirAll(filepath.Dir(launcher), 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(launcher, []byte("mock"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(cellarDir, optLink); err != nil {
+		t.Fatal(err)
+	}
+
+	optPython := filepath.Join(optLink, "libexec", "python", "bin", "python3")
+	optLauncher := filepath.Join(optLink, "libexec", "install", "launcher.py")
+	inst := splashInstallation{
+		kind:           installKindHomebrew,
+		pythonBinary:   optPython,
+		launcherScript: optLauncher,
+		prefixArgs:     []string{"-B", "-u", optLauncher},
+	}
+
+	gotBinary, gotArgs := resolvedLaunchTarget(inst)
+	resolvedCellar, err := filepath.EvalSymlinks(cellarDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantBinary := filepath.Join(resolvedCellar, "libexec", "python", "bin", "python3")
+	wantLauncher := filepath.Join(resolvedCellar, "libexec", "install", "launcher.py")
+	if gotBinary != wantBinary {
+		t.Fatalf("binary = %q, want %q", gotBinary, wantBinary)
+	}
+	if !reflect.DeepEqual(gotArgs, []string{"-B", "-u", wantLauncher}) {
+		t.Fatalf("prefixArgs = %v, want %v", gotArgs, []string{"-B", "-u", wantLauncher})
+	}
+}

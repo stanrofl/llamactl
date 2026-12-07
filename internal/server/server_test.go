@@ -423,7 +423,7 @@ func TestBuildSplashArgsForConfig(t *testing.T) {
 	if !hasArg(args, "--language-only") {
 		t.Errorf("expected --language-only when multimodal is false: %v", args)
 	}
-	for _, sampling := range []string{"temperature=1", "top_k=0", "top_p=1", "min_p=0.08"} {
+	for _, sampling := range []string{"temperature=1", "top_k=20", "top_p=0.95", "min_p=0"} {
 		if !hasArgPair(args, "--sampling-default", sampling) {
 			t.Errorf("expected --sampling-default %s in splash args: %v", sampling, args)
 		}

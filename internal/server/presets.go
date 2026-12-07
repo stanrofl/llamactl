@@ -56,9 +56,9 @@ var modelConfigs = map[string]ModelConfig{
 		Model:       "unsloth/Qwen4-35B-A3B-GGUF:UD-Q8_K_XL",
 		ContextSize: defaultContextSize,
 		Temperature: defaultTemperature,
-		TopK:        intPtr(0),
-		TopP:        floatPtr(1.0),
-		MinP:        floatPtr(0.08),
+		TopK:        intPtr(20),
+		TopP:        floatPtr(0.95),
+		MinP:        floatPtr(0.0),
 		Splash: SplashConfig{
 			KVFormat:     "bf16",
 			CachedStates: "exact",

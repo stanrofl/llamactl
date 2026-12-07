@@ -85,18 +85,17 @@ llamactl version
 Pass a preset profile name to start an inference server with pre-configured model, engine, and sampling settings:
 
 - `agentic` (uses `splash` on Apple Silicon, falls back to `llama.cpp` elsewhere)
-- `rp` (`llama.cpp`)
 - `thinking` (uses `splash` on Apple Silicon, falls back to `llama.cpp` elsewhere)
-- `va` (`llama.cpp`)
+- `voice` (`llama.cpp`)
 - `writing` (`llama.cpp`)
 
-If options are provided without a profile name (for example, `llamactl --port 9000`), `va` is used by default. You can override a profile's engine with `--engine llama.cpp` or `--engine splash`.
+If options are provided without a profile name (for example, `llamactl --port 9000`), `voice` is used by default. You can override a profile's engine with `--engine llama.cpp` or `--engine splash`.
 
 ### Examples
 
 ```sh
-# Start the va profile in the background (default port: 8888)
-llamactl va
+# Start the voice profile in the background (default port: 8888)
+llamactl voice
 
 # Start a specific profile on a custom port
 llamactl writing --port 9000
@@ -116,7 +115,7 @@ llamactl stop
 # List tracked background servers
 llamactl list
 
-# Launch cypher (reuses a running server on --port or starts agentic; writing/rp/va launch in chat mode)
+# Launch cypher (reuses a running server on --port or starts agentic; voice/writing launch in chat mode)
 llamactl cypher
 
 # Launch cypher with a writing profile (automatically uses --mode chat)

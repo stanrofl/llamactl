@@ -104,25 +104,7 @@ var modelConfigs = map[string]ModelConfig{
 			LazyMode:   "off",
 		},
 	},
-	"rp": {
-		Engine:         EngineLlamaCPP,
-		Model:          "synthetic0x/Qwen4-35B-A3B-Heretic-GGUF:Q4_K_M",
-		ContextSize:    defaultContextSize,
-		Temperature:    defaultTemperature,
-		TopK:           intPtr(0),
-		TopP:           floatPtr(1.0),
-		MinP:           floatPtr(0.03),
-		RepeatPen:      floatPtr(1.1),
-		CypherChatMode: true,
-		LlamaCPP: LlamaCPPConfig{
-			DryBase:    2.0,
-			DryMulti:   0.8,
-			SpecDecode: "MTP",
-			LoadMode:   "mmap",
-			LazyMode:   "on",
-		},
-	},
-	"va": {
+	"voice": {
 		Engine:         EngineLlamaCPP,
 		Model:          "unsloth/gemma-4-26B-A4B-it-qat-GGUF:UD-Q4_K_XL",
 		ContextSize:    defaultContextSize,

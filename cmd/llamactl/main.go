@@ -15,7 +15,7 @@ import (
 // version is set at build time via -ldflags -X main.version=<value>
 var version = "dev"
 
-const defaultProfile = "va"
+const defaultProfile = "voice"
 
 func formatUsage() string {
 	profiles := strings.Join(server.SupportedModelTypes(), ", ")

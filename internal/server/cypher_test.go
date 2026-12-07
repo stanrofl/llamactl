@@ -185,12 +185,12 @@ func TestBuildCypherArgsAddsChatModeForWritingProfiles(t *testing.T) {
 
 	// Explicit --mode in pass-through args suppresses automatic --mode chat.
 	overridden := buildCypherArgs(CypherParams{
-		Server: CLIParams{Type: "rp", Port: 8888},
+		Server: CLIParams{Type: "voice", Port: 8888},
 		Args:   []string{"--mode", "agent"},
-	}, "org/rp", "")
+	}, "org/voice", "")
 	wantOverridden := []string{
 		"--base-url", "http://localhost:8888/v1",
-		"--model", "org/rp",
+		"--model", "org/voice",
 		"--context-window", "262144",
 		"--mode", "agent",
 	}

@@ -7,7 +7,24 @@ import (
 	"reflect"
 	"strings"
 	"testing"
+
+	"llamactl/internal/executil"
 )
+
+func installSplashForTest(paths splashPaths, goos, goarch string, runner executil.CommandRunner) error {
+	return installSplashWithTooling(
+		paths,
+		goos,
+		goarch,
+		runner,
+		func(string, ...string) (string, error) { return "", nil },
+		func(file string) (string, error) { return "/usr/bin/" + file, nil },
+	)
+}
+
+func updateSplashForTest(paths splashPaths, goos, goarch string, runner executil.CommandRunner) error {
+	return updateSplashWithTarget(paths, goos, goarch, "", runner, executil.ExecuteCommandOutput)
+}
 
 func TestSplashPathsForHome(t *testing.T) {
 	paths := splashPathsForHome("/home/user")
@@ -85,7 +102,7 @@ func TestInstallSplashClonesAndBuilds(t *testing.T) {
 		}
 		return nil
 	}
-	if err := installSplash(paths, "darwin", "arm64", runner); err != nil {
+	if err := installSplashForTest(paths, "darwin", "arm64", runner); err != nil {
 		t.Fatal(err)
 	}
 	plan, err := sourceBuildPlanForPlatform("darwin", "arm64", paths)
@@ -115,7 +132,7 @@ func TestUpdateSplashPullsMainAndRebuilds(t *testing.T) {
 		commands = append(commands, commandInvocation{name: name, args: append([]string(nil), args...)})
 		return nil
 	}
-	if err := updateSplash(paths, "darwin", "arm64", runner); err != nil {
+	if err := updateSplashForTest(paths, "darwin", "arm64", runner); err != nil {
 		t.Fatal(err)
 	}
 	plan, err := sourceBuildPlanForPlatform("darwin", "arm64", paths)
@@ -370,7 +387,7 @@ func TestUpdateSplashRequiresInstalledArtifacts(t *testing.T) {
 		commandCount++
 		return nil
 	}
-	err := updateSplash(paths, "darwin", "arm64", runner)
+	err := updateSplashForTest(paths, "darwin", "arm64", runner)
 	if err == nil || !strings.Contains(err.Error(), "llamactl install --engine splash") {
 		t.Fatalf("expected missing artifact error, got %v", err)
 	}

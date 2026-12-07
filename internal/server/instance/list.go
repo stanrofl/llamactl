@@ -8,6 +8,8 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+
+	"llamactl/internal/engine"
 )
 
 type InstanceInfo struct {
@@ -38,7 +40,7 @@ func List() ([]InstanceInfo, error) {
 				Status: "unknown",
 			}
 			if legacy {
-				info.Engine = "llama.cpp"
+				info.Engine = engine.LlamaCPP
 			}
 			if ref != nil {
 				info.Engine = normalizedEngine(ref.state.Engine)
@@ -133,7 +135,7 @@ func List() ([]InstanceInfo, error) {
 		if instances[index].Model != "" || (instances[index].Status != "running" && instances[index].Status != "stopping") {
 			continue
 		}
-		instances[index].Model = lookupModelName(instances[index].Port)
+		instances[index].Model = LookupModelName(instances[index].Port)
 	}
 
 	sort.Slice(instances, func(i, j int) bool {

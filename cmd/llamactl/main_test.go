@@ -423,3 +423,15 @@ func TestFileExistsRequiresRegularFile(t *testing.T) {
 		t.Fatal("expected regular template file to be accepted")
 	}
 }
+
+func TestFormatUsageIncludesConfiguredProfiles(t *testing.T) {
+	usage := formatUsage()
+	wantProfiles := strings.Join(server.SupportedModelTypes(), ", ")
+	wantChat := strings.Join(server.CypherChatModelTypes(), "/")
+	if !strings.Contains(usage, wantProfiles) {
+		t.Fatalf("usage missing configured profiles %q:\n%s", wantProfiles, usage)
+	}
+	if !strings.Contains(usage, wantChat+" use chat mode") {
+		t.Fatalf("usage missing chat-mode profiles %q:\n%s", wantChat, usage)
+	}
+}

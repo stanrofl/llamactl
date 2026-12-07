@@ -20,10 +20,6 @@ func (launch backgroundLaunch) ref() instanceRef {
 	return instanceRef{path: launch.path, state: launch.state}
 }
 
-func startBackground(binary string, args []string, model string, port int) (backgroundLaunch, error) {
-	return startBackgroundForEngine(binary, args, "", model, port)
-}
-
 func startBackgroundForEngine(binary string, args []string, engine, model string, port int) (backgroundLaunch, error) {
 	var launch backgroundLaunch
 	if err := validatePort(port); err != nil {

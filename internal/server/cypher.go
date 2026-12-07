@@ -173,12 +173,8 @@ func defaultChatModeProfile(server CLIParams) bool {
 	if strings.TrimSpace(server.Model) != "" {
 		return false
 	}
-	switch server.Type {
-	case "writing", "rp", "va":
-		return true
-	default:
-		return false
-	}
+	cfg, ok := modelConfigs[server.Type]
+	return ok && cfg.CypherChatMode
 }
 
 func hasCypherFlag(args []string, flag string) bool {

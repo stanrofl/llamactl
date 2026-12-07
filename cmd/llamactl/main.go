@@ -17,8 +17,10 @@ var version = "dev"
 
 const defaultProfile = "va"
 
-func printUsage() {
-	fmt.Println(`Usage: llamactl [<type>] [options]
+func formatUsage() string {
+	profiles := strings.Join(server.SupportedModelTypes(), ", ")
+	chatProfiles := strings.Join(server.CypherChatModelTypes(), "/")
+	return fmt.Sprintf(`Usage: llamactl [<type>] [options]
 	llamactl cypher [<type>] [options] [-- <cypher-args...>]
 	llamactl help
 	llamactl version
@@ -30,16 +32,16 @@ func printUsage() {
 Commands:
 	help      Show this help message
 	version   Show version information
-	<type>    Start a preset model server (agentic, rp, thinking, va, writing)
-	cypher    Launch cypher against a local server (default: agentic; writing/rp/va use chat mode)
-	stop      Terminate the background server on --port (default: 8888)
+	<type>    Start a preset model server (%s; default: %s)
+	cypher    Launch cypher against a local server (default: agentic; %s use chat mode)
+	stop      Terminate the background server on --port (default: 8888; accepts only --port)
 	list      List tracked background server instances
 	install   Clone and build managed inference engines from source
 	update    Update and rebuild a managed engine from its default branch or a specific revision
 
 Options:
 	--engine <name>      Inference engine override (llama.cpp, splash; install/update also accept all)
-	--model <name>       Hugging Face model name using generic server defaults
+	--model <name>       Hugging Face model name using generic server defaults (cannot combine with <type>)
 	--template <path>    Path to custom Jinja chat template
 	--port <number>      Port to start or stop (default: 8888)
 	--ctx <number>       Context size to override the default
@@ -47,7 +49,12 @@ Options:
 	--multimodal         Enable multimodal model support
 	--disable-reasoning  Disable model reasoning
 	--ephemeral          Stop the server when cypher exits (if started by this command)
-	--verbose            Run the inference server with its default console output mode`)
+	--verbose            Run the inference server with its default console output mode
+`, profiles, defaultProfile, chatProfiles)
+}
+
+func printUsage() {
+	fmt.Print(formatUsage())
 }
 
 type cliOptions struct {
@@ -74,6 +81,66 @@ type cliOptions struct {
 // isSet reports whether the named option was passed explicitly.
 func (o cliOptions) isSet(name string) bool {
 	return o.explicit[name]
+}
+
+func registerServerFlags(fs *flag.FlagSet, opts *cliOptions) {
+	fs.StringVar(&opts.engine, "engine", "", "")
+	fs.StringVar(&opts.model, "model", "", "")
+	fs.StringVar(&opts.templatePath, "template", "", "")
+	fs.IntVar(&opts.port, "port", 8888, "")
+	fs.IntVar(&opts.ctxSize, "ctx", 0, "")
+	fs.Float64Var(&opts.temperature, "temp", 0, "")
+	fs.BoolVar(&opts.verbose, "verbose", false, "")
+	fs.BoolVar(&opts.multimodal, "multimodal", false, "")
+	fs.BoolVar(&opts.disableReasoning, "disable-reasoning", false, "")
+}
+
+func parseInterleavedFlags(fs *flag.FlagSet, args []string, opts *cliOptions, onPositional func(string) error) error {
+	// The flag package stops at the first positional argument, so parsing resumes after it.
+	remaining := args
+	for {
+		if err := fs.Parse(remaining); err != nil {
+			return err
+		}
+		rest := fs.Args()
+		if len(rest) == 0 {
+			break
+		}
+		if err := onPositional(rest[0]); err != nil {
+			return err
+		}
+		remaining = rest[1:]
+	}
+	opts.explicit = map[string]bool{}
+	fs.Visit(func(f *flag.Flag) { opts.explicit[f.Name] = true })
+	return nil
+}
+
+func validateServerOptions(opts *cliOptions) error {
+	opts.engine = strings.TrimSpace(opts.engine)
+	if opts.isSet("engine") && !server.IsSupportedEngine(opts.engine) {
+		return fmt.Errorf("invalid engine '%s'. Must be one of: %s", opts.engine, strings.Join(server.SupportedEngines(), ", "))
+	}
+	opts.model = strings.TrimSpace(opts.model)
+	if opts.isSet("model") && opts.model == "" {
+		return errors.New("--model requires a name argument")
+	}
+	if opts.model != "" && opts.profileGiven {
+		return fmt.Errorf("profile '%s' cannot be combined with --model", opts.profile)
+	}
+	if !server.IsSupportedModelType(opts.profile) {
+		return fmt.Errorf("invalid model type '%s'. Must be one of: %s", opts.profile, strings.Join(server.SupportedModelTypes(), ", "))
+	}
+	if opts.isSet("ctx") && opts.ctxSize < 1 {
+		return errors.New("--ctx must be greater than zero")
+	}
+	if opts.isSet("temp") && (math.IsNaN(opts.temperature) || math.IsInf(opts.temperature, 0) || opts.temperature < 0) {
+		return errors.New("--temp must be a finite, non-negative number")
+	}
+	if opts.isSet("template") && !fileExists(opts.templatePath) {
+		return fmt.Errorf("custom template path not found or not a regular file: %s", opts.templatePath)
+	}
+	return nil
 }
 
 // parseArgs parses and validates the command line, accepting the profile before or after options.
@@ -105,50 +172,24 @@ func parseArgs(args []string) (cliOptions, error) {
 
 	fs := flag.NewFlagSet("llamactl", flag.ContinueOnError)
 	fs.SetOutput(io.Discard)
-	fs.StringVar(&opts.engine, "engine", "", "")
-	fs.StringVar(&opts.model, "model", "", "")
-	fs.StringVar(&opts.templatePath, "template", "", "")
-	fs.IntVar(&opts.port, "port", 8888, "")
-	fs.IntVar(&opts.ctxSize, "ctx", 0, "")
-	fs.Float64Var(&opts.temperature, "temp", 0, "")
-	fs.BoolVar(&opts.verbose, "verbose", false, "")
-	fs.BoolVar(&opts.multimodal, "multimodal", false, "")
-	fs.BoolVar(&opts.disableReasoning, "disable-reasoning", false, "")
+	registerServerFlags(fs, &opts)
 
-	// The flag package stops at the first positional argument, so parsing resumes after it.
-	remaining := args
-	for {
-		if err := fs.Parse(remaining); err != nil {
-			return opts, err
-		}
-		rest := fs.Args()
-		if len(rest) == 0 {
-			break
-		}
+	err := parseInterleavedFlags(fs, args, &opts, func(arg string) error {
 		if opts.profileGiven {
-			return opts, fmt.Errorf("unexpected argument '%s'", rest[0])
+			return fmt.Errorf("unexpected argument '%s'", arg)
 		}
-		if rest[0] == "help" || rest[0] == "version" {
-			return opts, fmt.Errorf("'%s' cannot be combined with other arguments", rest[0])
+		switch arg {
+		case "help", "version", "install", "update", "list":
+			return fmt.Errorf("'%s' cannot be combined with other arguments", arg)
+		case "cypher":
+			return errors.New("'cypher' must be the first argument")
 		}
-		if rest[0] == "install" {
-			return opts, errors.New("'install' cannot be combined with other arguments")
-		}
-		if rest[0] == "update" {
-			return opts, errors.New("'update' cannot be combined with other arguments")
-		}
-		if rest[0] == "list" {
-			return opts, errors.New("'list' cannot be combined with other arguments")
-		}
-		if rest[0] == "cypher" {
-			return opts, errors.New("'cypher' must be the first argument")
-		}
-		opts.profile, opts.profileGiven = rest[0], true
-		remaining = rest[1:]
+		opts.profile, opts.profileGiven = arg, true
+		return nil
+	})
+	if err != nil {
+		return opts, err
 	}
-
-	opts.explicit = map[string]bool{}
-	fs.Visit(func(f *flag.Flag) { opts.explicit[f.Name] = true })
 
 	if !opts.profileGiven {
 		opts.profile = defaultProfile
@@ -164,28 +205,8 @@ func parseArgs(args []string) (cliOptions, error) {
 		}
 		return opts, nil
 	}
-	opts.engine = strings.TrimSpace(opts.engine)
-	if opts.isSet("engine") && !server.IsSupportedEngine(opts.engine) {
-		return opts, fmt.Errorf("invalid engine '%s'. Must be one of: %s", opts.engine, strings.Join(server.SupportedEngines(), ", "))
-	}
-	opts.model = strings.TrimSpace(opts.model)
-	if opts.isSet("model") && opts.model == "" {
-		return opts, errors.New("--model requires a name argument")
-	}
-	if opts.model != "" && opts.profileGiven {
-		return opts, fmt.Errorf("profile '%s' cannot be combined with --model", opts.profile)
-	}
-	if !server.IsSupportedModelType(opts.profile) {
-		return opts, fmt.Errorf("invalid model type '%s'. Must be one of: %s", opts.profile, strings.Join(server.SupportedModelTypes(), ", "))
-	}
-	if opts.isSet("ctx") && opts.ctxSize < 1 {
-		return opts, errors.New("--ctx must be greater than zero")
-	}
-	if opts.isSet("temp") && (math.IsNaN(opts.temperature) || math.IsInf(opts.temperature, 0) || opts.temperature < 0) {
-		return opts, errors.New("--temp must be a finite, non-negative number")
-	}
-	if opts.isSet("template") && !fileExists(opts.templatePath) {
-		return opts, fmt.Errorf("custom template path not found or not a regular file: %s", opts.templatePath)
+	if err := validateServerOptions(&opts); err != nil {
+		return opts, err
 	}
 	return opts, nil
 }
@@ -203,35 +224,19 @@ func parseCypherArgs(args []string) (cliOptions, error) {
 
 	fs := flag.NewFlagSet("llamactl cypher", flag.ContinueOnError)
 	fs.SetOutput(io.Discard)
-	fs.StringVar(&opts.engine, "engine", "", "")
-	fs.StringVar(&opts.model, "model", "", "")
-	fs.StringVar(&opts.templatePath, "template", "", "")
-	fs.IntVar(&opts.port, "port", 8888, "")
-	fs.IntVar(&opts.ctxSize, "ctx", 0, "")
-	fs.Float64Var(&opts.temperature, "temp", 0, "")
-	fs.BoolVar(&opts.verbose, "verbose", false, "")
-	fs.BoolVar(&opts.multimodal, "multimodal", false, "")
-	fs.BoolVar(&opts.disableReasoning, "disable-reasoning", false, "")
+	registerServerFlags(fs, &opts)
 	fs.BoolVar(&opts.ephemeral, "ephemeral", false, "")
 
-	remaining := ctlArgs
-	for {
-		if err := fs.Parse(remaining); err != nil {
-			return opts, err
-		}
-		rest := fs.Args()
-		if len(rest) == 0 {
-			break
-		}
+	err := parseInterleavedFlags(fs, ctlArgs, &opts, func(arg string) error {
 		if opts.profileGiven {
-			return opts, fmt.Errorf("unexpected argument '%s' (pass cypher arguments after '--')", rest[0])
+			return fmt.Errorf("unexpected argument '%s' (pass cypher arguments after '--')", arg)
 		}
-		opts.profile, opts.profileGiven = rest[0], true
-		remaining = rest[1:]
+		opts.profile, opts.profileGiven = arg, true
+		return nil
+	})
+	if err != nil {
+		return opts, err
 	}
-
-	opts.explicit = map[string]bool{}
-	fs.Visit(func(f *flag.Flag) { opts.explicit[f.Name] = true })
 
 	if !opts.profileGiven {
 		opts.profile = "agentic"
@@ -242,28 +247,8 @@ func parseCypherArgs(args []string) (cliOptions, error) {
 	if opts.port < 1 || opts.port > 65535 {
 		return opts, errors.New("--port must be between 1 and 65535")
 	}
-	opts.engine = strings.TrimSpace(opts.engine)
-	if opts.isSet("engine") && !server.IsSupportedEngine(opts.engine) {
-		return opts, fmt.Errorf("invalid engine '%s'. Must be one of: %s", opts.engine, strings.Join(server.SupportedEngines(), ", "))
-	}
-	opts.model = strings.TrimSpace(opts.model)
-	if opts.isSet("model") && opts.model == "" {
-		return opts, errors.New("--model requires a name argument")
-	}
-	if opts.model != "" && opts.profileGiven {
-		return opts, fmt.Errorf("profile '%s' cannot be combined with --model", opts.profile)
-	}
-	if !server.IsSupportedModelType(opts.profile) {
-		return opts, fmt.Errorf("invalid model type '%s'. Must be one of: %s", opts.profile, strings.Join(server.SupportedModelTypes(), ", "))
-	}
-	if opts.isSet("ctx") && opts.ctxSize < 1 {
-		return opts, errors.New("--ctx must be greater than zero")
-	}
-	if opts.isSet("temp") && (math.IsNaN(opts.temperature) || math.IsInf(opts.temperature, 0) || opts.temperature < 0) {
-		return opts, errors.New("--temp must be a finite, non-negative number")
-	}
-	if opts.isSet("template") && !fileExists(opts.templatePath) {
-		return opts, fmt.Errorf("custom template path not found or not a regular file: %s", opts.templatePath)
+	if err := validateServerOptions(&opts); err != nil {
+		return opts, err
 	}
 	return opts, nil
 }

@@ -12,6 +12,8 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+
+	"llamactl/internal/engine"
 )
 
 const (
@@ -71,19 +73,19 @@ func validIdentity(identity processIdentity) bool {
 	return filepath.IsAbs(identity.Executable) && identity.Started != ""
 }
 
-func validEngine(engine string) bool {
-	return engine == "" || engine == "llama.cpp" || engine == "splash"
+func validEngine(e string) bool {
+	return e == "" || engine.IsSupported(e)
 }
 
-func normalizedEngine(engine string) string {
-	if engine == "" {
-		return "llama.cpp"
+func normalizedEngine(e string) string {
+	if e == "" {
+		return engine.LlamaCPP
 	}
-	return engine
+	return e
 }
 
-func serverLabel(engine string) string {
-	if normalizedEngine(engine) == "splash" {
+func serverLabel(e string) string {
+	if normalizedEngine(e) == engine.Splash {
 		return "splash"
 	}
 	return "llama-server"

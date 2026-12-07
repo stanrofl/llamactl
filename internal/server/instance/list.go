@@ -16,7 +16,6 @@ type InstanceInfo struct {
 	Model     string
 	PID       int
 	Status    string
-	LogPath   string
 	StatePath string
 	Legacy    bool
 	Problem   string
@@ -33,9 +32,9 @@ func List() ([]InstanceInfo, error) {
 		}
 
 		byPort := make(map[int][]int)
-		addRecord := func(ref *instanceRef, statePath, logPath string, port int, legacy bool) {
+		addRecord := func(ref *instanceRef, statePath string, port int, legacy bool) {
 			info := InstanceInfo{
-				Port: port, StatePath: statePath, LogPath: logPath, Legacy: legacy,
+				Port: port, StatePath: statePath, Legacy: legacy,
 				Status: "unknown",
 			}
 			if legacy {
@@ -79,26 +78,26 @@ func List() ([]InstanceInfo, error) {
 				path := filepath.Join(dir, name)
 				problem := fmt.Errorf("%s: invalid per-port state filename", path)
 				issues = append(issues, problem)
-				addRecord(nil, path, "", 0, false)
+				addRecord(nil, path, 0, false)
 				instances[len(instances)-1].Problem = problem.Error()
 				continue
 			}
-			statePath, logPath := instancePaths(dir, port)
+			statePath := instancePath(dir, port)
 			ref, readErr := readState(statePath, port)
 			if readErr != nil {
 				issues = append(issues, readErr)
-				addRecord(nil, statePath, logPath, port, false)
+				addRecord(nil, statePath, port, false)
 				instances[len(instances)-1].Problem = readErr.Error()
 				continue
 			}
 			if ref == nil {
 				problem := fmt.Errorf("%s: state disappeared during listing", statePath)
 				issues = append(issues, problem)
-				addRecord(nil, statePath, logPath, port, false)
+				addRecord(nil, statePath, port, false)
 				instances[len(instances)-1].Problem = problem.Error()
 				continue
 			}
-			addRecord(ref, statePath, logPath, port, false)
+			addRecord(ref, statePath, port, false)
 		}
 
 		legacyPath := filepath.Join(dir, pidFileName)
@@ -106,10 +105,10 @@ func List() ([]InstanceInfo, error) {
 		if legacyErr != nil {
 			problem := fmt.Errorf("%s: %w", legacyPath, legacyErr)
 			issues = append(issues, problem)
-			addRecord(nil, legacyPath, filepath.Join(dir, logFileName), 0, true)
+			addRecord(nil, legacyPath, 0, true)
 			instances[len(instances)-1].Problem = problem.Error()
 		} else if legacy != nil {
-			addRecord(legacy, legacyPath, filepath.Join(dir, logFileName), legacy.state.Port, true)
+			addRecord(legacy, legacyPath, legacy.state.Port, true)
 		}
 
 		for port, indexes := range byPort {

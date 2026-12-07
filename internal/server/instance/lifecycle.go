@@ -104,11 +104,16 @@ func verifyLaunch(ref instanceRef) error {
 		if current == nil || current.state.Status != "running" {
 			return fmt.Errorf("instance on port %d was stopped or replaced during startup", ref.state.Port)
 		}
-		if _, err := matchingProcess(current.state); err != nil {
+		identity, err := matchingProcess(current.state)
+		if err != nil {
 			if errors.Is(err, errProcessNotFound) {
 				return errors.Join(fmt.Errorf("instance on port %d exited during startup", ref.state.Port), removeState(ref.path))
 			}
 			return fmt.Errorf("verify startup identity: %w", err)
+		}
+		if identity != current.state.Identity {
+			current.state.Identity = identity
+			return saveState(*current)
 		}
 		return nil
 	})

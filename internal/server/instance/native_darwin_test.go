@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -192,5 +193,119 @@ func TestNativeDarwinSymlinkUpdatePreservesMatchAndTerminates(t *testing.T) {
 		waited = true
 	case <-time.After(5 * time.Second):
 		t.Fatal("child process did not exit after terminateProcess")
+	}
+}
+
+func TestNativeDarwinExecveHelper(t *testing.T) {
+	execTarget := os.Getenv("LLAMACTL_TEST_EXECVE_TARGET")
+	if execTarget == "" {
+		return
+	}
+	port := os.Getenv("LLAMACTL_TEST_EXECVE_PORT")
+	args := append([]string{execTarget}, helperArgs("server", mustAtoi(t, port), "splash-execve")...)
+	env := filteredEnv(os.Environ(), "LLAMACTL_TEST_EXECVE_TARGET", "LLAMACTL_TEST_EXECVE_PORT")
+	if err := syscall.Exec(execTarget, args, env); err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(1)
+	}
+}
+
+func mustAtoi(t *testing.T, value string) int {
+	t.Helper()
+	var n int
+	if _, err := fmt.Sscan(value, &n); err != nil {
+		t.Fatal(err)
+	}
+	return n
+}
+
+func filteredEnv(env []string, drop ...string) []string {
+	result := make([]string, 0, len(env))
+	for _, entry := range env {
+		skip := false
+		for _, prefix := range drop {
+			if len(entry) > len(prefix) && entry[:len(prefix)] == prefix && entry[len(prefix)] == '=' {
+				skip = true
+				break
+			}
+		}
+		if !skip {
+			result = append(result, entry)
+		}
+	}
+	return result
+}
+
+func TestNativeDarwinStopAfterExecveAndSymlinkedUpdate(t *testing.T) {
+	useTempHome(t)
+	root := t.TempDir()
+	v1Dir := filepath.Join(root, "Cellar", "splash", "1.7.7")
+	v2Dir := filepath.Join(root, "Cellar", "splash", "1.7.8")
+	optLink := filepath.Join(root, "opt", "splash")
+	if err := os.MkdirAll(filepath.Dir(optLink), 0755); err != nil {
+		t.Fatal(err)
+	}
+	v1Bin := filepath.Join(v1Dir, "libexec", "python", "bin", "python3.13")
+	copyTestBinary(t, v1Bin)
+	v1Symlink := filepath.Join(filepath.Dir(v1Bin), "python3")
+	if err := os.Symlink("python3.13", v1Symlink); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(v1Dir, optLink); err != nil {
+		t.Fatal(err)
+	}
+
+	resolvedV1Symlink, err := filepath.EvalSymlinks(filepath.Dir(v1Symlink))
+	if err != nil {
+		t.Fatal(err)
+	}
+	execTarget := filepath.Join(resolvedV1Symlink, "python3")
+
+	port := freeTestPort(t)
+	t.Setenv("LLAMACTL_TEST_EXECVE_TARGET", execTarget)
+	t.Setenv("LLAMACTL_TEST_EXECVE_PORT", fmt.Sprintf("%d", port))
+
+	launchBinary := filepath.Join(optLink, "libexec", "python", "bin", "python3")
+	launch, err := startBackgroundForEngine(launchBinary, []string{"-test.run=^TestNativeDarwinExecveHelper$"}, "splash", "org/model", port)
+	if err != nil {
+		t.Fatal(err)
+	}
+	registerProcessCleanup(t, launch.state)
+	ready, err := waitUntilReadyAt(clientURL(port), "/health", "splash", launch.exited, 10*time.Second)
+	if err != nil || !ready {
+		t.Fatalf("helper did not become ready: ready=%t err=%v", ready, err)
+	}
+	if err := verifyLaunch(launch.ref()); err != nil {
+		t.Fatalf("verifyLaunch failed: %v", err)
+	}
+
+	v2Bin := filepath.Join(v2Dir, "libexec", "python", "bin", "python3.13")
+	copyTestBinary(t, v2Bin)
+	if err := os.Symlink("python3.13", filepath.Join(filepath.Dir(v2Bin), "python3")); err != nil {
+		t.Fatal(err)
+	}
+	nextLink := optLink + ".next"
+	if err := os.Symlink(v2Dir, nextLink); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(nextLink, optLink); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.RemoveAll(v1Dir); err != nil {
+		t.Fatal(err)
+	}
+
+	instances, err := List()
+	if err != nil || len(instances) != 1 || instances[0].Status != "running" {
+		t.Fatalf("expected running splash instance after execve + upgrade, got %+v, err=%v", instances, err)
+	}
+	if err := Stop(port); err != nil {
+		t.Fatalf("Stop failed after execve + upgrade: %v", err)
+	}
+	if _, err := matchingProcess(launch.state); !errors.Is(err, errProcessNotFound) {
+		t.Fatalf("process survived Stop after execve + upgrade: %v", err)
+	}
+	if ref := readTestInstance(t, port); ref != nil {
+		t.Fatal("Stop left instance state behind")
 	}
 }

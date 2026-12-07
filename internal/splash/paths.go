@@ -236,6 +236,26 @@ func Version() (string, error) {
 	return version, nil
 }
 
+func resolveParentDirSymlinks(path string) string {
+	dir, err := filepath.EvalSymlinks(filepath.Dir(path))
+	if err != nil {
+		return path
+	}
+	return filepath.Join(filepath.Clean(dir), filepath.Base(path))
+}
+
+func resolvedLaunchTarget(inst splashInstallation) (string, []string) {
+	pythonBinary := resolveParentDirSymlinks(inst.pythonBinary)
+	launcherScript := resolveParentDirSymlinks(inst.launcherScript)
+	prefixArgs := append([]string(nil), inst.prefixArgs...)
+	for index, arg := range prefixArgs {
+		if arg == inst.launcherScript {
+			prefixArgs[index] = launcherScript
+		}
+	}
+	return pythonBinary, prefixArgs
+}
+
 // CheckServerInstalled returns the managed Python executable and launcher prefix args and prints Splash's version.
 // Invoking the python runtime directly avoids a /bin/sh -> python executable-change race during process inspection.
 func CheckServerInstalled() (string, []string, error) {
@@ -249,5 +269,6 @@ func CheckServerInstalled() (string, []string, error) {
 	} else {
 		fmt.Printf("%ssplash version: %s%s\n", terminal.ColorCyan, version, terminal.ColorReset)
 	}
-	return inst.pythonBinary, inst.prefixArgs, nil
+	binary, prefixArgs := resolvedLaunchTarget(inst)
+	return binary, prefixArgs, nil
 }

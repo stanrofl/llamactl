@@ -7,7 +7,13 @@ import (
 	"reflect"
 	"strings"
 	"testing"
+
+	"llamactl/internal/executil"
 )
+
+func updateLlamaCPPForTest(paths llamaPaths, goos string, runner executil.CommandRunner) error {
+	return updateLlamaCPPWithTarget(paths, goos, "", nil, runner, executil.ExecuteCommandOutput)
+}
 
 func TestLlamaPathsForHome(t *testing.T) {
 	paths := llamaPathsForHome("/home/user", "linux")
@@ -137,7 +143,7 @@ func TestUpdateLlamaCPPPullsMasterAndRebuilds(t *testing.T) {
 		commands = append(commands, commandInvocation{name: name, args: append([]string(nil), args...)})
 		return nil
 	}
-	if err := updateLlamaCPP(paths, "darwin", runner); err != nil {
+	if err := updateLlamaCPPForTest(paths, "darwin", runner); err != nil {
 		t.Fatal(err)
 	}
 	plan, err := sourceBuildPlanForOS("darwin", paths)
@@ -277,7 +283,7 @@ func TestInstallAndUpdateCheckOpenSSLBeforeGit(t *testing.T) {
 	tests := []struct {
 		name    string
 		prepare func(*testing.T, llamaPaths)
-		run     func(llamaPaths, string, commandRunner) error
+		run     func(llamaPaths, string, executil.CommandRunner) error
 	}{
 		{name: "install", run: installLlamaCPP},
 		{
@@ -294,7 +300,7 @@ func TestInstallAndUpdateCheckOpenSSLBeforeGit(t *testing.T) {
 					t.Fatal(err)
 				}
 			},
-			run: updateLlamaCPP,
+			run: updateLlamaCPPForTest,
 		},
 	}
 
@@ -332,7 +338,7 @@ func TestUpdateLlamaCPPRequiresManagedServer(t *testing.T) {
 		commandCount++
 		return nil
 	}
-	if err := updateLlamaCPP(paths, "linux", runner); err == nil || !strings.Contains(err.Error(), "llama-server is not installed") {
+	if err := updateLlamaCPPForTest(paths, "linux", runner); err == nil || !strings.Contains(err.Error(), "llama-server is not installed") {
 		t.Fatalf("expected missing server error, got %v", err)
 	}
 	if commandCount != 0 {

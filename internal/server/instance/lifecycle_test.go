@@ -70,7 +70,7 @@ func TestLifecycleHelperProcess(t *testing.T) {
 		if err != nil {
 			os.Exit(1)
 		}
-		launch, err := startBackground(binary, helperArgs("server", port, args[2]), "", port)
+		launch, err := startBackgroundForEngine(binary, helperArgs("server", port, args[2]), "", "", port)
 		if err != nil {
 			fmt.Fprintln(os.Stderr, err)
 			os.Exit(1)
@@ -78,7 +78,7 @@ func TestLifecycleHelperProcess(t *testing.T) {
 		if err := json.NewEncoder(os.Stdout).Encode(launch.state); err != nil {
 			os.Exit(1)
 		}
-		ready, err := waitUntilReady(clientURL(port), launch.exited, 10*time.Second)
+		ready, err := waitUntilReadyAt(clientURL(port), "/health", "llama-server", launch.exited, 10*time.Second)
 		if err != nil || !ready {
 			fmt.Fprintf(os.Stderr, "startup failed: ready=%t err=%v\n", ready, err)
 			os.Exit(1)
@@ -134,13 +134,13 @@ func registerProcessCleanup(t *testing.T, state instanceState) {
 
 func startTestServer(t *testing.T, binary, mode string, port int, marker string) backgroundLaunch {
 	t.Helper()
-	launch, err := startBackground(binary, helperArgs(mode, port, marker), "", port)
+	launch, err := startBackgroundForEngine(binary, helperArgs(mode, port, marker), "", "", port)
 	if err != nil {
 		t.Fatal(err)
 	}
 	registerProcessCleanup(t, launch.state)
 	if mode == "server" {
-		ready, err := waitUntilReady(clientURL(port), launch.exited, 10*time.Second)
+		ready, err := waitUntilReadyAt(clientURL(port), "/health", "llama-server", launch.exited, 10*time.Second)
 		if err != nil || !ready {
 			t.Fatalf("helper did not start: ready=%t err=%v", ready, err)
 		}
@@ -278,7 +278,7 @@ func TestStopDuringStartupAndOldWaiterCannotRemoveReplacement(t *testing.T) {
 	if err := Stop(port); err != nil {
 		t.Fatal(err)
 	}
-	if ready, err := waitUntilReady(clientURL(port), first.exited, 5*time.Second); err == nil || ready {
+	if ready, err := waitUntilReadyAt(clientURL(port), "/health", "llama-server", first.exited, 5*time.Second); err == nil || ready {
 		t.Fatalf("startup waiter should observe the stopped child: ready=%t err=%v", ready, err)
 	}
 	replacement := startTestServer(t, testBinary(t), "server", port, "replacement")
@@ -319,13 +319,16 @@ func TestStopIdentityMismatchDoesNotSignalReplacement(t *testing.T) {
 func TestFailedBackgroundLaunchAndEarlyExitCleanupState(t *testing.T) {
 	useTempHome(t)
 	port := freeTestPort(t)
-	if _, err := startBackground(filepath.Join(t.TempDir(), "missing"), nil, "", port); err == nil {
+	if _, err := startBackgroundForEngine(filepath.Join(t.TempDir(), "missing"), nil, "", "", port); err == nil {
 		t.Fatal("missing executable should fail")
 	}
 	if ref := readTestInstance(t, port); ref != nil {
 		t.Fatal("failed spawn left state")
 	}
-	err := LaunchBackground(testBinary(t), helperArgs("exit", port, ""), "test", 0, port)
+	err := LaunchBackgroundWithOptions(testBinary(t), helperArgs("exit", port, ""), LaunchOptions{
+		Model: "test",
+		Port:  port,
+	})
 	if err == nil || !strings.Contains(err.Error(), "exited during startup") {
 		t.Fatalf("expected early-exit error, got %v", err)
 	}
@@ -502,7 +505,7 @@ func TestStopForcesTerminationWhenGracefulSignalIsIgnored(t *testing.T) {
 	useTempHome(t)
 	port := freeTestPort(t)
 	launch := startTestServer(t, testBinary(t), "resist", port, "ignore-graceful-stop")
-	if ready, err := waitUntilReady(clientURL(port), launch.exited, 10*time.Second); err != nil || !ready {
+	if ready, err := waitUntilReadyAt(clientURL(port), "/health", "llama-server", launch.exited, 10*time.Second); err != nil || !ready {
 		t.Fatalf("helper did not become ready: ready=%t err=%v", ready, err)
 	}
 	if err := Stop(port); err != nil {

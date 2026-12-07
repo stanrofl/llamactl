@@ -111,7 +111,7 @@ func TestCorruptAndConflictingStateIsNotDiscarded(t *testing.T) {
 	if err := Stop(port); err == nil {
 		t.Fatal("corrupt state should fail")
 	}
-	if _, err := startBackground(testBinary(t), nil, "", port); err == nil {
+	if _, err := startBackgroundForEngine(testBinary(t), nil, "", "", port); err == nil {
 		t.Fatal("launch should not overwrite corrupt state")
 	}
 	if got, err := os.ReadFile(path); err != nil || string(got) != string(data) {

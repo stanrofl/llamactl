@@ -11,6 +11,7 @@ import (
 	"strings"
 	"time"
 
+	"llamactl/internal/engine"
 	"llamactl/internal/terminal"
 )
 
@@ -32,8 +33,8 @@ type LaunchOptions struct {
 	Port       int
 }
 
-func stopGracePeriodForEngine(engine string) time.Duration {
-	if normalizedEngine(engine) == "splash" {
+func stopGracePeriodForEngine(e string) time.Duration {
+	if normalizedEngine(e) == engine.Splash {
 		return splashStopGracePeriod
 	}
 	return stopGracePeriod
@@ -46,10 +47,6 @@ func clientURL(port int) string {
 // LookupModelName queries the server's /v1/models endpoint and returns the first model ID.
 func LookupModelName(port int) string {
 	return lookupModelNameAt(clientURL(port))
-}
-
-func lookupModelName(port int) string {
-	return LookupModelName(port)
 }
 
 func lookupModelNameAt(baseURL string) string {
@@ -79,27 +76,16 @@ func lookupModelNameAt(baseURL string) string {
 	return ""
 }
 
-// LaunchBackground starts llama-server detached from llamactl and waits until it is ready or has failed.
-func LaunchBackground(binary string, args []string, model string, ctxSize, port int) error {
-	return LaunchBackgroundWithOptions(binary, args, LaunchOptions{
-		Engine:     "llama.cpp",
-		HealthPath: "/health",
-		Model:      model,
-		CtxSize:    ctxSize,
-		Port:       port,
-	})
-}
-
 // LaunchBackgroundWithOptions starts the configured engine detached from llamactl and waits until it is ready or has failed.
 func LaunchBackgroundWithOptions(binary string, args []string, opts LaunchOptions) error {
-	engine := normalizedEngine(opts.Engine)
-	label := serverLabel(engine)
+	selectedEngine := normalizedEngine(opts.Engine)
+	label := serverLabel(selectedEngine)
 	healthPath := opts.HealthPath
 	if healthPath == "" {
 		healthPath = "/health"
 	}
 
-	launch, err := startBackgroundForEngine(binary, args, engine, opts.Model, opts.Port)
+	launch, err := startBackgroundForEngine(binary, args, selectedEngine, opts.Model, opts.Port)
 	if err != nil {
 		return err
 	}
@@ -119,7 +105,7 @@ func LaunchBackgroundWithOptions(binary string, args []string, opts LaunchOption
 	}
 
 	// Print summary info
-	fmt.Printf("\n%s  Engine:      %s%s\n", terminal.ColorCyan, engine, terminal.ColorReset)
+	fmt.Printf("\n%s  Engine:      %s%s\n", terminal.ColorCyan, selectedEngine, terminal.ColorReset)
 	fmt.Printf("%s  Model:       %s%s\n", terminal.ColorCyan, opts.Model, terminal.ColorReset)
 	if opts.CtxSize > 0 {
 		fmt.Printf("%s  ContextSize: %d%s\n", terminal.ColorCyan, opts.CtxSize, terminal.ColorReset)
@@ -130,11 +116,6 @@ func LaunchBackgroundWithOptions(binary string, args []string, opts LaunchOption
 	fmt.Printf("%s  Client:      %s%s\n", terminal.ColorCyan, clientURL(opts.Port), terminal.ColorReset)
 
 	return nil
-}
-
-// waitUntilReady polls the default health endpoint until it returns OK, the process exits, or the timeout passes.
-func waitUntilReady(baseURL string, exited <-chan error, timeout time.Duration) (bool, error) {
-	return waitUntilReadyAt(baseURL, "/health", "llama-server", exited, timeout)
 }
 
 // waitUntilReadyAt polls healthPath until it returns OK, the process exits, or the timeout passes.
@@ -162,10 +143,6 @@ func waitUntilReadyAt(baseURL, healthPath, label string, exited <-chan error, ti
 	}
 }
 
-func isHealthy(client *http.Client, baseURL string) bool {
-	return isHealthyAt(client, baseURL, "/health")
-}
-
 func isHealthyAt(client *http.Client, baseURL, healthPath string) bool {
 	resp, err := client.Get(baseURL + healthPath)
 	if err != nil {
@@ -175,14 +152,9 @@ func isHealthyAt(client *http.Client, baseURL, healthPath string) bool {
 	return resp.StatusCode == http.StatusOK
 }
 
-// LaunchForeground launches llama-server in the foreground (blocking)
-func LaunchForeground(binary string, args []string) error {
-	return LaunchForegroundForEngine("llama.cpp", binary, args)
-}
-
 // LaunchForegroundForEngine launches the specified engine in the foreground (blocking).
-func LaunchForegroundForEngine(engine, binary string, args []string) error {
-	label := serverLabel(engine)
+func LaunchForegroundForEngine(selectedEngine, binary string, args []string) error {
+	label := serverLabel(selectedEngine)
 	fmt.Printf("%sLaunching %s (foreground)...%s\n", terminal.ColorGray, label, terminal.ColorReset)
 
 	cmd := exec.Command(binary, args...)

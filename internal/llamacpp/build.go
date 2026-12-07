@@ -5,11 +5,11 @@ import (
 	"fmt"
 	"math/bits"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"runtime"
 	"strings"
 
+	"llamactl/internal/executil"
 	"llamactl/internal/terminal"
 )
 
@@ -55,9 +55,6 @@ func sourceBuildPlanForOS(goos string, paths llamaPaths) (sourceBuildPlan, error
 	}, nil
 }
 
-type commandRunner func(name string, args ...string) error
-type commandOutputRunner func(name string, args ...string) (string, error)
-
 const opensslCheckCMakeLists = `cmake_minimum_required(VERSION 3.14)
 project(llamactl_openssl_check NONE)
 find_package(OpenSSL 3.0 QUIET COMPONENTS SSL)
@@ -66,7 +63,7 @@ if(NOT OpenSSL_FOUND)
 endif()
 `
 
-func checkOpenSSLDevelopmentFiles(runner commandRunner) error {
+func checkOpenSSLDevelopmentFiles(runner executil.CommandRunner) error {
 	dir, err := os.MkdirTemp("", "llamactl-openssl-check-")
 	if err != nil {
 		return fmt.Errorf("prepare OpenSSL check: %w", err)
@@ -78,56 +75,22 @@ func checkOpenSSLDevelopmentFiles(runner commandRunner) error {
 		return fmt.Errorf("write OpenSSL check project: %w", err)
 	}
 
-	if err := runCommand(runner, "cmake", "-S", dir, "-B", filepath.Join(dir, "build")); err != nil {
+	if err := executil.RunCommand(runner, "cmake", "-S", dir, "-B", filepath.Join(dir, "build")); err != nil {
 		return fmt.Errorf("OpenSSL 3.0 or newer development files are required for llama.cpp HTTPS support; install them or make them discoverable to CMake: %w", err)
 	}
 	return nil
 }
 
-func executeCommand(name string, args ...string) error {
-	cmd := exec.Command(name, args...)
-	cmd.Stdout = os.Stdout
-	cmd.Stderr = os.Stderr
-	return cmd.Run()
-}
-
-func executeCommandOutput(name string, args ...string) (string, error) {
-	output, err := exec.Command(name, args...).CombinedOutput()
-	return string(output), err
-}
-
-func runCommand(runner commandRunner, name string, args ...string) error {
-	commandLine := strings.Join(append([]string{name}, args...), " ")
-	fmt.Printf("%s> %s%s\n", terminal.ColorGray, commandLine, terminal.ColorReset)
-	if err := runner(name, args...); err != nil {
-		return fmt.Errorf("command %q failed: %w", commandLine, err)
-	}
-	return nil
-}
-
-func runCommandOutput(runner commandOutputRunner, name string, args ...string) (string, error) {
-	commandLine := strings.Join(append([]string{name}, args...), " ")
-	fmt.Printf("%s> %s%s\n", terminal.ColorGray, commandLine, terminal.ColorReset)
-	output, err := runner(name, args...)
-	if err != nil {
-		if detail := strings.TrimSpace(output); detail != "" {
-			return "", fmt.Errorf("command %q failed: %w: %s", commandLine, err, detail)
-		}
-		return "", fmt.Errorf("command %q failed: %w", commandLine, err)
-	}
-	return strings.TrimSpace(output), nil
-}
-
-func buildLlamaServer(paths llamaPaths, goos string, runner commandRunner) error {
+func buildLlamaServer(paths llamaPaths, goos string, runner executil.CommandRunner) error {
 	plan, err := sourceBuildPlanForOS(goos, paths)
 	if err != nil {
 		return err
 	}
 	fmt.Printf("%sConfiguring llama.cpp for %s...%s\n", terminal.ColorBlue, goos, terminal.ColorReset)
-	if err := runCommand(runner, "cmake", plan.configureArgs...); err != nil {
+	if err := executil.RunCommand(runner, "cmake", plan.configureArgs...); err != nil {
 		return fmt.Errorf("configure llama.cpp: %w", err)
 	}
-	if err := runCommand(runner, "cmake", plan.buildArgs...); err != nil {
+	if err := executil.RunCommand(runner, "cmake", plan.buildArgs...); err != nil {
 		return fmt.Errorf("build llama-server: %w", err)
 	}
 	if err := validateServerBinary(paths.serverBinary); err != nil {
@@ -142,10 +105,10 @@ func Install() error {
 	if err != nil {
 		return err
 	}
-	return installLlamaCPP(paths, runtime.GOOS, executeCommand)
+	return installLlamaCPP(paths, runtime.GOOS, executil.ExecuteCommand)
 }
 
-func installLlamaCPP(paths llamaPaths, goos string, runner commandRunner) error {
+func installLlamaCPP(paths llamaPaths, goos string, runner executil.CommandRunner) error {
 	if _, err := sourceBuildPlanForOS(goos, paths); err != nil {
 		return err
 	}
@@ -158,7 +121,7 @@ func installLlamaCPP(paths llamaPaths, goos string, runner commandRunner) error 
 
 	if _, err := os.Stat(paths.repoDir); errors.Is(err, os.ErrNotExist) {
 		fmt.Printf("%sCloning llama.cpp into %s...%s\n", terminal.ColorBlue, paths.repoDir, terminal.ColorReset)
-		if err := runCommand(runner, "git", "clone", "--branch", llamaCppBranch, "--single-branch", llamaCppRepositoryURL, paths.repoDir); err != nil {
+		if err := executil.RunCommand(runner, "git", "clone", "--branch", llamaCppBranch, "--single-branch", llamaCppRepositoryURL, paths.repoDir); err != nil {
 			return fmt.Errorf("clone llama.cpp: %w", err)
 		}
 	} else if err != nil {
@@ -167,7 +130,7 @@ func installLlamaCPP(paths llamaPaths, goos string, runner commandRunner) error 
 	if err := validateLlamaCheckout(paths.repoDir); err != nil {
 		return err
 	}
-	if err := runCommand(runner, "git", "-C", paths.repoDir, "switch", llamaCppBranch); err != nil {
+	if err := executil.RunCommand(runner, "git", "-C", paths.repoDir, "switch", llamaCppBranch); err != nil {
 		return fmt.Errorf("switch llama.cpp to %s: %w", llamaCppBranch, err)
 	}
 	if err := buildLlamaServer(paths, goos, runner); err != nil {
@@ -183,14 +146,10 @@ func Update(commit string, buildNumber *int) error {
 	if err != nil {
 		return err
 	}
-	return updateLlamaCPPWithTarget(paths, runtime.GOOS, commit, buildNumber, executeCommand, executeCommandOutput)
+	return updateLlamaCPPWithTarget(paths, runtime.GOOS, commit, buildNumber, executil.ExecuteCommand, executil.ExecuteCommandOutput)
 }
 
-func updateLlamaCPP(paths llamaPaths, goos string, runner commandRunner) error {
-	return updateLlamaCPPWithTarget(paths, goos, "", nil, runner, executeCommandOutput)
-}
-
-func updateLlamaCPPWithTarget(paths llamaPaths, goos, commit string, buildNumber *int, runner commandRunner, outputRunner commandOutputRunner) error {
+func updateLlamaCPPWithTarget(paths llamaPaths, goos, commit string, buildNumber *int, runner executil.CommandRunner, outputRunner executil.CommandOutputRunner) error {
 	commit = strings.TrimSpace(commit)
 	if commit != "" && buildNumber != nil {
 		return errors.New("update accepts either a commit hash or a build number, not both")
@@ -214,15 +173,15 @@ func updateLlamaCPPWithTarget(paths llamaPaths, goos, commit string, buildNumber
 
 	if commit == "" && buildNumber == nil {
 		fmt.Printf("%sUpdating llama.cpp on %s...%s\n", terminal.ColorBlue, llamaCppBranch, terminal.ColorReset)
-		if err := runCommand(runner, "git", "-C", paths.repoDir, "switch", llamaCppBranch); err != nil {
+		if err := executil.RunCommand(runner, "git", "-C", paths.repoDir, "switch", llamaCppBranch); err != nil {
 			return fmt.Errorf("switch llama.cpp to %s: %w", llamaCppBranch, err)
 		}
-		if err := runCommand(runner, "git", "-C", paths.repoDir, "pull", "--ff-only", "origin", llamaCppBranch); err != nil {
+		if err := executil.RunCommand(runner, "git", "-C", paths.repoDir, "pull", "--ff-only", "origin", llamaCppBranch); err != nil {
 			return fmt.Errorf("pull llama.cpp %s: %w", llamaCppBranch, err)
 		}
 	} else {
 		fmt.Printf("%sFetching llama.cpp %s history...%s\n", terminal.ColorBlue, llamaCppBranch, terminal.ColorReset)
-		if err := runCommand(runner, "git", "-C", paths.repoDir, "fetch", "--no-tags", "origin", llamaCppBranch); err != nil {
+		if err := executil.RunCommand(runner, "git", "-C", paths.repoDir, "fetch", "--no-tags", "origin", llamaCppBranch); err != nil {
 			return fmt.Errorf("fetch llama.cpp %s: %w", llamaCppBranch, err)
 		}
 
@@ -231,7 +190,7 @@ func updateLlamaCPPWithTarget(paths llamaPaths, goos, commit string, buildNumber
 		if buildNumber != nil {
 			resolvedCommit, err = resolveBuildNumberCommit(paths.repoDir, *buildNumber, outputRunner)
 		} else {
-			resolvedCommit, err = resolveCommit(paths.repoDir, commit, outputRunner)
+			resolvedCommit, err = executil.ResolveGitCommit(paths.repoDir, commit, "llama.cpp", outputRunner)
 		}
 		if err != nil {
 			return err
@@ -241,7 +200,7 @@ func updateLlamaCPPWithTarget(paths llamaPaths, goos, commit string, buildNumber
 		} else {
 			fmt.Printf("%sUsing llama.cpp commit %s%s\n", terminal.ColorCyan, resolvedCommit, terminal.ColorReset)
 		}
-		if err := runCommand(runner, "git", "-C", paths.repoDir, "switch", "--detach", resolvedCommit); err != nil {
+		if err := executil.RunCommand(runner, "git", "-C", paths.repoDir, "switch", "--detach", resolvedCommit); err != nil {
 			return fmt.Errorf("check out llama.cpp commit %s: %w", resolvedCommit, err)
 		}
 	}
@@ -252,23 +211,12 @@ func updateLlamaCPPWithTarget(paths llamaPaths, goos, commit string, buildNumber
 	return nil
 }
 
-func resolveCommit(repoDir, commit string, runner commandOutputRunner) (string, error) {
-	resolved, err := runCommandOutput(runner, "git", "-C", repoDir, "rev-parse", "--verify", "--end-of-options", commit+"^{commit}")
-	if err != nil {
-		return "", fmt.Errorf("resolve llama.cpp commit %q: %w", commit, err)
-	}
-	if resolved == "" {
-		return "", fmt.Errorf("resolve llama.cpp commit %q: git returned an empty commit hash", commit)
-	}
-	return resolved, nil
-}
-
-func resolveBuildNumberCommit(repoDir string, buildNumber int, runner commandOutputRunner) (string, error) {
+func resolveBuildNumberCommit(repoDir string, buildNumber int, runner executil.CommandOutputRunner) (string, error) {
 	if buildNumber < 1 {
 		return "", errors.New("llama.cpp build number must be greater than zero")
 	}
 
-	graph, err := runCommandOutput(runner, "git", "-C", repoDir, "rev-list", "--parents", "--topo-order", "--reverse", "FETCH_HEAD")
+	graph, err := executil.RunCommandOutput(runner, "git", "-C", repoDir, "rev-list", "--parents", "--topo-order", "--reverse", "FETCH_HEAD")
 	if err != nil {
 		return "", fmt.Errorf("list commits on origin/%s: %w", llamaCppBranch, err)
 	}

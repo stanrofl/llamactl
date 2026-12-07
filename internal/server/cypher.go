@@ -197,16 +197,38 @@ func cypherBinaryName() string {
 	return "cypher"
 }
 
+func cypherBuildCommand() string {
+	if runtime.GOOS == "windows" {
+		return `.\build.ps1`
+	}
+	return "./build.sh"
+}
+
 func findCypherBinary() (string, error) {
+	exe, err := os.Executable()
+	if err != nil {
+		exe = ""
+	}
+	return resolveCypherBinary(exe, exec.LookPath)
+}
+
+func resolveCypherBinary(exePath string, lookPath func(string) (string, error)) (string, error) {
 	name := cypherBinaryName()
-	if exe, err := os.Executable(); err == nil {
-		sibling := filepath.Join(filepath.Dir(exe), name)
-		if isExecutableFile(sibling) {
-			return sibling, nil
+	if exePath != "" {
+		exeDir := filepath.Dir(exePath)
+		for _, candidate := range []string{
+			filepath.Join(exeDir, name),
+			filepath.Join(exeDir, "cypher", "target", "release", name),
+		} {
+			if isExecutableFile(candidate) {
+				return candidate, nil
+			}
 		}
 	}
-	if path, err := exec.LookPath(name); err == nil {
-		return path, nil
+	if lookPath != nil {
+		if path, err := lookPath(name); err == nil {
+			return path, nil
+		}
 	}
 	localRelease := filepath.Join("cypher", "target", "release", name)
 	if isExecutableFile(localRelease) {
@@ -215,7 +237,7 @@ func findCypherBinary() (string, error) {
 		}
 		return localRelease, nil
 	}
-	return "", errors.New("cypher binary not found; build it with './build.sh --with-cypher' (or 'cargo install --path cypher')")
+	return "", fmt.Errorf("cypher binary not found; build it with '%s' (or 'cargo install --path cypher')", cypherBuildCommand())
 }
 
 func isExecutableFile(path string) bool {

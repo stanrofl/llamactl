@@ -2,7 +2,10 @@ package server
 
 import (
 	"errors"
+	"os"
+	"path/filepath"
 	"reflect"
+	"strings"
 	"testing"
 )
 
@@ -196,5 +199,119 @@ func TestBuildCypherArgsAddsChatModeForWritingProfiles(t *testing.T) {
 	}
 	if !reflect.DeepEqual(overridden, wantOverridden) {
 		t.Fatalf("overridden args = %v, want %v", overridden, wantOverridden)
+	}
+}
+
+func createTestExecutable(t *testing.T, path string) {
+	t.Helper()
+	if err := os.MkdirAll(filepath.Dir(path), 0755); err != nil {
+		t.Fatalf("mkdir %s: %v", filepath.Dir(path), err)
+	}
+	if err := os.WriteFile(path, []byte("#!/bin/sh\n"), 0755); err != nil {
+		t.Fatalf("write %s: %v", path, err)
+	}
+}
+
+func TestResolveCypherBinaryPrefersSiblingOverPath(t *testing.T) {
+	binDir := t.TempDir()
+	sibling := filepath.Join(binDir, cypherBinaryName())
+	createTestExecutable(t, sibling)
+
+	got, err := resolveCypherBinary(filepath.Join(binDir, "llamactl"), func(string) (string, error) {
+		return "/other/path/cypher", nil
+	})
+	if err != nil {
+		t.Fatalf("resolveCypherBinary returned error: %v", err)
+	}
+	if got != sibling {
+		t.Fatalf("got %q, want sibling %q", got, sibling)
+	}
+}
+
+func TestResolveCypherBinaryPrefersExeRelativeReleaseOverPath(t *testing.T) {
+	repoRoot := t.TempDir()
+	repoRelease := filepath.Join(repoRoot, "cypher", "target", "release", cypherBinaryName())
+	createTestExecutable(t, repoRelease)
+
+	got, err := resolveCypherBinary(filepath.Join(repoRoot, "llamactl"), func(string) (string, error) {
+		return "/old/bin/cypher", nil
+	})
+	if err != nil {
+		t.Fatalf("resolveCypherBinary returned error: %v", err)
+	}
+	if got != repoRelease {
+		t.Fatalf("got %q, want exe-relative release %q", got, repoRelease)
+	}
+}
+
+func TestResolveCypherBinaryPathAndCwdFallbacks(t *testing.T) {
+	exePath := filepath.Join(t.TempDir(), "llamactl")
+
+	got, err := resolveCypherBinary(exePath, func(string) (string, error) {
+		return "/usr/local/bin/cypher", nil
+	})
+	if err != nil {
+		t.Fatalf("resolveCypherBinary PATH fallback returned error: %v", err)
+	}
+	if got != "/usr/local/bin/cypher" {
+		t.Fatalf("got %q, want /usr/local/bin/cypher", got)
+	}
+
+	cwdRoot := t.TempDir()
+	cwdRelease := filepath.Join(cwdRoot, "cypher", "target", "release", cypherBinaryName())
+	createTestExecutable(t, cwdRelease)
+
+	origWD, err := os.Getwd()
+	if err != nil {
+		t.Fatalf("getwd: %v", err)
+	}
+	if err := os.Chdir(cwdRoot); err != nil {
+		t.Fatalf("chdir: %v", err)
+	}
+	t.Cleanup(func() {
+		_ = os.Chdir(origWD)
+	})
+	resolvedWD, err := os.Getwd()
+	if err != nil {
+		t.Fatalf("getwd after chdir: %v", err)
+	}
+	wantCwdRelease := filepath.Join(resolvedWD, "cypher", "target", "release", cypherBinaryName())
+
+	got, err = resolveCypherBinary(exePath, func(string) (string, error) {
+		return "", os.ErrNotExist
+	})
+	if err != nil {
+		t.Fatalf("resolveCypherBinary cwd fallback returned error: %v", err)
+	}
+	if got != wantCwdRelease {
+		t.Fatalf("got %q, want cwd release %q", got, wantCwdRelease)
+	}
+}
+
+func TestResolveCypherBinaryMissingErrorHint(t *testing.T) {
+	cwd := t.TempDir()
+	origWD, err := os.Getwd()
+	if err != nil {
+		t.Fatalf("getwd: %v", err)
+	}
+	if err := os.Chdir(cwd); err != nil {
+		t.Fatalf("chdir: %v", err)
+	}
+	t.Cleanup(func() {
+		_ = os.Chdir(origWD)
+	})
+
+	_, err = resolveCypherBinary(filepath.Join(t.TempDir(), "llamactl"), func(string) (string, error) {
+		return "", os.ErrNotExist
+	})
+	if err == nil {
+		t.Fatal("expected error when cypher binary is missing")
+	}
+	msg := err.Error()
+	if strings.Contains(msg, "--with-cypher") {
+		t.Fatalf("unexpected stale --with-cypher hint in error: %q", msg)
+	}
+	if !strings.Contains(msg, cypherBuildCommand()) {
+		t.Fatalf("error %q does not mention %q", msg, cypherBuildCommand())
 	}
 }

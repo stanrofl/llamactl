@@ -7,31 +7,30 @@ A CLI tool for installing, updating, and running [llama.cpp](https://github.com/
 ### 1. Prerequisites
 
 - **Go 1.21+** (to build `llamactl`)
+- **Rust toolchain** (stable Rust, `edition = "2021"`, via [rustup](https://rustup.rs/), to build `cypher`)
 - **Git**, **CMake**, and a **C/C++ toolchain** (Xcode Command Line Tools on macOS, Visual Studio C++ build tools on Windows, GCC/Clang on Linux)
 - **GPU SDK**: Metal (included with Xcode tools on macOS) or CUDA Toolkit (Windows and Linux)
 - **OpenSSL 3.0+ development files** (required for `llama.cpp` Hugging Face HTTPS downloads; set `CMAKE_PREFIX_PATH` if installed in a non-standard path)
 - **Splash (Apple Silicon only)**: macOS 26.4+. Building from source requires full Xcode with Metal tools (`metal` / `metallib`) and **Python 3.12, 3.13, or 3.14**; when source build tooling is missing, `llamactl` automatically falls back to Homebrew (`incoai/tap/splash`).
 
-### 2. Build `llamactl`
+### 2. Build `llamactl` & `cypher`
+
+Both scripts compile `llamactl` and a release `cypher` binary together. Pass `--release` / `-Release` to install both into `$HOME/bin` for production use.
 
 **macOS and Linux:**
 
 ```sh
 ./build.sh
-# Or build for release to $HOME/bin:
+# Or build and install for production to $HOME/bin:
 ./build.sh --release
-# Include the optional cypher coding agent (requires Rust/Cargo):
-./build.sh --release --with-cypher
 ```
 
 **Windows (PowerShell):**
 
 ```powershell
 .\build.ps1
-# Or build for release to $HOME/bin:
+# Or build and install for production to $HOME/bin:
 .\build.ps1 -Release
-# Include the optional cypher coding agent (requires Rust/Cargo):
-.\build.ps1 -Release -WithCypher
 ```
 
 ### 3. Install Inference Engines

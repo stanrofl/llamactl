@@ -12,7 +12,7 @@ This monorepo contains two components:
 - `internal/server/cypher.go` (`RunCypher`, `buildCypherArgs`, `findCypherBinary`) is the integration seam between `llamactl` and `cypher`.
 - `llamactl` invokes `cypher` as a subprocess, passing `--base-url`, `--model`, `--context-window`, and any user pass-through args.
 - **Contract guardrail**: Any changes to CLI flags, flag names, or `CYPHER_*` config precedence in `cypher/src/cli.rs` or `cypher/src/config.rs` must be checked against `internal/server/cypher.go` and `internal/server/cypher_test.go` (and vice versa).
-- **Binary resolution gotcha**: `findCypherBinary` checks (1) a sibling binary next to `llamactl`, (2) `PATH`, and (3) `cypher/target/release/cypher` (it does **not** use `cypher/target/debug/cypher`). Build with `./build.sh --with-cypher` or `cargo build --release --manifest-path cypher/Cargo.toml` when testing `llamactl cypher` end-to-end.
+- **Binary resolution gotcha**: `findCypherBinary` checks (1) a sibling binary next to `llamactl`, (2) `<exe-dir>/cypher/target/release/cypher`, (3) `PATH`, and (4) cwd `cypher/target/release/cypher` (it does **not** use `cypher/target/debug/cypher`). Build with `./build.sh` (or `cargo build --release --locked --manifest-path cypher/Cargo.toml`) when testing `llamactl cypher` end-to-end.
 
 ## Build, Lint & Test
 
@@ -24,7 +24,7 @@ Run only the checks relevant to the components you changed (or both when touchin
 - Cross-OS check when editing `internal/server/instance/`:
   - `GOOS=linux go vet ./...`
   - `GOOS=windows go vet ./...`
-- Build: `./build.sh` (or `./build.sh --with-cypher` to build both `llamactl` and release `cypher`; `.\build.ps1` on Windows)
+- Build: `./build.sh` (or `.\build.ps1` on Windows; both compile `llamactl` and release `cypher` together, and `--release` / `-Release` installs both to `$HOME/bin`)
 
 ### Rust (`cypher`)
 Always pass `--manifest-path cypher/Cargo.toml` when running Cargo from the repo root:

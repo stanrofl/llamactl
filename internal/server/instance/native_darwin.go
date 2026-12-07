@@ -45,9 +45,15 @@ func inspectProcess(pid int) (processIdentity, error) {
 	if !filepath.IsAbs(executable) {
 		return processIdentity{}, fmt.Errorf("non-absolute executable for process %d: %q", pid, executable)
 	}
-	executable, err = filepath.EvalSymlinks(executable)
+	execPath := filepath.Clean(executable)
+	resolved, err := filepath.EvalSymlinks(execPath)
 	if err != nil {
-		return processIdentity{}, fmt.Errorf("resolve executable for process %d: %w", pid, err)
+		// An updated or uninstalled package can move or remove the target after launch
+		// while the running process still retains its original exec path and start time.
+		if !errors.Is(err, os.ErrNotExist) && !errors.Is(err, unix.ENOTDIR) {
+			return processIdentity{}, fmt.Errorf("resolve executable for process %d: %w", pid, err)
+		}
+		resolved = execPath
 	}
 	after, err := darwinProcessStart(pid)
 	if err != nil {
@@ -56,7 +62,7 @@ func inspectProcess(pid int) (processIdentity, error) {
 	if started != after {
 		return processIdentity{}, fmt.Errorf("process %d was replaced: %w", pid, errProcessNotFound)
 	}
-	return processIdentity{Executable: filepath.Clean(executable), Started: started}, nil
+	return processIdentity{Executable: filepath.Clean(resolved), ExecPath: execPath, Started: started}, nil
 }
 
 func darwinProcessStart(pid int) (string, error) {

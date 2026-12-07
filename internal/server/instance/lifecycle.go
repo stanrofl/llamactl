@@ -20,10 +20,6 @@ func (launch backgroundLaunch) ref() instanceRef {
 	return instanceRef{path: launch.path, state: launch.state}
 }
 
-func startBackground(binary string, args []string, model string, port int) (backgroundLaunch, error) {
-	return startBackgroundForEngine(binary, args, "", model, port)
-}
-
 func startBackgroundForEngine(binary string, args []string, engine, model string, port int) (backgroundLaunch, error) {
 	var launch backgroundLaunch
 	if err := validatePort(port); err != nil {
@@ -108,11 +104,16 @@ func verifyLaunch(ref instanceRef) error {
 		if current == nil || current.state.Status != "running" {
 			return fmt.Errorf("instance on port %d was stopped or replaced during startup", ref.state.Port)
 		}
-		if _, err := matchingProcess(current.state); err != nil {
+		identity, err := matchingProcess(current.state)
+		if err != nil {
 			if errors.Is(err, errProcessNotFound) {
 				return errors.Join(fmt.Errorf("instance on port %d exited during startup", ref.state.Port), removeState(ref.path))
 			}
 			return fmt.Errorf("verify startup identity: %w", err)
+		}
+		if identity != current.state.Identity {
+			current.state.Identity = identity
+			return saveState(*current)
 		}
 		return nil
 	})
@@ -142,7 +143,7 @@ func Stop(port int) (err error) {
 		if existing.state.Status == "stopping" {
 			owner := existing.state.Stopper
 			actual, err := inspectProcess(owner.PID)
-			if err == nil && actual == owner.Identity {
+			if err == nil && sameProcessIdentity(owner.Identity, actual) {
 				return fmt.Errorf("instance on port %d is already stopping", port)
 			}
 			if err != nil && !errors.Is(err, errProcessNotFound) {

@@ -1,12 +1,10 @@
-# Build script for llamactl Go project
+# Build script for llamactl and cypher
 # Usage:
-#   .\build.ps1                  - Build binary
-#   .\build.ps1 -Release         - Build binary to $HOME/bin
-#   .\build.ps1 -WithCypher      - Also build optional cypher coding agent
+#   .\build.ps1           - Build binaries
+#   .\build.ps1 -Release  - Build and install binaries to $HOME/bin
 
 param (
-    [switch]$Release,
-    [switch]$WithCypher
+    [switch]$Release
 )
 
 $ErrorActionPreference = "Stop"
@@ -29,12 +27,28 @@ Write-Host "========================================" -ForegroundColor Cyan
 Write-Host ""
 
 # Check if Go is installed
-$goVersion = go version 2>&1
-if ($LASTEXITCODE -ne 0) {
+if (-not (Get-Command go -ErrorAction SilentlyContinue)) {
     Write-Host "Error: Go is not installed or not in PATH." -ForegroundColor Red
     exit 1
 }
+$goVersion = go version 2>&1
+if ($LASTEXITCODE -ne 0) {
+    Write-Host "Error: Go failed to run: $goVersion" -ForegroundColor Red
+    exit 1
+}
 Write-Host "Go: $goVersion" -ForegroundColor Green
+
+# Check if Cargo is installed
+if (-not (Get-Command cargo -ErrorAction SilentlyContinue)) {
+    Write-Host "Error: Cargo is not installed or not in PATH." -ForegroundColor Red
+    exit 1
+}
+$cargoVersion = cargo --version 2>&1
+if ($LASTEXITCODE -ne 0) {
+    Write-Host "Error: Cargo failed to run: $cargoVersion" -ForegroundColor Red
+    exit 1
+}
+Write-Host "Cargo: $cargoVersion" -ForegroundColor Green
 
 # Build flags
 $buildFlags = @("-o=$OutputPath")
@@ -65,7 +79,7 @@ else {
 }
 $version = "$buildTime-$commitHash"
 $ldflags = "-X main.version=$version"
-Write-Host "Building binary..." -ForegroundColor Yellow
+Write-Host "Building llamactl..." -ForegroundColor Yellow
 $buildFlags += "-ldflags=$ldflags"
 
 # Build
@@ -81,36 +95,29 @@ finally {
     Pop-Location
 }
 if ($buildExitCode -ne 0) {
-    Write-Host "Build failed." -ForegroundColor Red
+    Write-Host "llamactl build failed." -ForegroundColor Red
     exit 1
 }
 
 Write-Host ""
-Write-Host "Build successful!" -ForegroundColor Green
-Write-Host "Binary: $OutputPath" -ForegroundColor Cyan
-
-if ($WithCypher) {
-    Write-Host ""
-    Write-Host "Building cypher..." -ForegroundColor Yellow
-    $cargoVersion = cargo --version 2>&1
-    if ($LASTEXITCODE -ne 0) {
-        Write-Host "Error: Cargo is not installed or not in PATH (required for -WithCypher)." -ForegroundColor Red
-        exit 1
-    }
-    Write-Host "Cargo: $cargoVersion" -ForegroundColor Green
-    $cypherManifest = Join-Path $ProjectRoot "cypher\Cargo.toml"
-    cargo build --release --manifest-path $cypherManifest
-    if ($LASTEXITCODE -ne 0) {
-        Write-Host "cypher build failed." -ForegroundColor Red
-        exit 1
-    }
-    $cypherBuilt = Join-Path $ProjectRoot "cypher\target\release\cypher.exe"
-    if ($Release) {
-        $cypherOutput = Join-Path $OutputDir "cypher.exe"
-        Copy-Item -LiteralPath $cypherBuilt -Destination $cypherOutput -Force
-        Write-Host "Cypher binary: $cypherOutput" -ForegroundColor Cyan
-    }
-    else {
-        Write-Host "Cypher binary: $cypherBuilt" -ForegroundColor Cyan
-    }
+Write-Host "Building cypher..." -ForegroundColor Yellow
+$cypherManifest = Join-Path $ProjectRoot "cypher\Cargo.toml"
+Write-Host "Running: cargo build --release --locked --manifest-path $cypherManifest" -ForegroundColor Gray
+cargo build --release --locked --manifest-path $cypherManifest
+if ($LASTEXITCODE -ne 0) {
+    Write-Host "cypher build failed." -ForegroundColor Red
+    exit 1
 }
+$cypherBuilt = Join-Path $ProjectRoot "cypher\target\release\cypher.exe"
+if ($Release) {
+    $cypherOutput = Join-Path $OutputDir "cypher.exe"
+    Copy-Item -LiteralPath $cypherBuilt -Destination $cypherOutput -Force
+}
+else {
+    $cypherOutput = $cypherBuilt
+}
+
+Write-Host ""
+Write-Host "Build successful!" -ForegroundColor Green
+Write-Host "llamactl binary: $OutputPath" -ForegroundColor Cyan
+Write-Host "cypher binary:   $cypherOutput" -ForegroundColor Cyan

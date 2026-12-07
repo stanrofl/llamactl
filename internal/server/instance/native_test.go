@@ -69,6 +69,9 @@ func TestNativeInspectSelf(t *testing.T) {
 		}
 		expected = first
 		expected.Executable += "-different"
+		if expected.ExecPath != "" {
+			expected.ExecPath += "-different"
+		}
 		if err := terminateProcess(os.Getpid(), expected, force); !errors.Is(err, errProcessNotFound) {
 			t.Fatalf("executable mismatch: %v", err)
 		}

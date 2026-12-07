@@ -88,7 +88,7 @@ func TestWaitUntilReadySucceedsOnHealthyServer(t *testing.T) {
 	}))
 	defer server.Close()
 
-	ready, err := waitUntilReady(server.URL, make(chan error), 5*time.Second)
+	ready, err := waitUntilReadyAt(server.URL, "/health", "llama-server", make(chan error), 5*time.Second)
 	if err != nil || !ready {
 		t.Fatalf("expected ready server, got ready=%t err=%v", ready, err)
 	}
@@ -117,7 +117,7 @@ func TestWaitUntilReadyReportsEarlyExit(t *testing.T) {
 	exited := make(chan error, 1)
 	exited <- errors.New("boom")
 
-	ready, err := waitUntilReady("http://127.0.0.1:1", exited, 5*time.Second)
+	ready, err := waitUntilReadyAt("http://127.0.0.1:1", "/health", "llama-server", exited, 5*time.Second)
 	if err == nil || ready {
 		t.Fatalf("expected early exit to be reported, got ready=%t err=%v", ready, err)
 	}
@@ -129,7 +129,7 @@ func TestWaitUntilReadyTimesOut(t *testing.T) {
 	}))
 	defer server.Close()
 
-	ready, err := waitUntilReady(server.URL, make(chan error), 100*time.Millisecond)
+	ready, err := waitUntilReadyAt(server.URL, "/health", "llama-server", make(chan error), 100*time.Millisecond)
 	if err != nil || ready {
 		t.Fatalf("expected timeout without error, got ready=%t err=%v", ready, err)
 	}

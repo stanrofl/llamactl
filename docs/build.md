@@ -1,0 +1,65 @@
+# Build & Install
+
+## Prerequisites
+
+- **Go 1.21+** (to build `llamactl`)
+- **Rust toolchain** (stable Rust, `edition = "2021"`, via [rustup](https://rustup.rs/), to build `cypher`)
+- **Git**, **CMake**, and a **C/C++ toolchain** (Xcode Command Line Tools on macOS, Visual Studio C++ build tools on Windows, GCC/Clang on Linux)
+- **GPU SDK**: Metal (included with Xcode tools on macOS) or CUDA Toolkit (Windows and Linux)
+- **OpenSSL 3.0+ development files** (required for `llama.cpp` Hugging Face HTTPS downloads; set `CMAKE_PREFIX_PATH` if installed in a non-standard path)
+- **Splash (Apple Silicon only)**: macOS 26.4+. Building from source requires full Xcode with Metal tools (`metal` / `metallib`) and **Python 3.12, 3.13, or 3.14**; when source build tooling is missing, `llamactl` automatically falls back to Homebrew (`incoai/tap/splash`).
+
+## Build `llamactl` & `cypher`
+
+Both scripts compile `llamactl` and a release `cypher` binary together. Pass `--release` / `-Release` to install both into `$HOME/bin` for production use.
+
+**macOS and Linux:**
+
+```sh
+./build.sh
+# Or build and install for production to $HOME/bin:
+./build.sh --release
+```
+
+**Windows (PowerShell):**
+
+```powershell
+.\build.ps1
+# Or build and install for production to $HOME/bin:
+.\build.ps1 -Release
+```
+
+For standalone `cypher` build options and cross-compilation aliases, see [Cypher Building & Compiling](../cypher/docs/building.md).
+
+## Install & Update Inference Engines
+
+Clone and build the managed inference engines (`~/workspace/llama.cpp` and, on Apple Silicon, `~/workspace/splash`, falling back to `brew install incoai/tap/splash` if Xcode Metal tools or Python 3.12–3.14 are unavailable):
+
+```sh
+llamactl install
+# Or install a single engine:
+llamactl install --engine llama.cpp
+llamactl install --engine splash
+```
+
+To pull the latest default branch (`master` for `llama.cpp`, `main` for `splash`) and rebuild:
+
+```sh
+llamactl update
+llamactl update --engine splash
+llamactl update --engine llama.cpp
+```
+
+To rebuild a specific revision, select a commit hash (either engine) or `llama.cpp` build number:
+
+```sh
+llamactl update --commit 7aca0d2ea8d92b56911233b822db01f9fbb1ae50
+llamactl update --build 11913
+llamactl update --engine splash --commit <sha-or-tag>
+```
+
+These selectors apply to that update only. A later bare `llamactl update` returns to tracking the engine's default branch (`master` / `main`). `llama.cpp` build numbers are resolved against all commits reachable from fetched `master` history; a missing or ambiguous number is rejected.
+
+---
+
+See also: [README](../README.md) · [Usage & Options](./usage.md)

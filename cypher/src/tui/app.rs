@@ -528,18 +528,29 @@ impl App {
                 Action::None
             }
             KeyCode::Enter
-                if key
-                    .modifiers
-                    .intersects(KeyModifiers::SHIFT | KeyModifiers::ALT) =>
+                if key.modifiers.intersects(
+                    KeyModifiers::SHIFT | KeyModifiers::ALT | KeyModifiers::CONTROL,
+                ) =>
             {
-                if self.input_text().len() < MAX_INPUT_BYTES {
-                    self.textarea.insert_newline();
-                    self.completion_index = 0;
-                }
+                self.insert_newline();
+                Action::None
+            }
+            KeyCode::Char('j' | 'J')
+                if key.modifiers.contains(KeyModifiers::CONTROL)
+                    && !key.modifiers.contains(KeyModifiers::ALT) =>
+            {
+                self.insert_newline();
+                Action::None
+            }
+            KeyCode::Char('\n') => {
+                self.insert_newline();
                 Action::None
             }
             KeyCode::Enter => {
-                if self.input_text().trim().is_empty() {
+                if self.take_trailing_backslash_before_cursor() {
+                    self.insert_newline();
+                    Action::None
+                } else if self.input_text().trim().is_empty() {
                     Action::None
                 } else {
                     self.completion_index = 0;
@@ -578,6 +589,31 @@ impl App {
                 self.completion_index = 0;
                 Action::None
             }
+        }
+    }
+
+    fn insert_newline(&mut self) {
+        if self.input_text().len() < MAX_INPUT_BYTES {
+            self.textarea.insert_newline();
+            self.completion_index = 0;
+        }
+    }
+
+    fn take_trailing_backslash_before_cursor(&mut self) -> bool {
+        let (row, col) = self.textarea.cursor();
+        let Some(line) = self.textarea.lines().get(row) else {
+            return false;
+        };
+        let byte_idx = line
+            .char_indices()
+            .nth(col)
+            .map_or(line.len(), |(idx, _)| idx);
+        let before = &line[..byte_idx];
+        if before.ends_with('\\') && !before.ends_with("\\\\") {
+            self.textarea.delete_char();
+            true
+        } else {
+            false
         }
     }
 
@@ -1406,5 +1442,37 @@ mod tests {
             .iter()
             .all(|entry| !entry.text.contains('\x1b') && !entry.text.contains('\r')));
         assert!(!app.active);
+    }
+
+    #[test]
+    fn supports_shift_alt_ctrl_enter_ctrl_j_and_backslash_newlines() {
+        let mut app = App::new("local".into(), "bash".into());
+
+        // Shift+Enter, Alt+Enter, Ctrl+Enter, Ctrl+J, and literal '\n' insert newlines even from empty.
+        app.key(KeyEvent::new(KeyCode::Enter, KeyModifiers::SHIFT));
+        assert_eq!(app.input_text(), "\n");
+
+        app.key(KeyEvent::new(KeyCode::Enter, KeyModifiers::ALT));
+        assert_eq!(app.input_text(), "\n\n");
+
+        app.key(KeyEvent::new(KeyCode::Enter, KeyModifiers::CONTROL));
+        assert_eq!(app.input_text(), "\n\n\n");
+
+        app.key(KeyEvent::new(KeyCode::Char('j'), KeyModifiers::CONTROL));
+        assert_eq!(app.input_text(), "\n\n\n\n");
+
+        app.key(KeyEvent::new(KeyCode::Char('\n'), KeyModifiers::NONE));
+        assert_eq!(app.input_text(), "\n\n\n\n\n");
+
+        // Typing `hello\` + plain Enter strips the single backslash and inserts a newline.
+        app.set_textarea_text("hello\\");
+        app.textarea.move_cursor(tui_textarea::CursorMove::End);
+        assert_eq!(app.key(key(KeyCode::Enter)), Action::None);
+        assert_eq!(app.input_text(), "hello\n");
+
+        // Double backslash `hello\\` + plain Enter submits normally.
+        app.set_textarea_text("hello\\\\");
+        app.textarea.move_cursor(tui_textarea::CursorMove::End);
+        assert_eq!(app.key(key(KeyCode::Enter)), Action::Submit);
     }
 }

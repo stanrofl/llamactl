@@ -157,12 +157,12 @@ pub fn draw(frame: &mut Frame<'_>, app: &mut App) {
     } else {
         match app.mode {
             AgentMode::Agent => (
-                " Ready   Enter Send   Shift+Enter Newline   Tab Complete (@file /cmd)   /help "
+                " Ready   Enter Send   Shift+Enter/Ctrl+J Newline   Tab Complete (@file /cmd)   /help "
                     .to_owned(),
                 MUTED,
             ),
             AgentMode::Chat => (
-                " Ready   Enter Send   Shift+Enter Newline   /retry /edit /preset /export /help "
+                " Ready   Enter Send   Shift+Enter/Ctrl+J Newline   /retry /edit /preset /export /help "
                     .to_owned(),
                 MUTED,
             ),

@@ -230,10 +230,7 @@ impl App {
     }
 
     pub fn refresh_workspace_files(&mut self, root: &Path) {
-        let mut files = Vec::new();
-        collect_workspace_paths(root, root, &mut files, 2000);
-        files.sort();
-        self.workspace_files = files;
+        self.workspace_files = crate::tools::search::collect_workspace_files(root, 2000);
     }
 
     pub fn completions(&self) -> Vec<CompletionItem> {
@@ -817,39 +814,6 @@ fn at_token_at_cursor(textarea: &TextArea<'static>) -> Option<String> {
     let token_start = before.rfind(char::is_whitespace).map_or(0, |idx| idx + 1);
     let token = &before[token_start..];
     token.starts_with('@').then(|| token.to_owned())
-}
-
-fn collect_workspace_paths(root: &Path, dir: &Path, out: &mut Vec<String>, limit: usize) {
-    if out.len() >= limit {
-        return;
-    }
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return;
-    };
-    for entry in entries.flatten() {
-        if out.len() >= limit {
-            break;
-        }
-        let path = entry.path();
-        let Ok(ft) = entry.file_type() else {
-            continue;
-        };
-        if ft.is_symlink() {
-            continue;
-        }
-        let name = entry.file_name();
-        let name = name.to_string_lossy();
-        if ft.is_dir() {
-            if matches!(name.as_ref(), ".git" | "target" | "node_modules" | ".hg") {
-                continue;
-            }
-            collect_workspace_paths(root, &path, out, limit);
-        } else if ft.is_file() {
-            if let Ok(rel) = path.strip_prefix(root) {
-                out.push(rel.to_string_lossy().replace('\\', "/"));
-            }
-        }
-    }
 }
 
 fn display_text(text: String) -> String {

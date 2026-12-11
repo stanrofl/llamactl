@@ -57,7 +57,17 @@ fn build_seatbelt_profile(policy: &SandboxPolicy) -> Result<String> {
     ];
 
     if let Some(home) = env::var_os("HOME").map(std::path::PathBuf::from) {
-        for sub in [".rustup", ".cargo", ".local", ".config/git"] {
+        for sub in [
+            ".rustup",
+            ".cargo",
+            ".local",
+            ".config/git",
+            ".nvm",
+            ".pyenv",
+            ".asdf",
+            ".volta",
+            ".fnm",
+        ] {
             read_subpaths.push(escape_sbpl_path(&home.join(sub))?);
         }
     }
@@ -92,6 +102,19 @@ fn build_seatbelt_profile(policy: &SandboxPolicy) -> Result<String> {
     }
     profile.push_str(")\n");
 
+    if policy.allow_write {
+        let mut git_deny_subpaths = vec![escape_sbpl_path(&workspace.join(".git"))?];
+        if let Some(gitdir) = worktree_gitdir_within_workspace(&workspace) {
+            git_deny_subpaths.push(escape_sbpl_path(&gitdir)?);
+        }
+        profile.push_str("(deny file-write*\n");
+        let _ = writeln!(profile, "    (literal \"{}\")", git_deny_subpaths[0]);
+        for subpath in git_deny_subpaths {
+            let _ = writeln!(profile, "    (subpath \"{subpath}\")");
+        }
+        profile.push_str(")\n");
+    }
+
     if policy.allow_network {
         profile.push_str("(allow network*)\n");
     } else {
@@ -101,10 +124,53 @@ fn build_seatbelt_profile(policy: &SandboxPolicy) -> Result<String> {
     Ok(profile)
 }
 
+fn worktree_gitdir_within_workspace(workspace: &Path) -> Option<std::path::PathBuf> {
+    let dot_git = workspace.join(".git");
+    if !dot_git.is_file() {
+        return None;
+    }
+    let contents = std::fs::read_to_string(&dot_git).ok()?;
+    let raw = contents
+        .lines()
+        .find_map(|line| line.trim().strip_prefix("gitdir:"))?
+        .trim();
+    if raw.is_empty() {
+        return None;
+    }
+    let target = Path::new(raw);
+    let candidate = if target.is_absolute() {
+        target.to_path_buf()
+    } else {
+        workspace.join(target)
+    };
+    let canonical = candidate.canonicalize().ok()?;
+    canonical.starts_with(workspace).then_some(canonical)
+}
+
 fn escape_sbpl_path(path: &Path) -> Result<String> {
     let text = path.to_string_lossy();
     if text.contains('\0') {
         bail!("path contains NUL byte");
     }
     Ok(text.replace('\\', "\\\\").replace('"', "\\\""))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::build_seatbelt_profile;
+    use crate::test_support::TempWorkspace;
+    use crate::tools::shell::sandbox::SandboxPolicy;
+
+    #[test]
+    fn workspace_write_profile_denies_writes_to_dot_git() {
+        let temp = TempWorkspace::new();
+        let policy = SandboxPolicy {
+            workspace_root: temp.0.clone(),
+            allow_network: false,
+            allow_write: true,
+        };
+        let profile = build_seatbelt_profile(&policy).unwrap();
+        assert!(profile.contains("(deny file-write*"), "{profile}");
+        assert!(profile.contains("/.git\")"), "{profile}");
+    }
 }

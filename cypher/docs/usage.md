@@ -44,20 +44,20 @@
 
 ### Approval Prompts
 
-When confirmation is enabled (`--confirm`), a sandboxed command hits a permission/network block, or the editor is asked to access a file outside the workspace root, `cypher` opens an approval prompt with three choices:
+When confirmation is enabled (`--confirm`), a sandboxed command hits a permission/network block, or the editor is asked to modify `.git/` or access a file outside the workspace root, `cypher` opens an approval prompt with three choices:
 
 - `[y]` Allow once
-- `[a]` Allow for the rest of the session (tracked by command/path pattern)
+- `[a]` Allow for the rest of the session (tracked by subcommand-scoped command pattern—or exact command for pipelines/wrappers—or by file path)
 - `[n]` or `Esc` Deny
 
 ## Built-in Tools & Sandboxing
 
-In `agent` mode (the default), the model has four built-in tools (in `chat` mode, no tools are registered or prewarmed):
+In `agent` mode (the default), `cypher` injects `<environment_context>` plus any discovered `AGENTS.override.md` / `AGENTS.md` instructions into the model request and gives the model four built-in tools (in `chat` mode, no tools or workspace instructions are injected or prewarmed):
 
-- **Editor (`str_replace_editor`):** `view` (line-numbered), `create`, `str_replace`, and `insert` with atomic file writes and unified diff previews. Access is confined to `--root` unless approved.
+- **Editor (`str_replace_editor`):** `view` (line-numbered), `create`, `str_replace`, and `insert` with atomic file writes and unified diff previews. Access is confined to `--root`, and writes inside `.git/` require approval unless already escalated.
 - **Shell (`bash` / `pwsh`):** Persistent `bash` (Unix) or `pwsh` (Windows) session with streaming output, timeouts, and output truncation (`max_tool_output_bytes`).
-- **Glob (`glob`):** Workspace-confined recursive file finder supporting `*`, `**`, and `?`.
-- **Grep (`grep`):** Workspace-confined UTF-8 text search supporting literal text, `|`, `^`, `$`, `.*`, glob filters, and case-insensitive matching.
+- **Glob (`glob`):** Workspace-confined recursive file finder supporting `*`, `**`, and `?` while respecting `.gitignore` and `.git/info/exclude`.
+- **Grep (`grep`):** Workspace-confined UTF-8 text search supporting literal text, `|`, `^`, `$`, `.*`, glob filters, and case-insensitive matching while respecting `.gitignore` and `.git/info/exclude`.
 
 ### Sandbox Modes
 
@@ -67,7 +67,7 @@ In `agent` mode (the default), the model has four built-in tools (in `chat` mode
 
 **Platform behavior:**
 
-- **macOS:** Enforced with `/usr/bin/sandbox-exec` using a generated Seatbelt profile.
+- **macOS:** Enforced with `/usr/bin/sandbox-exec` using a generated Seatbelt profile (including read-only protection for `.git/` in `workspace-write` mode).
 - **Linux:** Enforced with Landlock (`ABI::V5`) and seccomp network filtering.
 - **Windows:** No OS-level sandboxing is applied; shell commands run directly (use `--confirm` if interactive approval is needed).
 

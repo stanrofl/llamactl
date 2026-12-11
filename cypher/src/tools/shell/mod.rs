@@ -253,8 +253,239 @@ impl Tool for Shell {
 }
 
 fn command_pattern(command: &str) -> String {
-    let head = command.split_whitespace().next().unwrap_or(command);
-    format!("sandbox:{head}")
+    shell_session_pattern("sandbox", command)
+}
+
+pub(crate) fn shell_session_pattern(prefix: &str, command: &str) -> String {
+    let normalized = command.split_whitespace().collect::<Vec<_>>().join(" ");
+    if normalized.is_empty() {
+        return format!("{prefix}:exact:");
+    }
+    if has_compound_or_meta_syntax(command) {
+        return format!("{prefix}:exact:{normalized}");
+    }
+    let Some(tokens) = split_shell_tokens(command) else {
+        return format!("{prefix}:exact:{normalized}");
+    };
+    let mut idx = 0usize;
+    while idx < tokens.len() && is_env_assignment(&tokens[idx]) {
+        let key = tokens[idx].split_once('=').map_or("", |(k, _)| k);
+        if key.eq_ignore_ascii_case("PATH")
+            || key.eq_ignore_ascii_case("LD_PRELOAD")
+            || key.eq_ignore_ascii_case("LD_LIBRARY_PATH")
+            || key.to_ascii_uppercase().starts_with("DYLD_")
+        {
+            return format!("{prefix}:exact:{normalized}");
+        }
+        idx += 1;
+    }
+    if idx >= tokens.len() {
+        return format!("{prefix}:exact:{normalized}");
+    }
+    let prog = command_basename(&tokens[idx]);
+    let prog_lower = prog.to_ascii_lowercase();
+    let rest = &tokens[idx + 1..];
+
+    if matches!(
+        prog_lower.as_str(),
+        "sh" | "bash"
+            | "zsh"
+            | "dash"
+            | "fish"
+            | "cmd"
+            | "cmd.exe"
+            | "pwsh"
+            | "powershell"
+            | "env"
+            | "sudo"
+            | "doas"
+            | "xargs"
+            | "eval"
+            | "exec"
+            | "nohup"
+            | "timeout"
+    ) {
+        return format!("{prefix}:exact:{normalized}");
+    }
+    if matches!(
+        prog_lower.as_str(),
+        "python" | "python3" | "node" | "ruby" | "perl"
+    ) && rest
+        .iter()
+        .any(|arg| matches!(arg.as_str(), "-c" | "-e" | "--eval"))
+    {
+        return format!("{prefix}:exact:{normalized}");
+    }
+
+    if matches!(
+        prog_lower.as_str(),
+        "git"
+            | "cargo"
+            | "go"
+            | "npm"
+            | "pnpm"
+            | "yarn"
+            | "bun"
+            | "pip"
+            | "pip3"
+            | "uv"
+            | "poetry"
+            | "docker"
+            | "podman"
+            | "kubectl"
+            | "gh"
+            | "brew"
+            | "apt"
+            | "apt-get"
+            | "systemctl"
+            | "llamactl"
+            | "rustup"
+    ) {
+        let mut i = 0usize;
+        while i < rest.len() {
+            let arg = &rest[i];
+            if arg == "--" {
+                i += 1;
+                break;
+            }
+            if arg.starts_with('-') {
+                if prog_lower == "git"
+                    && matches!(arg.as_str(), "-C" | "-c" | "--git-dir" | "--work-tree")
+                {
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+                continue;
+            }
+            break;
+        }
+        let Some(sub1) = rest.get(i) else {
+            return format!("{prefix}:exact:{normalized}");
+        };
+        let needs_sub2 = (matches!(prog_lower.as_str(), "npm" | "pnpm" | "yarn" | "bun")
+            && sub1 == "run")
+            || (matches!(prog_lower.as_str(), "docker" | "podman") && sub1 == "compose")
+            || (prog_lower == "git"
+                && matches!(
+                    sub1.as_str(),
+                    "remote" | "stash" | "worktree" | "submodule" | "config"
+                ));
+        if needs_sub2 {
+            if let Some(sub2) = rest[i + 1..].iter().find(|arg| !arg.starts_with('-')) {
+                return format!("{prefix}:{prog_lower} {sub1} {sub2}");
+            }
+        }
+        return format!("{prefix}:{prog_lower} {sub1}");
+    }
+
+    format!("{prefix}:{prog}")
+}
+
+fn has_compound_or_meta_syntax(command: &str) -> bool {
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut escaped = false;
+    let mut chars = command.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        if !in_single && ch == '\\' {
+            escaped = true;
+            continue;
+        }
+        if !in_double && ch == '\'' {
+            in_single = !in_single;
+            continue;
+        }
+        if !in_single && ch == '"' {
+            in_double = !in_double;
+            continue;
+        }
+        if in_single {
+            continue;
+        }
+        if ch == '`' || (ch == '$' && chars.peek() == Some(&'(')) {
+            return true;
+        }
+        if in_double {
+            continue;
+        }
+        if matches!(ch, ';' | '|' | '&' | '\n' | '>' | '<') {
+            return true;
+        }
+    }
+    false
+}
+
+fn split_shell_tokens(command: &str) -> Option<Vec<String>> {
+    let mut tokens = Vec::new();
+    let mut current = String::new();
+    let mut in_token = false;
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut escaped = false;
+
+    for ch in command.chars() {
+        if escaped {
+            current.push(ch);
+            in_token = true;
+            escaped = false;
+            continue;
+        }
+        if !in_single && ch == '\\' {
+            escaped = true;
+            in_token = true;
+            continue;
+        }
+        if !in_double && ch == '\'' {
+            in_single = !in_single;
+            in_token = true;
+            continue;
+        }
+        if !in_single && ch == '"' {
+            in_double = !in_double;
+            in_token = true;
+            continue;
+        }
+        if !in_single && !in_double && ch.is_whitespace() {
+            if in_token {
+                tokens.push(std::mem::take(&mut current));
+                in_token = false;
+            }
+            continue;
+        }
+        current.push(ch);
+        in_token = true;
+    }
+    if in_single || in_double || escaped {
+        return None;
+    }
+    if in_token {
+        tokens.push(current);
+    }
+    Some(tokens)
+}
+
+fn is_env_assignment(token: &str) -> bool {
+    let Some((key, _)) = token.split_once('=') else {
+        return false;
+    };
+    let mut chars = key.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    (first.is_ascii_alphabetic() || first == '_')
+        && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
+fn command_basename(token: &str) -> &str {
+    token
+        .rsplit(['/', '\\'])
+        .find(|part| !part.is_empty())
+        .unwrap_or(token)
 }
 
 async fn worker(
@@ -1790,6 +2021,30 @@ Remove-Item -LiteralPath $file.FullName"#;
         assert!(!ok.is_error, "{}", ok.content);
         assert!(stdout_of(&ok.content).contains("inside"));
 
+        // On macOS Seatbelt, .git stays readable while writes to .git are denied.
+        #[cfg(target_os = "macos")]
+        {
+            std::fs::create_dir_all(temp.0.join(".git/hooks")).unwrap();
+            std::fs::write(temp.0.join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
+            std::fs::write(temp.0.join(".git/config"), "[core]\n").unwrap();
+
+            let (head, _) = call(&shell, "cat .git/HEAD").await;
+            assert!(!head.is_error, "{}", head.content);
+            assert!(stdout_of(&head.content).contains("refs/heads/main"));
+
+            let git_cfg = run_raw(&shell, "echo bad >> .git/config").await;
+            assert!(
+                matches!(git_cfg, Err(ToolError::SandboxDenied { .. })),
+                "expected SandboxDenied writing .git/config, got {git_cfg:?}"
+            );
+
+            let git_hook = run_raw(&shell, "touch .git/hooks/pre-commit").await;
+            assert!(
+                matches!(git_hook, Err(ToolError::SandboxDenied { .. })),
+                "expected SandboxDenied creating .git/hooks/pre-commit, got {git_hook:?}"
+            );
+        }
+
         // Reading ~/.ssh/id_rsa fails with a permission/sandbox error.
         let ssh_res = run_raw(&shell, "cat ~/.ssh/id_rsa").await;
         match ssh_res {
@@ -1864,5 +2119,71 @@ Remove-Item -LiteralPath $file.FullName"#;
             "expected SandboxDenied in read-only mode, got {ro_write:?}"
         );
         shell.shutdown().await;
+    }
+
+    #[test]
+    fn shell_session_patterns_scope_subcommands_and_guard_meta_syntax() {
+        use super::shell_session_pattern;
+
+        assert_eq!(
+            shell_session_pattern("bash", "git status"),
+            "bash:git status"
+        );
+        assert_eq!(
+            shell_session_pattern("bash", "git push --force"),
+            "bash:git push"
+        );
+        assert_eq!(
+            shell_session_pattern("bash", "git -C repo diff --stat"),
+            "bash:git diff"
+        );
+        assert_eq!(
+            shell_session_pattern("bash", "git config user.name"),
+            "bash:git config user.name"
+        );
+        assert_eq!(
+            shell_session_pattern("bash", "cargo test --all"),
+            "bash:cargo test"
+        );
+        assert_eq!(
+            shell_session_pattern("bash", "cargo publish"),
+            "bash:cargo publish"
+        );
+        assert_eq!(
+            shell_session_pattern("bash", "npm run test"),
+            "bash:npm run test"
+        );
+        assert_eq!(
+            shell_session_pattern("bash", "RUST_LOG=debug /usr/bin/cargo test"),
+            "bash:cargo test"
+        );
+        assert_eq!(
+            shell_session_pattern("bash", "LD_PRELOAD=/tmp/x.so ls"),
+            "bash:exact:LD_PRELOAD=/tmp/x.so ls"
+        );
+        assert_eq!(
+            shell_session_pattern("bash", "ls && rm -rf /"),
+            "bash:exact:ls && rm -rf /"
+        );
+        assert_eq!(
+            shell_session_pattern("bash", "echo hi | sh"),
+            "bash:exact:echo hi | sh"
+        );
+        assert_eq!(
+            shell_session_pattern("bash", "bash -c \"whoami\""),
+            "bash:exact:bash -c \"whoami\""
+        );
+        assert_eq!(
+            shell_session_pattern("bash", "sudo ls -la"),
+            "bash:exact:sudo ls -la"
+        );
+        assert_eq!(
+            shell_session_pattern("bash", "python3 -c 'print(1)'"),
+            "bash:exact:python3 -c 'print(1)'"
+        );
+        assert_eq!(
+            shell_session_pattern("sandbox", "curl https://example.com"),
+            "sandbox:curl"
+        );
     }
 }

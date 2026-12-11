@@ -118,7 +118,7 @@ pub struct AgentConfig {
     pub mode: AgentMode,
     pub system_prompt: String,
     pub max_iterations: usize,
-    pub max_history_bytes: usize,
+    pub max_history_bytes: Option<usize>,
     pub confirm_commands: bool,
 }
 
@@ -128,7 +128,7 @@ impl Default for AgentConfig {
             mode: AgentMode::Agent,
             system_prompt: DEFAULT_AGENT_SYSTEM_PROMPT.to_owned(),
             max_iterations: 100,
-            max_history_bytes: 96 * 1024,
+            max_history_bytes: None,
             confirm_commands: false,
         }
     }
@@ -149,7 +149,7 @@ struct RawAgentConfig {
     mode: Option<AgentMode>,
     system_prompt: Option<String>,
     max_iterations: usize,
-    max_history_bytes: usize,
+    max_history_bytes: Option<usize>,
     confirm_commands: bool,
 }
 
@@ -365,7 +365,7 @@ impl Config {
             bail!("set llm.model in the config file or pass --model");
         }
         crate::llm::chat_completions::endpoint(&self.llm.base_url)?;
-        if self.agent.max_iterations == 0 || self.agent.max_history_bytes == 0 {
+        if self.agent.max_iterations == 0 || self.agent.max_history_bytes == Some(0) {
             bail!("agent.max_iterations and agent.max_history_bytes must be positive");
         }
         if self.llm.idle_timeout == 0 || self.llm.context_window == 0 {
@@ -610,5 +610,21 @@ mod tests {
             |_| None,
         );
         assert!(cfg_err.is_err());
+    }
+
+    #[test]
+    fn max_history_bytes_defaults_to_none_and_accepts_positive_override() {
+        let default_cfg =
+            Config::parse_with_env("[llm]\nmodel = 'local'\n", Overrides::default(), |_| None)
+                .unwrap();
+        assert_eq!(default_cfg.agent.max_history_bytes, None);
+
+        let override_cfg = Config::parse_with_env(
+            "[llm]\nmodel = 'local'\n[agent]\nmax_history_bytes = 65536\n",
+            Overrides::default(),
+            |_| None,
+        )
+        .unwrap();
+        assert_eq!(override_cfg.agent.max_history_bytes, Some(65_536));
     }
 }

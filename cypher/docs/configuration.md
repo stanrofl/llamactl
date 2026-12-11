@@ -20,7 +20,7 @@ If `--config <PATH>` is not passed, `cypher` checks:
    - **macOS / Linux:** `$XDG_CONFIG_HOME/cypher/cypher.toml` or `~/.config/cypher/cypher.toml`
    - **Windows:** `%APPDATA%\cypher\cypher.toml`
 
-`cypher` never loads `./cypher.toml` from the current workspace implicitly.
+`cypher` never loads `./cypher.toml` from the current workspace implicitly. In `agent` mode, it automatically injects an `<environment_context>` block and discovers `AGENTS.override.md` / `AGENTS.md` instruction files (from `$XDG_CONFIG_HOME/cypher/AGENTS.md` or `~/.config/cypher/AGENTS.md` and along the path from the Git root down to `--root`, capped at 32 KiB).
 
 ## Example `cypher.toml`
 
@@ -38,7 +38,7 @@ context_window = 128000    # Token budget used for automatic context compaction
 mode = "agent"            # "agent" (coding + tools) or "chat" (tool-free chat/writing)
 system_prompt = "You are a coding assistant."
 max_iterations = 100
-max_history_bytes = 98304  # 96 KiB hard history budget
+# max_history_bytes = 98304 # Optional hard byte cap; by default llm.context_window compaction governs history
 confirm_commands = false   # Prompt before every shell command
 
 [workspace]

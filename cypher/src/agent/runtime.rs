@@ -84,6 +84,8 @@ struct Reply {
     reasoning: Option<String>,
     calls: Vec<ToolCall>,
     usage: Option<(usize, Option<usize>)>,
+    finish: FinishReason,
+    dropped_incomplete_calls: bool,
 }
 
 impl Agent {
@@ -241,6 +243,10 @@ impl Agent {
             }
             if let Some(budget) = self.history_budget {
                 session.fit_history(budget);
+            } else if let Some(context_window) = self.context_window {
+                if session.current_tokens() >= context_window {
+                    session.fit_history(context_window.saturating_mul(3));
+                }
             }
             let reply = self.next_response(session, events, cancellation).await?;
             session.push_message(Message::Assistant {
@@ -250,6 +256,14 @@ impl Agent {
             });
             if let Some((prompt_tokens, completion_tokens)) = reply.usage {
                 session.record_usage(prompt_tokens, completion_tokens);
+            }
+            if reply.finish == FinishReason::Length {
+                let warning = if reply.dropped_incomplete_calls {
+                    "Response truncated mid-tool-call (reached model max output tokens)."
+                } else {
+                    "Response truncated (reached model max output tokens)."
+                };
+                send_event(events, AgentEvent::Status(warning.into()), cancellation).await?;
             }
             if reply.calls.is_empty() {
                 return Ok(TurnOutcome::Completed);
@@ -279,9 +293,10 @@ impl Agent {
         cancellation: &CancellationToken,
     ) -> StepResult<Reply> {
         let model = self.model();
+        let messages = session.request_messages();
         let request = CompletionRequest {
             model: &model,
-            messages: &session.history,
+            messages: &messages,
             tools: session.tools.definitions(),
             stream: true,
         };
@@ -361,8 +376,13 @@ impl Agent {
         // Some servers report `stop` alongside tool calls; the calls decide whether to continue.
         let mut ids = HashSet::new();
         let mut calls = Vec::with_capacity(parts.len());
+        let mut dropped_incomplete_calls = false;
         for (expected_index, (index, call)) in parts.into_iter().enumerate() {
             if index != expected_index || call.id.trim().is_empty() || call.name.trim().is_empty() {
+                if finish == FinishReason::Length {
+                    dropped_incomplete_calls = true;
+                    continue;
+                }
                 return Err(StepError::Failed(AgentError::Llm(
                     "incomplete or out-of-order tool call".into(),
                 )));
@@ -379,6 +399,8 @@ impl Agent {
             reasoning: (!reasoning.is_empty()).then_some(reasoning),
             calls,
             usage,
+            finish,
+            dropped_incomplete_calls,
         })
     }
 
@@ -582,8 +604,7 @@ impl Agent {
 
 fn precall_session_pattern(call: &ToolCall, arguments: &Value) -> String {
     if let Some(command) = arguments.get("command").and_then(Value::as_str) {
-        let head = command.split_whitespace().next().unwrap_or(command);
-        format!("{}:{head}", call.function.name)
+        crate::tools::shell::shell_session_pattern(&call.function.name, command)
     } else {
         format!("tool:{}", call.function.name)
     }
@@ -1406,5 +1427,48 @@ mod tests {
         assert!(log_contents.contains("turn 2"));
         assert!(log_contents.contains("turn 3"));
         assert!(!log_contents.contains("<compacted_history>"));
+    }
+
+    #[tokio::test]
+    async fn length_finish_reason_completes_gracefully_with_status_warning() {
+        let provider = Arc::new(ScriptedProvider::new(vec![response(vec![
+            CompletionDelta::AssistantText("partial output".into()),
+            CompletionDelta::Finished(FinishReason::Length),
+        ])]));
+        let (outcome, events, session) = run_scripted(provider, ToolRegistry::default(), 2).await;
+
+        assert_eq!(outcome.unwrap(), TurnOutcome::Completed);
+        assert!(events.iter().any(|e| matches!(
+            e,
+            AgentEvent::Status(msg) if msg.contains("Response truncated")
+        )));
+        assert!(matches!(
+            session.history.last(),
+            Some(Message::Assistant { content: Some(text), tool_calls, .. })
+                if text == "partial output" && tool_calls.is_empty()
+        ));
+    }
+
+    #[tokio::test]
+    async fn length_finish_reason_drops_incomplete_tool_call_without_crashing() {
+        let provider = Arc::new(ScriptedProvider::new(vec![response(vec![
+            CompletionDelta::AssistantText("working".into()),
+            call_delta(0, None, Some("mock"), Some("{\"partial")),
+            CompletionDelta::Finished(FinishReason::Length),
+        ])]));
+        let tool = Arc::new(MockTool::new(ToolMode::Normal));
+        let (outcome, events, session) = run_scripted(provider, registry(tool.clone()), 2).await;
+
+        assert_eq!(outcome.unwrap(), TurnOutcome::Completed);
+        assert!(tool.calls.lock().unwrap().is_empty());
+        assert!(events.iter().any(|e| matches!(
+            e,
+            AgentEvent::Status(msg) if msg.contains("mid-tool-call")
+        )));
+        assert!(matches!(
+            session.history.last(),
+            Some(Message::Assistant { content: Some(text), tool_calls, .. })
+                if text == "working" && tool_calls.is_empty()
+        ));
     }
 }

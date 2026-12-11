@@ -78,7 +78,18 @@ fn build_landlock_ruleset(policy: &SandboxPolicy) -> Result<landlock::RulesetCre
     .collect();
 
     if let Some(home) = env::var_os("HOME").map(PathBuf::from) {
-        for sub in [".rustup", ".cargo", ".local", ".config/git", ".gitconfig"] {
+        for sub in [
+            ".rustup",
+            ".cargo",
+            ".local",
+            ".config/git",
+            ".gitconfig",
+            ".nvm",
+            ".pyenv",
+            ".asdf",
+            ".volta",
+            ".fnm",
+        ] {
             read_paths.push(home.join(sub));
         }
     }
@@ -105,6 +116,9 @@ fn build_landlock_ruleset(policy: &SandboxPolicy) -> Result<landlock::RulesetCre
     }
 
     if policy.allow_write {
+        // Landlock grants allow-only recursive PathBeneath rules, so unlike macOS Seatbelt it
+        // cannot carve out a read-only .git subtree beneath a writable workspace without mount
+        // namespaces. Editor-level .git write protection still enforces approval on Linux.
         let mut write_paths = vec![policy.workspace_root.clone()];
         let tmp = PathBuf::from("/tmp");
         if tmp.exists() {

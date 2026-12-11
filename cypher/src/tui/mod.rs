@@ -658,6 +658,12 @@ async fn submit(
                                 }
                                 loaded.tools = tools;
                             }
+                            loaded.set_extra_system_context(Some(
+                                crate::context::build_agent_context(
+                                    &state.workspace.root,
+                                    state.workspace.sandbox_mode,
+                                ),
+                            ));
                         }
                         state.pending_attachments.clear();
                         app.mode = loaded_mode;
@@ -812,6 +818,14 @@ async fn submit(
                             }
                             state.workspace.sandbox_mode = mode;
                             app.sandbox_mode = mode;
+                            if app.mode == AgentMode::Agent {
+                                session.lock().await.set_extra_system_context(Some(
+                                    crate::context::build_agent_context(
+                                        &state.workspace.root,
+                                        mode,
+                                    ),
+                                ));
+                            }
                             app.push(
                                 EntryKind::Status,
                                 format!("Sandbox mode set to {}", mode.as_str()),
@@ -926,6 +940,10 @@ async fn switch_mode(
             } else {
                 locked.tools = tools;
             }
+            locked.set_extra_system_context(Some(crate::context::build_agent_context(
+                &state.workspace.root,
+                state.workspace.sandbox_mode,
+            )));
             app.current_tokens = locked.current_tokens();
             if state.workspace.root.is_dir() {
                 app.refresh_workspace_files(&state.workspace.root);
@@ -937,6 +955,7 @@ async fn switch_mode(
             locked.set_mode(AgentMode::Chat);
             let updated = locked.sync_default_system_prompt(mode);
             locked.tools = ToolRegistry::default();
+            locked.set_extra_system_context(None);
             app.current_tokens = locked.current_tokens();
             updated
         }

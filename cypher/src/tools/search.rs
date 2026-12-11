@@ -12,7 +12,8 @@ use crate::workspace::Workspace;
 const MAX_GLOB_RESULTS: usize = 200;
 const MAX_GREP_MATCHES: usize = 200;
 const MAX_SEARCH_FILE_BYTES: u64 = 2 * 1024 * 1024;
-const SKIP_DIRS: &[&str] = &[".git", "target", "node_modules", ".hg", ".svn"];
+const ALWAYS_SKIP_DIRS: &[&str] = &[".git", ".hg", ".svn"];
+const DEFAULT_SKIP_DIRS: &[&str] = &["target", "node_modules"];
 
 #[derive(Clone)]
 pub struct GlobTool {
@@ -83,7 +84,7 @@ impl Tool for GlobTool {
 
         let result = tokio::task::spawn_blocking(move || -> Result<String> {
             let mut files = Vec::new();
-            collect_files(&base, &base, &cancel, &mut files)?;
+            collect_files(&base, &workspace_root, &base, &cancel, &mut files, None)?;
             let mut matches = Vec::new();
             for abs in files {
                 if cancel.is_cancelled() {
@@ -210,7 +211,7 @@ impl Tool for GrepTool {
             if target.is_file() {
                 files.push(target.clone());
             } else {
-                collect_files(&target, &target, &cancel, &mut files)?;
+                collect_files(&target, &workspace_root, &target, &cancel, &mut files, None)?;
             }
             files.sort();
 
@@ -312,19 +313,273 @@ fn resolve_search_target(workspace: &Workspace, path: Option<&str>) -> Result<Pa
     }
 }
 
+pub(crate) fn collect_workspace_files(root: &Path, limit: usize) -> Vec<String> {
+    let cancel = tokio_util::sync::CancellationToken::new();
+    let mut files = Vec::new();
+    let _ = collect_files(root, root, root, &cancel, &mut files, Some(limit));
+    let mut rels: Vec<String> = files
+        .into_iter()
+        .filter_map(|abs| abs.strip_prefix(root).ok().map(normalize_slashes))
+        .collect();
+    rels.sort();
+    rels
+}
+
+#[derive(Clone, Debug)]
+struct IgnoreRule {
+    negated: bool,
+    dir_only: bool,
+    anchored: bool,
+    pattern: String,
+}
+
+#[derive(Clone, Debug)]
+struct IgnoreScope {
+    base_rel: String,
+    rules: Vec<IgnoreRule>,
+}
+
+#[derive(Default)]
+struct IgnoreMatcher {
+    scopes: Vec<IgnoreScope>,
+}
+
+impl IgnoreMatcher {
+    fn from_workspace_to_root(workspace_root: &Path, search_root: &Path) -> Self {
+        let mut matcher = Self::default();
+        if let Some(exclude) = resolve_git_exclude(workspace_root) {
+            matcher.push_file(&exclude, "");
+        }
+        let root_ignore = workspace_root.join(".gitignore");
+        if root_ignore.is_file() {
+            matcher.push_file(&root_ignore, "");
+        }
+        if search_root != workspace_root {
+            if let Ok(rel) = search_root.strip_prefix(workspace_root) {
+                let mut cur = workspace_root.to_path_buf();
+                let components: Vec<_> = rel.components().collect();
+                // Push scopes strictly between workspace_root and search_root;
+                // collect_files_inner handles search_root's own .gitignore.
+                for comp in components.iter().take(components.len().saturating_sub(1)) {
+                    cur.push(comp);
+                    let ignore_path = cur.join(".gitignore");
+                    if ignore_path.is_file() {
+                        if let Ok(rel_ws) = cur.strip_prefix(workspace_root) {
+                            matcher.push_file(&ignore_path, &normalize_slashes(rel_ws));
+                        }
+                    }
+                }
+            }
+        }
+        matcher
+    }
+
+    fn push_file(&mut self, path: &Path, base_rel: &str) -> bool {
+        let Ok(text) = fs::read_to_string(path) else {
+            return false;
+        };
+        let rules = parse_gitignore(&text);
+        if rules.is_empty() {
+            return false;
+        }
+        self.scopes.push(IgnoreScope {
+            base_rel: base_rel.to_owned(),
+            rules,
+        });
+        true
+    }
+
+    fn pop(&mut self) {
+        self.scopes.pop();
+    }
+
+    /// Returns `Some(true)` if ignored, `Some(false)` if explicitly un-ignored by `!`,
+    /// or `None` if no rule matched.
+    fn decision(&self, rel_ws: &str, is_dir: bool) -> Option<bool> {
+        let mut result = None;
+        for scope in &self.scopes {
+            let rel_in_scope = if scope.base_rel.is_empty() {
+                Some(rel_ws)
+            } else {
+                rel_ws
+                    .strip_prefix(&scope.base_rel)
+                    .and_then(|rest| rest.strip_prefix('/'))
+            };
+            let Some(rel) = rel_in_scope.filter(|s| !s.is_empty()) else {
+                continue;
+            };
+            let file_name = rel.rsplit('/').next().unwrap_or(rel);
+            for rule in &scope.rules {
+                if rule.dir_only && !is_dir {
+                    continue;
+                }
+                let matched = if rule.anchored {
+                    glob_matches(&rule.pattern, rel)
+                } else {
+                    wildcard_match(&rule.pattern, file_name)
+                };
+                if matched {
+                    result = Some(!rule.negated);
+                }
+            }
+        }
+        result
+    }
+}
+
+fn resolve_git_exclude(workspace_root: &Path) -> Option<PathBuf> {
+    let dot_git = workspace_root.join(".git");
+    let git_dir = if dot_git.is_dir() {
+        dot_git
+    } else if dot_git.is_file() {
+        let content = fs::read_to_string(&dot_git).ok()?;
+        let raw = content
+            .lines()
+            .find_map(|line| line.trim().strip_prefix("gitdir:"))?
+            .trim();
+        let path = Path::new(raw);
+        if path.is_absolute() {
+            path.to_path_buf()
+        } else {
+            workspace_root.join(path)
+        }
+    } else {
+        return None;
+    };
+    let exclude = git_dir.join("info").join("exclude");
+    exclude.is_file().then_some(exclude)
+}
+
+fn parse_gitignore(contents: &str) -> Vec<IgnoreRule> {
+    let mut rules = Vec::new();
+    for raw_line in contents.lines() {
+        let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
+        let trimmed = trim_unescaped_trailing_spaces(line);
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let (negated, rest) = if let Some(after) = trimmed.strip_prefix('!') {
+            (true, after)
+        } else {
+            (false, trimmed)
+        };
+        let (dir_only, rest) = if let Some(before) = rest.strip_suffix('/') {
+            (true, before)
+        } else {
+            (false, rest)
+        };
+        if rest.is_empty() {
+            continue;
+        }
+        let anchored = rest.starts_with('/') || rest.contains('/');
+        let rest = rest.strip_prefix('/').unwrap_or(rest);
+        if rest.is_empty() {
+            continue;
+        }
+        let pattern = unescape_gitignore(rest);
+        rules.push(IgnoreRule {
+            negated,
+            dir_only,
+            anchored,
+            pattern,
+        });
+    }
+    rules
+}
+
+fn trim_unescaped_trailing_spaces(line: &str) -> &str {
+    let bytes = line.as_bytes();
+    let mut end = bytes.len();
+    while end > 0 && bytes[end - 1] == b' ' {
+        let mut backslashes = 0usize;
+        let mut idx = end - 1;
+        while idx > 0 && bytes[idx - 1] == b'\\' {
+            backslashes += 1;
+            idx -= 1;
+        }
+        if backslashes % 2 == 1 {
+            break;
+        }
+        end -= 1;
+    }
+    &line[..end]
+}
+
+fn unescape_gitignore(pattern: &str) -> String {
+    let mut out = String::with_capacity(pattern.len());
+    let mut chars = pattern.chars();
+    while let Some(ch) = chars.next() {
+        if ch == '\\' {
+            if let Some(next) = chars.next() {
+                out.push(next);
+            }
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
 fn collect_files(
     dir: &Path,
+    workspace_root: &Path,
     search_root: &Path,
     cancel: &tokio_util::sync::CancellationToken,
     out: &mut Vec<PathBuf>,
+    limit: Option<usize>,
+) -> Result<()> {
+    let mut matcher = IgnoreMatcher::from_workspace_to_root(workspace_root, search_root);
+    collect_files_inner(
+        dir,
+        workspace_root,
+        search_root,
+        &mut matcher,
+        cancel,
+        out,
+        limit,
+    )
+}
+
+fn collect_files_inner(
+    dir: &Path,
+    workspace_root: &Path,
+    search_root: &Path,
+    matcher: &mut IgnoreMatcher,
+    cancel: &tokio_util::sync::CancellationToken,
+    out: &mut Vec<PathBuf>,
+    limit: Option<usize>,
 ) -> Result<()> {
     if cancel.is_cancelled() {
         bail!("search cancelled");
     }
+    if limit.is_some_and(|max| out.len() >= max) {
+        return Ok(());
+    }
+    let pushed_local = if dir != workspace_root {
+        let local_ignore = dir.join(".gitignore");
+        if local_ignore.is_file() {
+            if let Ok(rel) = dir.strip_prefix(workspace_root) {
+                matcher.push_file(&local_ignore, &normalize_slashes(rel))
+            } else {
+                false
+            }
+        } else {
+            false
+        }
+    } else {
+        false
+    };
+
     let Ok(entries) = fs::read_dir(dir) else {
+        if pushed_local {
+            matcher.pop();
+        }
         return Ok(());
     };
     for entry in entries.flatten() {
+        if limit.is_some_and(|max| out.len() >= max) {
+            break;
+        }
         let path = entry.path();
         let Ok(file_type) = entry.file_type() else {
             continue;
@@ -332,16 +587,47 @@ fn collect_files(
         if file_type.is_symlink() {
             continue;
         }
-        if file_type.is_dir() {
-            let name = entry.file_name();
-            let name = name.to_string_lossy();
-            if path != search_root && SKIP_DIRS.contains(&name.as_ref()) {
-                continue;
-            }
-            collect_files(&path, search_root, cancel, out)?;
-        } else if file_type.is_file() {
+        let is_dir = file_type.is_dir();
+        let is_file = file_type.is_file();
+        if !is_dir && !is_file {
+            continue;
+        }
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if is_dir && path != search_root && ALWAYS_SKIP_DIRS.contains(&name.as_ref()) {
+            continue;
+        }
+        let rel_ws = path
+            .strip_prefix(workspace_root)
+            .map(normalize_slashes)
+            .unwrap_or_else(|_| normalize_slashes(&path));
+        let decision = matcher.decision(&rel_ws, is_dir);
+        if decision == Some(true) {
+            continue;
+        }
+        if is_dir
+            && path != search_root
+            && DEFAULT_SKIP_DIRS.contains(&name.as_ref())
+            && decision != Some(false)
+        {
+            continue;
+        }
+        if is_dir {
+            collect_files_inner(
+                &path,
+                workspace_root,
+                search_root,
+                matcher,
+                cancel,
+                out,
+                limit,
+            )?;
+        } else {
             out.push(path);
         }
+    }
+    if pushed_local {
+        matcher.pop();
     }
     Ok(())
 }
@@ -374,12 +660,35 @@ fn wildcard_match(pattern: &str, text: &str) -> bool {
     let mut star: Option<(usize, usize)> = None;
 
     while ti < t.len() {
-        if pi < p.len() && (p[pi] == '?' || p[pi] == t[ti]) {
+        if pi < p.len() && p[pi] == '?' {
             pi += 1;
             ti += 1;
+        } else if pi < p.len() && p[pi] == '[' {
+            if let Some((matched, next_pi)) = match_char_class(&p[pi..], t[ti]) {
+                if matched {
+                    pi += next_pi;
+                    ti += 1;
+                    continue;
+                }
+            } else if p[pi] == t[ti] {
+                pi += 1;
+                ti += 1;
+                continue;
+            }
+            if let Some((star_pi, star_ti)) = star {
+                pi = star_pi + 1;
+                let next_ti = star_ti + 1;
+                star = Some((star_pi, next_ti));
+                ti = next_ti;
+            } else {
+                return false;
+            }
         } else if pi < p.len() && p[pi] == '*' {
             star = Some((pi, ti));
             pi += 1;
+        } else if pi < p.len() && p[pi] == t[ti] {
+            pi += 1;
+            ti += 1;
         } else if let Some((star_pi, star_ti)) = star {
             pi = star_pi + 1;
             let next_ti = star_ti + 1;
@@ -393,6 +702,45 @@ fn wildcard_match(pattern: &str, text: &str) -> bool {
         pi += 1;
     }
     pi == p.len()
+}
+
+fn match_char_class(pat: &[char], ch: char) -> Option<(bool, usize)> {
+    debug_assert_eq!(pat.first(), Some(&'['));
+    let mut idx = 1usize;
+    if idx >= pat.len() {
+        return None;
+    }
+    let negated = pat[idx] == '!' || pat[idx] == '^';
+    if negated {
+        idx += 1;
+    }
+    let mut matched = false;
+    let mut closed = false;
+    let body_start = idx;
+    while idx < pat.len() {
+        if pat[idx] == ']' && idx > body_start {
+            closed = true;
+            idx += 1;
+            break;
+        }
+        if idx + 2 < pat.len() && pat[idx + 1] == '-' && pat[idx + 2] != ']' {
+            let start = pat[idx];
+            let end = pat[idx + 2];
+            if start <= ch && ch <= end {
+                matched = true;
+            }
+            idx += 3;
+        } else {
+            if pat[idx] == ch {
+                matched = true;
+            }
+            idx += 1;
+        }
+    }
+    if !closed {
+        return None;
+    }
+    Some((if negated { !matched } else { matched }, idx))
 }
 
 fn line_matches(pattern: &str, line: &str, case_insensitive: bool) -> bool {
@@ -519,5 +867,78 @@ mod tests {
             .execute(json!({"pattern": "x", "path": "../"}), ctx())
             .await
             .is_err());
+    }
+
+    #[tokio::test]
+    async fn respects_gitignore_negation_anchored_nested_and_info_exclude() {
+        let temp = TempWorkspace::new();
+        fs::create_dir_all(temp.0.join(".git/info")).unwrap();
+        fs::create_dir_all(temp.0.join("dist")).unwrap();
+        fs::create_dir_all(temp.0.join("src")).unwrap();
+        fs::create_dir_all(temp.0.join("sub")).unwrap();
+
+        fs::write(
+            temp.0.join(".gitignore"),
+            "dist/\n*.log\n!important.log\n/only-root.txt\n",
+        )
+        .unwrap();
+        fs::write(temp.0.join(".git/info/exclude"), "*.tmp\n").unwrap();
+        fs::write(temp.0.join("src/.gitignore"), "*.gen.rs\n").unwrap();
+
+        fs::write(temp.0.join("dist/bundle.js"), "needle").unwrap();
+        fs::write(temp.0.join("debug.log"), "needle").unwrap();
+        fs::write(temp.0.join("important.log"), "needle").unwrap();
+        fs::write(temp.0.join("scratch.tmp"), "needle").unwrap();
+        fs::write(temp.0.join("only-root.txt"), "needle").unwrap();
+        fs::write(temp.0.join("sub/only-root.txt"), "needle").unwrap();
+        fs::write(temp.0.join("src/keep.rs"), "needle").unwrap();
+        fs::write(temp.0.join("src/types.gen.rs"), "needle").unwrap();
+        fs::write(temp.0.join("src/sub.log"), "needle").unwrap();
+
+        let ws = Workspace::new(&temp.0).unwrap();
+        let glob = GlobTool::new(ws.clone(), 16 * 1024);
+        let grep = GrepTool::new(ws, 16 * 1024);
+
+        let all = glob
+            .execute(json!({"pattern": "**/*"}), ctx())
+            .await
+            .unwrap();
+        assert!(!all.content.contains("dist/bundle.js"), "{}", all.content);
+        assert!(!all.content.contains("debug.log"), "{}", all.content);
+        assert!(all.content.contains("important.log"), "{}", all.content);
+        assert!(!all.content.contains("scratch.tmp"), "{}", all.content);
+        assert!(
+            !all.content.lines().any(|l| l == "only-root.txt"),
+            "{}",
+            all.content
+        );
+        assert!(all.content.contains("sub/only-root.txt"), "{}", all.content);
+        assert!(all.content.contains("src/keep.rs"), "{}", all.content);
+        assert!(!all.content.contains("src/types.gen.rs"), "{}", all.content);
+
+        // Searching a subdirectory still honors root .gitignore (*.log) and src/.gitignore.
+        let sub_grep = grep
+            .execute(json!({"pattern": "needle", "path": "src"}), ctx())
+            .await
+            .unwrap();
+        assert!(
+            sub_grep.content.contains("src/keep.rs"),
+            "{}",
+            sub_grep.content
+        );
+        assert!(
+            !sub_grep.content.contains("src/types.gen.rs"),
+            "{}",
+            sub_grep.content
+        );
+        assert!(
+            !sub_grep.content.contains("src/sub.log"),
+            "{}",
+            sub_grep.content
+        );
+
+        let ws_files = super::collect_workspace_files(&temp.0, 200);
+        assert!(ws_files.contains(&"src/keep.rs".to_owned()));
+        assert!(!ws_files.contains(&"dist/bundle.js".to_owned()));
     }
 }

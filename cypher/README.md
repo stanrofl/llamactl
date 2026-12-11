@@ -1,6 +1,6 @@
 # Cypher
 
-`cypher` is a terminal-based coding agent written in Rust. It connects to any OpenAI-compatible Chat Completions streaming API, runs an interactive Ratatui TUI or headless CLI mode, and equips the model with a workspace-confined file editor and a persistent, OS-sandboxed shell.
+`cypher` is a terminal-based coding agent written in Rust. It connects to any OpenAI-compatible Chat Completions streaming API (such as `llama-server`, `splash`, or hosted endpoints), runs an interactive Ratatui TUI or headless CLI mode, and equips the model with a workspace-confined file editor and a persistent, OS-sandboxed shell.
 
 ## Quickstart
 

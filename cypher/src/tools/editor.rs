@@ -317,6 +317,11 @@ impl Editor {
         command: EditorCommand,
         escalated: bool,
     ) -> std::result::Result<ToolResponse, ToolError> {
+        if !escalated {
+            if let Some(approval) = self.git_write_approval(&command) {
+                return Err(approval);
+            }
+        }
         let result = match &command {
             EditorCommand::View { path, view_range } => self.view(path, *view_range, escalated),
             EditorCommand::Create { path, file_text } => self.create(path, file_text, escalated),
@@ -349,6 +354,74 @@ impl Editor {
                 Err(ToolError::Recoverable(format!("{error:#}")))
             }
             Err(error) => Err(ToolError::Recoverable(format!("{error:#}"))),
+        }
+    }
+
+    fn git_write_approval(&self, command: &EditorCommand) -> Option<ToolError> {
+        match command {
+            EditorCommand::View { .. } => None,
+            EditorCommand::Create { path, file_text } => {
+                if file_text.contains('\0') {
+                    return None;
+                }
+                let resolved = self.workspace.resolve_new_file(path).ok()?;
+                if !is_inside_git_dir(&self.workspace, &resolved) {
+                    return None;
+                }
+                let preview = unified_diff(&resolved, "", file_text);
+                Some(ToolError::ApprovalRequired {
+                    message: format!("create inside .git declined for {}", resolved.display()),
+                    summary: format!("create {}", resolved.display()),
+                    detail: Some(preview),
+                    session_pattern: format!("editor:{}", resolved.display()),
+                })
+            }
+            EditorCommand::StrReplace {
+                path,
+                old_str,
+                new_str,
+            } => {
+                let resolved = self.workspace.resolve_existing(path).ok()?;
+                if !is_inside_git_dir(&self.workspace, &resolved) {
+                    return None;
+                }
+                let (resolved, _, _, _, diff) =
+                    self.plan_str_replace(path, old_str, new_str, false).ok()?;
+                Some(ToolError::ApprovalRequired {
+                    message: format!("edit inside .git declined for {}", resolved.display()),
+                    summary: format!("str_replace {}", resolved.display()),
+                    detail: Some(diff),
+                    session_pattern: format!("editor:{}", resolved.display()),
+                })
+            }
+            EditorCommand::Insert {
+                path,
+                insert_line,
+                new_str,
+                expected_before,
+                expected_after,
+            } => {
+                let resolved = self.workspace.resolve_existing(path).ok()?;
+                if !is_inside_git_dir(&self.workspace, &resolved) {
+                    return None;
+                }
+                let (resolved, _, _, _, diff) = self
+                    .plan_insert(
+                        path,
+                        *insert_line,
+                        new_str,
+                        expected_before.as_deref(),
+                        expected_after.as_deref(),
+                        false,
+                    )
+                    .ok()?;
+                Some(ToolError::ApprovalRequired {
+                    message: format!("insert inside .git declined for {}", resolved.display()),
+                    summary: format!("insert {}", resolved.display()),
+                    detail: Some(diff),
+                    session_pattern: format!("editor:{}", resolved.display()),
+                })
+            }
         }
     }
 
@@ -425,6 +498,14 @@ impl Editor {
             }
         }
     }
+}
+
+fn is_inside_git_dir(workspace: &Workspace, resolved: &Path) -> bool {
+    resolved
+        .strip_prefix(workspace.root())
+        .ok()
+        .and_then(|rel| rel.components().next())
+        .is_some_and(|first| first == std::path::Component::Normal(std::ffi::OsStr::new(".git")))
 }
 
 fn is_outside_workspace_error(error: &anyhow::Error) -> bool {
@@ -912,5 +993,70 @@ mod tests {
             .unwrap();
         assert!(!allowed.is_error);
         assert_eq!(fs::read_to_string(&outside_file).unwrap(), "alpha\nBETA\n");
+    }
+
+    #[tokio::test]
+    async fn requires_approval_to_write_inside_dot_git_while_allowing_views() {
+        let temp = TempWorkspace::new();
+        fs::create_dir_all(temp.0.join(".git/hooks")).unwrap();
+        fs::write(temp.0.join(".git/config"), "[core]\n\tbare = false\n").unwrap();
+        fs::write(temp.0.join(".gitignore"), "target/\n").unwrap();
+
+        let editor = Editor::new(Workspace::new(&temp.0).unwrap(), 1024);
+
+        // Reading .git/config and editing .gitignore work without approval.
+        let viewed = editor
+            .execute(json!({"command":"view","path":".git/config"}), context())
+            .await
+            .unwrap();
+        assert!(viewed.content.contains("[core]"));
+
+        let gitignore = editor
+            .execute(
+                json!({"command":"str_replace","path":".gitignore","old_str":"target/","new_str":"target/\ndist/"}),
+                context(),
+            )
+            .await
+            .unwrap();
+        assert!(!gitignore.is_error);
+
+        // Mutating .git/config or creating .git/hooks/pre-commit requires approval.
+        let edit_git = editor
+            .execute(
+                json!({"command":"str_replace","path":".git/config","old_str":"bare = false","new_str":"bare = true"}),
+                context(),
+            )
+            .await;
+        assert!(matches!(
+            edit_git,
+            Err(ToolError::ApprovalRequired {
+                detail: Some(_),
+                ..
+            })
+        ));
+
+        let create_hook = editor
+            .execute(
+                json!({"command":"create","path":".git/hooks/pre-commit","file_text":"#!/bin/sh\nexit 0\n"}),
+                context(),
+            )
+            .await;
+        assert!(matches!(
+            create_hook,
+            Err(ToolError::ApprovalRequired { .. })
+        ));
+
+        // Escalated execution succeeds.
+        let (output, _) = mpsc::channel(1);
+        let mut esc = ToolContext::new(CancellationToken::new(), output);
+        esc.escalated = true;
+        let ok = editor
+            .execute(
+                json!({"command":"str_replace","path":".git/config","old_str":"bare = false","new_str":"bare = true"}),
+                esc,
+            )
+            .await
+            .unwrap();
+        assert!(!ok.is_error);
     }
 }

@@ -87,6 +87,7 @@ pub enum CompletionDelta {
 pub enum FinishReason {
     Stop,
     ToolCalls,
+    Length,
 }
 
 pub type CompletionStream = BoxStream<'static, Result<CompletionDelta>>;

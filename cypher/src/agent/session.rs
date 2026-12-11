@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::collections::HashSet;
 use std::env;
 use std::ffi::OsString;
@@ -75,6 +76,7 @@ pub struct Session {
     pub history: Vec<Message>,
     pub tools: ToolRegistry,
     mode: AgentMode,
+    extra_system_context: Option<String>,
     approved_patterns: HashSet<String>,
     last_usage: Option<(usize, usize)>,
     persistence: Option<SessionPersistence>,
@@ -94,10 +96,50 @@ impl Session {
             history,
             tools,
             mode: AgentMode::Agent,
+            extra_system_context: None,
             approved_patterns: HashSet::new(),
             last_usage: None,
             persistence: None,
         }
+    }
+
+    pub fn with_extra_system_context(mut self, context: Option<String>) -> Self {
+        self.extra_system_context = context.filter(|c| !c.trim().is_empty());
+        self
+    }
+
+    pub fn set_extra_system_context(&mut self, context: Option<String>) {
+        self.extra_system_context = context.filter(|c| !c.trim().is_empty());
+        self.last_usage = None;
+    }
+
+    /// Returns messages for an LLM request, injecting `extra_system_context` into the system
+    /// message without mutating `self.history` or the persisted JSONL log.
+    pub fn request_messages(&self) -> Cow<'_, [Message]> {
+        let Some(extra) = self
+            .extra_system_context
+            .as_deref()
+            .filter(|s| !s.is_empty())
+        else {
+            return Cow::Borrowed(&self.history);
+        };
+        let mut messages = self.history.clone();
+        if let Some(Message::System { content }) = messages.first_mut() {
+            if content.is_empty() {
+                *content = extra.to_owned();
+            } else {
+                content.push_str("\n\n");
+                content.push_str(extra);
+            }
+        } else {
+            messages.insert(
+                0,
+                Message::System {
+                    content: extra.to_owned(),
+                },
+            );
+        }
+        Cow::Owned(messages)
     }
 
     pub fn with_mode(mut self, mode: AgentMode) -> Self {
@@ -328,6 +370,7 @@ impl Session {
             history,
             tools,
             mode,
+            extra_system_context: None,
             approved_patterns: HashSet::new(),
             last_usage: None,
             persistence: Some(SessionPersistence {
@@ -416,7 +459,17 @@ impl Session {
             Some((tokens, count)) if count <= self.history.len() => {
                 tokens.saturating_add(estimate_tokens(&self.history[count..]))
             }
-            _ => estimate_tokens(&self.history),
+            _ => {
+                let base = estimate_tokens(&self.history);
+                let extra = self
+                    .extra_system_context
+                    .as_deref()
+                    .filter(|s| !s.is_empty())
+                    .map_or(0, |s| {
+                        ((s.chars().count() as f64) / CHARS_PER_TOKEN).ceil() as usize
+                    });
+                base.saturating_add(extra)
+            }
         }
     }
 
@@ -1017,5 +1070,31 @@ mod tests {
         }
         assert_eq!(format_utc_stamp(0), "19700101T000000Z");
         assert_eq!(format_utc_stamp(1_700_000_000), "20231114T221320Z");
+    }
+
+    #[test]
+    fn request_messages_injects_extra_context_without_altering_history() {
+        use crate::config::{AgentMode, DEFAULT_AGENT_SYSTEM_PROMPT, DEFAULT_CHAT_SYSTEM_PROMPT};
+
+        let mut session = Session::new(DEFAULT_AGENT_SYSTEM_PROMPT, ToolRegistry::default())
+            .with_extra_system_context(Some(
+                "<environment_context>\nos: test\n</environment_context>".into(),
+            ));
+        session.push_message(Message::User {
+            content: "hello".into(),
+        });
+
+        assert_eq!(session.system_prompt(), Some(DEFAULT_AGENT_SYSTEM_PROMPT));
+        assert!(session.sync_default_system_prompt(AgentMode::Chat));
+        assert_eq!(session.system_prompt(), Some(DEFAULT_CHAT_SYSTEM_PROMPT));
+
+        let req = session.request_messages();
+        assert!(matches!(
+            &req[0],
+            Message::System { content }
+                if content.starts_with(DEFAULT_CHAT_SYSTEM_PROMPT)
+                    && content.contains("<environment_context>")
+        ));
+        assert_eq!(req.len(), 2);
     }
 }

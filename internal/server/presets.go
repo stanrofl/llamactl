@@ -67,7 +67,6 @@ var modelConfigs = map[string]ModelConfig{
 		},
 		LlamaCPP: LlamaCPPConfig{
 			SpecDecode: "MTP",
-			SDModel:    "unsloth/Qwen4-35B-A3B-GGUF:UD-Q8_K_XL",
 			LoadMode:   "mmap",
 			LazyMode:   "on",
 		},

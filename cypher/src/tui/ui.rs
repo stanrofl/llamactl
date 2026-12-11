@@ -5,18 +5,24 @@ use ratatui::text::{Line, Span, Text};
 use ratatui::widgets::{Block, Borders, Clear, Paragraph, Wrap};
 use ratatui::Frame;
 
-use super::app::{App, CompletionItem, Entry, EntryKind};
+use super::app::{App, CompletionItem, Entry, EntryKind, ToolState};
 use crate::agent::runtime::{ApprovalKind, ApprovalPrompt};
 use crate::config::AgentMode;
 
 const ACCENT: Color = Color::Cyan;
 const MUTED: Color = Color::DarkGray;
+const SPINNER: &[&str] = &["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
+
+fn spinner_glyph(frame: usize) -> &'static str {
+    SPINNER[frame % SPINNER.len()]
+}
 
 #[derive(Clone, Copy)]
 struct RenderOptions {
     thinking_collapsed: bool,
     tools_collapsed: bool,
     active: bool,
+    spinner_frame: usize,
 }
 
 pub fn draw(frame: &mut Frame<'_>, app: &mut App) {
@@ -52,14 +58,18 @@ pub fn draw(frame: &mut Frame<'_>, app: &mut App) {
         thinking_collapsed: app.thinking_collapsed,
         tools_collapsed: app.tools_collapsed,
         active: app.active,
+        spinner_frame: app.spinner_frame,
     };
     let width = transcript_area.width;
     let height = usize::from(transcript_area.height);
-    let total: usize = app
-        .entries
-        .iter_mut()
-        .map(|entry| wrapped_height(entry, width, opts))
-        .sum();
+    let last_idx = app.entries.len().saturating_sub(1);
+    let mut prev_kind = None;
+    let mut total = 0usize;
+    for (idx, entry) in app.entries.iter_mut().enumerate() {
+        let kind = entry.kind;
+        total += wrapped_height(entry, width, opts, prev_kind, idx == last_idx);
+        prev_kind = Some(kind);
+    }
     app.scroll = app.scroll.min(total.saturating_sub(height));
     // Only entries overlapping the visible rows are laid out again.
     let bottom = total - app.scroll;
@@ -67,16 +77,17 @@ pub fn draw(frame: &mut Frame<'_>, app: &mut App) {
     let mut lines = Vec::new();
     let mut skip = 0;
     let mut position = 0;
-    let last_idx = app.entries.len().saturating_sub(1);
+    let mut prev_kind = None;
     for (idx, entry) in app.entries.iter().enumerate() {
-        let rows = entry.height.map_or(0, |(_, rows)| rows);
+        let rows = entry.height.map_or(0, |(_, _, rows)| rows);
         if position + rows > top {
             if lines.is_empty() {
                 skip = top - position;
             }
-            lines.extend(entry_lines(entry, opts, idx == last_idx));
+            lines.extend(entry_lines(entry, opts, prev_kind, idx == last_idx, width));
         }
         position += rows;
+        prev_kind = Some(entry.kind);
         if position >= bottom {
             break;
         }
@@ -87,13 +98,24 @@ pub fn draw(frame: &mut Frame<'_>, app: &mut App) {
         .scroll((skip, 0));
     frame.render_widget(transcript, transcript_area);
 
-    let mut input_title = match app.mode {
-        AgentMode::Agent => " Task ".to_owned(),
-        AgentMode::Chat => " Message ".to_owned(),
+    let input_title = if let Some(activity) = app.active_activity_label() {
+        let spinner = spinner_glyph(app.spinner_frame);
+        Line::from(Span::styled(
+            format!(" {spinner} {activity} "),
+            Style::default()
+                .fg(Color::Yellow)
+                .add_modifier(Modifier::BOLD),
+        ))
+    } else {
+        let mut title = match app.mode {
+            AgentMode::Agent => " Task ".to_owned(),
+            AgentMode::Chat => " Message ".to_owned(),
+        };
+        if !app.mouse_capture {
+            title.push_str("[mouse off] ");
+        }
+        Line::from(title)
     };
-    if !app.mouse_capture {
-        input_title.push_str("[mouse off] ");
-    }
     frame.render_widget(
         Block::new().borders(Borders::TOP).title(input_title),
         areas[2],
@@ -153,7 +175,7 @@ pub fn draw(frame: &mut Frame<'_>, app: &mut App) {
 
     let completions = app.completions();
     if !completions.is_empty() && app.approval.is_none() {
-        draw_completions(frame, areas[1], &completions);
+        draw_completions(frame, areas[1], &completions, app.completion_index);
     }
 
     if let Some(prompt) = app.approval.as_ref() {
@@ -244,10 +266,16 @@ fn format_compact_tokens(tokens: usize) -> String {
     }
 }
 
-fn draw_completions(frame: &mut Frame<'_>, transcript_area: Rect, items: &[CompletionItem]) {
+fn draw_completions(
+    frame: &mut Frame<'_>,
+    transcript_area: Rect,
+    items: &[CompletionItem],
+    selected: usize,
+) {
     if transcript_area.height < 4 || transcript_area.width < 24 {
         return;
     }
+    let selected = selected.min(items.len().saturating_sub(1));
     let height = u16::try_from(items.len() + 2)
         .unwrap_or(8)
         .min(transcript_area.height);
@@ -262,12 +290,15 @@ fn draw_completions(frame: &mut Frame<'_>, transcript_area: Rect, items: &[Compl
         .iter()
         .enumerate()
         .map(|(idx, item)| {
-            let marker = if idx == 0 { "› " } else { "  " };
+            let is_selected = idx == selected;
+            let marker = if is_selected { "› " } else { "  " };
+            let name_style = if is_selected {
+                Style::default().fg(ACCENT).add_modifier(Modifier::BOLD)
+            } else {
+                Style::default().fg(Color::Reset)
+            };
             Line::from(vec![
-                Span::styled(
-                    format!("{marker}{:<16}", item.insertion),
-                    Style::default().fg(ACCENT).add_modifier(Modifier::BOLD),
-                ),
+                Span::styled(format!("{marker}{:<16}", item.insertion), name_style),
                 Span::styled(item.description.clone(), Style::default().fg(MUTED)),
             ])
         })
@@ -278,7 +309,7 @@ fn draw_completions(frame: &mut Frame<'_>, transcript_area: Rect, items: &[Compl
             Block::default()
                 .borders(Borders::ALL)
                 .border_style(Style::default().fg(MUTED))
-                .title(" Tab to complete "),
+                .title(" ↑↓ select · Tab complete "),
         ),
         popup,
     );
@@ -301,7 +332,7 @@ fn draw_approval_modal(frame: &mut Frame<'_>, area: Rect, prompt: &ApprovalPromp
     )));
     body.push(Line::from(vec![
         Span::styled("Target:  ", Style::default().fg(MUTED)),
-        Span::styled(prompt.summary.clone(), Style::default().fg(Color::White)),
+        Span::styled(prompt.summary.clone(), Style::default().fg(Color::Reset)),
     ]));
     body.push(Line::from(vec![
         Span::styled("Session: ", Style::default().fg(MUTED)),
@@ -366,13 +397,120 @@ fn draw_approval_modal(frame: &mut Frame<'_>, area: Rect, prompt: &ApprovalPromp
     );
 }
 
-fn entry_lines(entry: &Entry, opts: RenderOptions, is_last: bool) -> Vec<Line<'static>> {
-    if entry.kind == EntryKind::Thinking && opts.thinking_collapsed {
-        let est_tokens = ((entry.text.chars().count() as f64) / 3.5).ceil() as usize;
-        let label = if opts.active && is_last {
-            format!("  ▸ Thinking… (~{est_tokens} tok)  [Ctrl+T to expand]")
+fn entry_lines(
+    entry: &Entry,
+    opts: RenderOptions,
+    prev_kind: Option<EntryKind>,
+    is_last: bool,
+    width: u16,
+) -> Vec<Line<'static>> {
+    match entry.kind {
+        EntryKind::User => render_user_entry(&entry.text, prev_kind, width),
+        EntryKind::Thinking => render_thinking_entry(&entry.text, opts, is_last),
+        EntryKind::Tool => render_tool_entry(entry, opts, prev_kind),
+        EntryKind::ToolResult => render_tool_result_entry(&entry.text, opts),
+        EntryKind::Stdout | EntryKind::Stderr => {
+            render_stream_entry(entry.kind, &entry.text, opts, is_last)
+        }
+        EntryKind::Diff => diff_lines(&entry.text)
+            .into_iter()
+            .map(|mut line| {
+                let mut spans = Vec::with_capacity(line.spans.len() + 1);
+                spans.push(Span::styled("  │ ", Style::default().fg(MUTED)));
+                spans.append(&mut line.spans);
+                Line::from(spans)
+            })
+            .collect(),
+        EntryKind::Assistant => render_assistant_entry(&entry.text, prev_kind),
+        EntryKind::TurnFooter => vec![Line::from(Span::styled(
+            format!("  ✓ {}", entry.text),
+            Style::default().fg(MUTED).add_modifier(Modifier::ITALIC),
+        ))],
+        EntryKind::Status => render_prefixed_lines("• ", ACCENT, "  ", Color::Gray, &entry.text),
+        EntryKind::Error => {
+            let indented = matches!(
+                prev_kind,
+                Some(
+                    EntryKind::Tool
+                        | EntryKind::Stdout
+                        | EntryKind::Stderr
+                        | EntryKind::Diff
+                        | EntryKind::ToolResult
+                )
+            );
+            let (first, cont) = if indented {
+                ("  ✗ ", "    ")
+            } else {
+                ("✖ ", "  ")
+            };
+            render_prefixed_lines(first, Color::Red, cont, Color::Red, &entry.text)
+        }
+    }
+}
+
+fn render_user_entry(text: &str, prev_kind: Option<EntryKind>, width: u16) -> Vec<Line<'static>> {
+    let mut lines = Vec::new();
+    if prev_kind.is_some() {
+        lines.push(Line::raw(""));
+        lines.push(Line::from(Span::styled(
+            "─".repeat(usize::from(width.max(1))),
+            Style::default().fg(MUTED),
+        )));
+    }
+    let raw_lines: Vec<&str> = if text.is_empty() {
+        vec![""]
+    } else {
+        text.lines().collect()
+    };
+    for (idx, line) in raw_lines.into_iter().enumerate() {
+        if idx == 0 {
+            lines.push(Line::from(vec![
+                Span::styled(
+                    "┃ ",
+                    Style::default().fg(ACCENT).add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(
+                    "YOU",
+                    Style::default()
+                        .fg(Color::Black)
+                        .bg(ACCENT)
+                        .add_modifier(Modifier::BOLD),
+                ),
+                Span::raw(" "),
+                Span::styled(
+                    line.to_owned(),
+                    Style::default()
+                        .fg(Color::Reset)
+                        .add_modifier(Modifier::BOLD),
+                ),
+            ]));
         } else {
-            format!("  ▸ Thought (~{est_tokens} tok)  [Ctrl+T to expand]")
+            lines.push(Line::from(vec![
+                Span::styled(
+                    "┃ ",
+                    Style::default().fg(ACCENT).add_modifier(Modifier::BOLD),
+                ),
+                Span::raw("    "),
+                Span::styled(
+                    line.to_owned(),
+                    Style::default()
+                        .fg(Color::Reset)
+                        .add_modifier(Modifier::BOLD),
+                ),
+            ]));
+        }
+    }
+    lines
+}
+
+fn render_thinking_entry(text: &str, opts: RenderOptions, is_last: bool) -> Vec<Line<'static>> {
+    if opts.thinking_collapsed {
+        let est_tokens = ((text.chars().count() as f64) / 3.5).ceil() as usize;
+        let label = if opts.active && is_last {
+            let spinner = spinner_glyph(opts.spinner_frame);
+            format!("  {spinner} Thinking… (~{est_tokens} tok)  [Ctrl+T]")
+        } else {
+            format!("  ▸ Thought (~{est_tokens} tok)  [Ctrl+T]")
         };
         return vec![Line::from(Span::styled(
             label,
@@ -380,72 +518,285 @@ fn entry_lines(entry: &Entry, opts: RenderOptions, is_last: bool) -> Vec<Line<'s
         ))];
     }
 
-    if matches!(entry.kind, EntryKind::Stdout | EntryKind::Stderr) && opts.tools_collapsed {
-        let count = entry.text.lines().count().max(1);
-        let stream = if entry.kind == EntryKind::Stderr {
-            "stderr"
-        } else {
-            "stdout"
-        };
+    let mut lines = vec![Line::from(Span::styled(
+        "  ▾ Thinking",
+        Style::default().fg(MUTED).add_modifier(Modifier::ITALIC),
+    ))];
+    for line in text.lines() {
+        lines.push(Line::from(vec![
+            Span::styled("  │ ", Style::default().fg(MUTED)),
+            Span::styled(
+                line.to_owned(),
+                Style::default().fg(MUTED).add_modifier(Modifier::ITALIC),
+            ),
+        ]));
+    }
+    lines
+}
+
+fn render_tool_entry(
+    entry: &Entry,
+    opts: RenderOptions,
+    prev_kind: Option<EntryKind>,
+) -> Vec<Line<'static>> {
+    let mut lines = Vec::new();
+    if matches!(
+        prev_kind,
+        Some(EntryKind::User | EntryKind::Assistant | EntryKind::TurnFooter)
+    ) {
+        lines.push(Line::raw(""));
+    }
+    let (icon, icon_color) = match entry.tool_state {
+        Some(ToolState::Running) => (spinner_glyph(opts.spinner_frame), Color::Yellow),
+        Some(ToolState::Succeeded) => ("✓", Color::Green),
+        Some(ToolState::Failed) => ("✗", Color::Red),
+        None => ("●", Color::Yellow),
+    };
+    let (verb, target) = format_tool_call(&entry.text);
+    let mut spans = vec![
+        Span::raw("  "),
+        Span::styled(
+            format!("{icon} "),
+            Style::default().fg(icon_color).add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(
+            verb,
+            Style::default()
+                .fg(Color::Yellow)
+                .add_modifier(Modifier::BOLD),
+        ),
+    ];
+    if !target.is_empty() {
+        spans.push(Span::raw(" "));
+        spans.push(Span::styled(target, Style::default().fg(Color::Reset)));
+    }
+    if let Some(ms) = entry.duration_ms.filter(|&ms| ms >= 100) {
+        spans.push(Span::styled(
+            format!(" ({:.1}s)", ms as f64 / 1000.0),
+            Style::default().fg(MUTED),
+        ));
+    }
+    lines.push(Line::from(spans));
+    lines
+}
+
+fn format_tool_call(summary: &str) -> (String, String) {
+    if let Some(rest) = summary.strip_prefix("str_replace_editor: ") {
+        if let Some(path) = rest.strip_prefix("view ") {
+            return ("Read".to_owned(), path.to_owned());
+        }
+        if let Some(path) = rest.strip_prefix("str_replace ") {
+            return ("Edit".to_owned(), path.to_owned());
+        }
+        if let Some(path) = rest.strip_prefix("create ") {
+            return ("Create".to_owned(), path.to_owned());
+        }
+        if let Some(path) = rest.strip_prefix("insert ") {
+            return ("Insert".to_owned(), path.to_owned());
+        }
+    }
+    if let Some(cmd) = summary
+        .strip_prefix("bash: ")
+        .or_else(|| summary.strip_prefix("pwsh: "))
+    {
+        return ("Run".to_owned(), cmd.to_owned());
+    }
+    if let Some(json_str) = summary.strip_prefix("glob ") {
+        if let Ok(val) = serde_json::from_str::<serde_json::Value>(json_str) {
+            if let Some(pattern) = val.get("pattern").and_then(|v| v.as_str()) {
+                return ("Glob".to_owned(), pattern.to_owned());
+            }
+        }
+    }
+    if let Some(json_str) = summary.strip_prefix("grep ") {
+        if let Ok(val) = serde_json::from_str::<serde_json::Value>(json_str) {
+            if let Some(pattern) = val.get("pattern").and_then(|v| v.as_str()) {
+                let target = match val.get("path").and_then(|v| v.as_str()) {
+                    Some(path) if !path.is_empty() => format!("{pattern} in {path}"),
+                    _ => pattern.to_owned(),
+                };
+                return ("Grep".to_owned(), target);
+            }
+        }
+    }
+    if let Some((name, rest)) = summary.split_once(": ") {
+        return (name.to_owned(), rest.to_owned());
+    }
+    (summary.to_owned(), String::new())
+}
+
+fn render_tool_result_entry(text: &str, opts: RenderOptions) -> Vec<Line<'static>> {
+    let raw_lines: Vec<&str> = text.lines().collect();
+    if raw_lines.is_empty() {
         return vec![Line::from(Span::styled(
-            format!("  │ ({count} {stream} lines collapsed · Ctrl+O to expand)"),
+            "  └ (empty)",
             Style::default().fg(MUTED),
         ))];
     }
-
-    let (marker, marker_color, cont_prefix) = match entry.kind {
-        EntryKind::User => ("› ", ACCENT, "  "),
-        EntryKind::Assistant => ("◆ ", Color::Green, ""),
-        EntryKind::Thinking => ("  ▾ ", MUTED, "  │ "),
-        EntryKind::Tool => ("⚙ ", Color::Yellow, "  "),
-        EntryKind::Diff => ("± ", ACCENT, "  "),
-        EntryKind::Stdout => ("  ", Color::Gray, "  "),
-        EntryKind::Stderr => ("! ", Color::Yellow, "  "),
-        EntryKind::Status => ("• ", ACCENT, "  "),
-        EntryKind::Error => ("✖ ", Color::Red, "  "),
-    };
-
-    let content_lines: Vec<Line<'static>> = match entry.kind {
-        EntryKind::Assistant => markdown_lines(&entry.text),
-        EntryKind::Diff => diff_lines(&entry.text),
-        _ => {
-            let text_color = match entry.kind {
-                EntryKind::Error => Color::Red,
-                EntryKind::Thinking => MUTED,
-                EntryKind::Status => Color::Gray,
-                EntryKind::Stderr => Color::Yellow,
-                _ => Color::White,
-            };
-            entry
-                .text
-                .lines()
-                .map(|line| {
-                    Line::from(Span::styled(
-                        line.to_owned(),
-                        Style::default().fg(text_color),
-                    ))
-                })
-                .collect()
+    if opts.tools_collapsed {
+        if raw_lines.len() == 1 {
+            return vec![Line::from(vec![
+                Span::styled("  └ ", Style::default().fg(MUTED)),
+                Span::styled(raw_lines[0].to_owned(), Style::default().fg(MUTED)),
+            ])];
         }
-    };
-
-    let mut lines: Vec<Line<'static>> = content_lines
+        let summary = if is_numbered_view_line(raw_lines[0]) {
+            format!("{} lines read", raw_lines.len())
+        } else {
+            let first = clip_chars(raw_lines[0].trim(), 60);
+            format!("{first} (+{} lines)", raw_lines.len() - 1)
+        };
+        return vec![Line::from(Span::styled(
+            format!("  └ {summary} · Ctrl+O to expand"),
+            Style::default().fg(MUTED),
+        ))];
+    }
+    let last = raw_lines.len() - 1;
+    raw_lines
         .into_iter()
         .enumerate()
-        .map(|(index, mut line)| {
-            let prefix = if index == 0 { marker } else { cont_prefix };
-            if prefix.is_empty() {
-                return line;
+        .map(|(idx, line)| {
+            let rail = if idx == last { "  └ " } else { "  │ " };
+            Line::from(vec![
+                Span::styled(rail, Style::default().fg(MUTED)),
+                Span::styled(line.to_owned(), Style::default().fg(Color::Gray)),
+            ])
+        })
+        .collect()
+}
+
+fn is_numbered_view_line(line: &str) -> bool {
+    let Some((num, _)) = line.split_once(": ") else {
+        return false;
+    };
+    !num.is_empty() && num.chars().all(|c| c.is_ascii_digit())
+}
+
+fn clip_chars(text: &str, max_chars: usize) -> String {
+    let mut chars = text.chars();
+    let head: String = chars.by_ref().take(max_chars).collect();
+    if chars.next().is_some() {
+        format!("{head}…")
+    } else {
+        head
+    }
+}
+
+fn render_stream_entry(
+    kind: EntryKind,
+    text: &str,
+    opts: RenderOptions,
+    is_last: bool,
+) -> Vec<Line<'static>> {
+    let text_color = if kind == EntryKind::Stderr {
+        Color::Yellow
+    } else {
+        Color::Gray
+    };
+    let raw_lines: Vec<&str> = text.lines().collect();
+    if raw_lines.is_empty() {
+        return vec![Line::raw("")];
+    }
+    if opts.tools_collapsed {
+        if opts.active && is_last {
+            let mut out = Vec::new();
+            let hidden = raw_lines.len().saturating_sub(6);
+            if hidden > 0 {
+                out.push(Line::from(Span::styled(
+                    format!("  │ … (+{hidden} earlier lines)"),
+                    Style::default().fg(MUTED),
+                )));
             }
-            let mut spans = Vec::with_capacity(line.spans.len() + 1);
-            spans.push(Span::styled(
-                prefix.to_owned(),
+            for line in raw_lines.into_iter().skip(hidden) {
+                out.push(Line::from(vec![
+                    Span::styled("  │ ", Style::default().fg(MUTED)),
+                    Span::styled(line.to_owned(), Style::default().fg(text_color)),
+                ]));
+            }
+            return out;
+        }
+        if raw_lines.len() > 3 {
+            let stream = if kind == EntryKind::Stderr {
+                "stderr"
+            } else {
+                "stdout"
+            };
+            return vec![Line::from(Span::styled(
+                format!(
+                    "  │ ({} {stream} lines · Ctrl+O to expand)",
+                    raw_lines.len()
+                ),
+                Style::default().fg(MUTED),
+            ))];
+        }
+    }
+    raw_lines
+        .into_iter()
+        .map(|line| {
+            Line::from(vec![
+                Span::styled("  │ ", Style::default().fg(MUTED)),
+                Span::styled(line.to_owned(), Style::default().fg(text_color)),
+            ])
+        })
+        .collect()
+}
+
+fn render_assistant_entry(text: &str, prev_kind: Option<EntryKind>) -> Vec<Line<'static>> {
+    let mut lines = Vec::new();
+    let continuing = prev_kind == Some(EntryKind::Assistant);
+    if prev_kind.is_some() && !continuing {
+        lines.push(Line::raw(""));
+    }
+    if !continuing {
+        lines.push(Line::from(vec![
+            Span::styled(
+                "◆ ",
                 Style::default()
-                    .fg(marker_color)
+                    .fg(Color::Green)
                     .add_modifier(Modifier::BOLD),
-            ));
-            spans.append(&mut line.spans);
-            Line::from(spans)
+            ),
+            Span::styled(
+                "Cypher",
+                Style::default()
+                    .fg(Color::Green)
+                    .add_modifier(Modifier::BOLD),
+            ),
+        ]));
+    }
+    for mut line in markdown_lines(text) {
+        let mut spans = Vec::with_capacity(line.spans.len() + 1);
+        spans.push(Span::raw("  "));
+        spans.append(&mut line.spans);
+        lines.push(Line::from(spans));
+    }
+    lines
+}
+
+fn render_prefixed_lines(
+    first_prefix: &str,
+    prefix_color: Color,
+    cont_prefix: &str,
+    text_color: Color,
+    text: &str,
+) -> Vec<Line<'static>> {
+    let mut lines: Vec<Line<'static>> = text
+        .lines()
+        .enumerate()
+        .map(|(index, line)| {
+            let prefix = if index == 0 {
+                first_prefix
+            } else {
+                cont_prefix
+            };
+            Line::from(vec![
+                Span::styled(
+                    prefix.to_owned(),
+                    Style::default()
+                        .fg(prefix_color)
+                        .add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(line.to_owned(), Style::default().fg(text_color)),
+            ])
         })
         .collect();
     if lines.is_empty() {
@@ -530,7 +881,7 @@ fn markdown_lines(markdown: &str) -> Vec<Line<'static>> {
     let parser = Parser::new_ext(markdown, options);
     let mut lines: Vec<Line<'static>> = Vec::new();
     let mut current: Vec<Span<'static>> = Vec::new();
-    let mut style_stack: Vec<Style> = vec![Style::default().fg(Color::White)];
+    let mut style_stack: Vec<Style> = vec![Style::default().fg(Color::Reset)];
     let mut in_code_block = false;
     let mut in_table = false;
     let mut in_table_head = false;
@@ -551,11 +902,22 @@ fn markdown_lines(markdown: &str) -> Vec<Line<'static>> {
                     if !current.is_empty() {
                         flush(&mut lines, &mut current);
                     }
+                    if !lines.is_empty() {
+                        lines.push(Line::raw(""));
+                    }
                     let color = match level {
                         HeadingLevel::H1 | HeadingLevel::H2 => ACCENT,
                         _ => Color::Yellow,
                     };
                     style_stack.push(Style::default().fg(color).add_modifier(Modifier::BOLD));
+                }
+                Tag::Paragraph => {
+                    if !current.is_empty() {
+                        flush(&mut lines, &mut current);
+                    }
+                    if list_depth == 0 && !lines.is_empty() {
+                        lines.push(Line::raw(""));
+                    }
                 }
                 Tag::Strong => {
                     style_stack.push(base_style.add_modifier(Modifier::BOLD));
@@ -584,9 +946,9 @@ fn markdown_lines(markdown: &str) -> Vec<Line<'static>> {
                     in_code_block = true;
                     let lang = match kind {
                         pulldown_cmark::CodeBlockKind::Fenced(lang) if !lang.is_empty() => {
-                            format!("── {lang} ──")
+                            format!("┌─ {lang} ──")
                         }
-                        _ => "────".to_owned(),
+                        _ => "┌────".to_owned(),
                     };
                     lines.push(Line::from(Span::styled(lang, Style::default().fg(MUTED))));
                     style_stack.push(Style::default().fg(Color::Gray));
@@ -627,10 +989,7 @@ fn markdown_lines(markdown: &str) -> Vec<Line<'static>> {
                         }
                         _ => format!("{indent}• "),
                     };
-                    current.push(Span::styled(marker, Style::default().fg(ACCENT)));
-                }
-                Tag::Paragraph if !current.is_empty() => {
-                    flush(&mut lines, &mut current);
+                    current.push(Span::styled(marker, Style::default().fg(Color::Green)));
                 }
                 _ => {}
             },
@@ -656,6 +1015,10 @@ fn markdown_lines(markdown: &str) -> Vec<Line<'static>> {
                     if !current.is_empty() {
                         flush(&mut lines, &mut current);
                     }
+                    lines.push(Line::from(Span::styled(
+                        "└──────",
+                        Style::default().fg(MUTED),
+                    )));
                     in_code_block = false;
                 }
                 TagEnd::Table => {
@@ -677,7 +1040,7 @@ fn markdown_lines(markdown: &str) -> Vec<Line<'static>> {
                 TagEnd::TableRow => {
                     lines.push(Line::from(Span::styled(
                         table_row.join(" │ "),
-                        Style::default().fg(Color::White),
+                        Style::default().fg(Color::Reset),
                     )));
                     table_row.clear();
                 }
@@ -711,7 +1074,7 @@ fn markdown_lines(markdown: &str) -> Vec<Line<'static>> {
                             flush(&mut lines, &mut current);
                         }
                         if !part.is_empty() {
-                            current.push(Span::raw("  "));
+                            current.push(Span::styled("│ ", Style::default().fg(MUTED)));
                             current.extend(highlight_code_line(part));
                         }
                     }
@@ -764,7 +1127,7 @@ fn markdown_lines(markdown: &str) -> Vec<Line<'static>> {
         for line in markdown.lines() {
             lines.push(Line::styled(
                 line.to_owned(),
-                Style::default().fg(Color::White),
+                Style::default().fg(Color::Reset),
             ));
         }
     }
@@ -786,7 +1149,7 @@ fn highlight_code_line(line: &str) -> Vec<Span<'static>> {
         if !plain.is_empty() {
             spans.push(Span::styled(
                 std::mem::take(plain),
-                Style::default().fg(Color::White),
+                Style::default().fg(Color::Reset),
             ));
         }
     };
@@ -906,17 +1269,26 @@ fn is_code_keyword(word: &str) -> bool {
     )
 }
 
-fn wrapped_height(entry: &mut Entry, width: u16, opts: RenderOptions) -> usize {
-    match entry.height {
-        Some((cached, rows)) if cached == width => rows,
-        _ => {
-            let rows = Paragraph::new(entry_lines(entry, opts, false))
-                .wrap(Wrap { trim: false })
-                .line_count(width);
-            entry.height = Some((width, rows));
-            rows
+fn wrapped_height(
+    entry: &mut Entry,
+    width: u16,
+    opts: RenderOptions,
+    prev_kind: Option<EntryKind>,
+    is_last: bool,
+) -> usize {
+    let dynamic = is_last && opts.active;
+    if !dynamic {
+        if let Some((cached_w, cached_prev, rows)) = entry.height {
+            if cached_w == width && cached_prev == prev_kind {
+                return rows;
+            }
         }
     }
+    let rows = Paragraph::new(entry_lines(entry, opts, prev_kind, is_last, width))
+        .wrap(Wrap { trim: false })
+        .line_count(width);
+    entry.height = Some((width, prev_kind, rows));
+    rows
 }
 
 #[cfg(test)]
@@ -992,8 +1364,12 @@ mod tests {
         app.apply(AgentEvent::AssistantDelta("\nsecond\nthird".into()));
         terminal.draw(|frame| draw(frame, &mut app)).unwrap();
         let content = screen(&terminal);
-        assert!(content.contains("line 97 ") && content.contains("third"));
-        assert!(!content.contains("line 96 "));
+        assert!(
+            content.contains("line 99 ")
+                && content.contains("◆ Cypher")
+                && content.contains("third")
+        );
+        assert!(!content.contains("line 98 "));
     }
 
     #[test]
@@ -1066,7 +1442,61 @@ mod tests {
         let mut wide_term = Terminal::new(TestBackend::new(140, 12)).unwrap();
         wide_term.draw(|frame| draw(frame, &mut wide)).unwrap();
         let buf = wide_term.backend().buffer();
-        let row2: String = (0..12).map(|x| buf[(x, 2)].symbol().to_owned()).collect();
-        assert!(row2.starts_with("› hello left"), "row2 was {row2:?}");
+        let row2: String = (0..18).map(|x| buf[(x, 2)].symbol().to_owned()).collect();
+        assert!(row2.starts_with("┃ YOU hello left"), "row2 was {row2:?}");
+    }
+
+    #[test]
+    fn renders_agent_hierarchy_tool_folding_and_active_spinner() {
+        use crate::llm::ToolCall;
+        use crate::tools::ToolResult;
+
+        let mut app = App::new("local".into(), "bash".into());
+        app.begin_turn("fix add".into());
+        app.apply(AgentEvent::ReasoningDelta("checking lib".into()));
+        app.apply(AgentEvent::ToolStarted(ToolCall::new(
+            "t1".into(),
+            "str_replace_editor".into(),
+            r#"{"command":"view","path":"src/lib.rs"}"#.into(),
+        )));
+
+        let mut terminal = Terminal::new(TestBackend::new(90, 24)).unwrap();
+        terminal.draw(|frame| draw(frame, &mut app)).unwrap();
+        let active_screen = screen(&terminal);
+        assert!(
+            active_screen.contains("Running str_replace_editor: view src/lib.rs"),
+            "{active_screen}"
+        );
+
+        app.apply(AgentEvent::ToolFinished(ToolResult {
+            call_id: "t1".into(),
+            content: "1: fn add() {}\n2: // line two\n".into(),
+            is_error: false,
+            diff: Some("--- a/src/lib.rs\n+++ b/src/lib.rs\n@@ -1,1 +1,1 @@\n-a\n+b\n".into()),
+        }));
+        app.apply(AgentEvent::AssistantDelta(
+            "Fixed it.\n\n```rust\nfn add() {}\n```\n".into(),
+        ));
+        app.apply(AgentEvent::Completed);
+
+        // Collapsed by default: multi-line ToolResult folds, while diff and Cypher header show.
+        terminal.draw(|frame| draw(frame, &mut app)).unwrap();
+        let settled = screen(&terminal);
+        assert!(settled.contains("YOU fix add"), "{settled}");
+        assert!(settled.contains("✓ Read src/lib.rs"), "{settled}");
+        assert!(
+            settled.contains("2 lines read · Ctrl+O to expand"),
+            "{settled}"
+        );
+        assert!(settled.contains("◆ Cypher"), "{settled}");
+        assert!(settled.contains("└──────"), "{settled}");
+        assert!(settled.contains("✓ Turn complete"), "{settled}");
+
+        // Expanding tools reveals the full numbered file lines.
+        app.toggle_tools_collapsed();
+        terminal.draw(|frame| draw(frame, &mut app)).unwrap();
+        let expanded = screen(&terminal);
+        assert!(expanded.contains("1: fn add() {}"), "{expanded}");
+        assert!(expanded.contains("2: // line two"), "{expanded}");
     }
 }

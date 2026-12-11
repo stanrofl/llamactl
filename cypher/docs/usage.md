@@ -8,10 +8,10 @@
 | --- | --- |
 | `Enter` | Submit prompt or slash command |
 | `Shift+Enter` / `Alt+Enter` | Insert newline in prompt |
-| `Tab` | Accept top `/command` or `@file` completion |
-| `Up` / `Down` | Navigate input history (at top/bottom of input) |
+| `Tab` | Accept selected `/command` or `@file` completion |
+| `Up` / `Down` | Select completion item (when popup open) or navigate input history |
 | `Ctrl+T` | Toggle collapsed thinking blocks |
-| `Ctrl+O` | Toggle collapsed tool stdout/stderr output |
+| `Ctrl+O` | Toggle compact/expanded tool output and results |
 | `Ctrl+U` | Clear the input box |
 | `PgUp` / `PgDn` / Mouse Wheel | Scroll transcript |
 | `End` | Jump back to bottom and resume auto-follow |

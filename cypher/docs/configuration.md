@@ -20,7 +20,7 @@ If `--config <PATH>` is not passed, `cypher` checks:
    - **macOS / Linux:** `$XDG_CONFIG_HOME/cypher/cypher.toml` or `~/.config/cypher/cypher.toml`
    - **Windows:** `%APPDATA%\cypher\cypher.toml`
 
-`cypher` never loads `./cypher.toml` from the current workspace implicitly. In `agent` mode, it automatically injects an `<environment_context>` block and discovers `AGENTS.override.md` / `AGENTS.md` instruction files (from `$XDG_CONFIG_HOME/cypher/AGENTS.md` or `~/.config/cypher/AGENTS.md` and along the path from the Git root down to `--root`, capped at 32 KiB).
+`cypher` never loads `./cypher.toml` from the current workspace implicitly. In `agent` mode, it automatically injects an `<environment_context>` block and discovers `AGENTS.override.md` / `AGENTS.md` instruction files (from `$XDG_CONFIG_HOME/cypher/AGENTS.md` or `~/.config/cypher/AGENTS.md` on macOS/Linux, or `%APPDATA%\cypher\AGENTS.md` on Windows, and along the path from the Git root down to `--root`, capped at 32 KiB).
 
 ## Example `cypher.toml`
 
@@ -108,4 +108,4 @@ Use `--` before a task that begins with `-`. In headless mode, `--confirm` requi
 
 ---
 
-See also: [Cypher README](../README.md) · [Building & Compiling](./building.md) · [TUI, Tools & Sessions](./tui-and-tools.md)
+See also: [Cypher README](../README.md) · [Building & Compiling](./build.md) · [Usage](./usage.md)

@@ -4,7 +4,7 @@ A CLI tool for installing, updating, and running [llama.cpp](https://github.com/
 
 ## Quickstart
 
-Requires Go 1.21+, Rust (stable, `edition = "2021"`), Git, CMake, a C/C++ toolchain, Metal or CUDA, and OpenSSL 3.0+ (see [Build & Install](./docs/build-and-install.md#prerequisites) for full platform and Splash requirements).
+Requires Go 1.21+, Rust (stable, `edition = "2021"`), Git, CMake, a C/C++ toolchain, Metal or CUDA, and OpenSSL 3.0+ (see [Build & Install](./docs/build.md#prerequisites) for full platform and Splash requirements).
 
 1. **Build `llamactl` and `cypher`:**
 
@@ -39,6 +39,6 @@ Requires Go 1.21+, Rust (stable, `edition = "2021"`), Git, CMake, a C/C++ toolch
 
 ## Documentation
 
-- [Build & Install](./docs/build-and-install.md) — Prerequisites, build scripts, and `llamactl install` / `update` workflows
+- [Build & Install](./docs/build.md) — Prerequisites, build scripts, and `llamactl install` / `update` workflows
 - [Usage & Options](./docs/usage.md) — CLI synopsis, preset profiles, options, examples, and multi-instance management
 - [Cypher](./cypher/README.md) — Standalone OpenAI-compatible terminal coding agent included in this repository

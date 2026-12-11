@@ -81,4 +81,4 @@ In `agent` mode (the default), `cypher` injects `<environment_context>` plus any
 
 ---
 
-See also: [Cypher README](../README.md) · [Building & Compiling](./building.md) · [Configuration & CLI](./configuration.md)
+See also: [Cypher README](../README.md) · [Building & Compiling](./build.md) · [Configuration & CLI](./configuration.md)

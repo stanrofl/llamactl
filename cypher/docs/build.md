@@ -30,7 +30,7 @@ Or install `cypher` directly into your Cargo bin directory (`~/.cargo/bin`):
 cargo install --path .
 ```
 
-To build both `llamactl` and release `cypher` together from the repository root, see the root [Build & Install](../../docs/build-and-install.md) guide.
+To build both `llamactl` and release `cypher` together from the repository root, see the root [Build & Install](../../docs/build.md) guide.
 
 ## Running Checks & Tests
 
@@ -42,7 +42,7 @@ cargo test
 
 ## Cross-Compilation Aliases
 
-[`.cargo/config.toml`](../.cargo/config.toml) defines release build aliases matching the CI release workflow:
+[`.cargo/config.toml`](../.cargo/config.toml) defines cross-compilation release build aliases:
 
 | Alias | Target | Tooling |
 | --- | --- | --- |
@@ -53,4 +53,4 @@ cargo test
 
 ---
 
-See also: [Cypher README](../README.md) · [Configuration & CLI](./configuration.md) · [TUI, Tools & Sessions](./tui-and-tools.md)
+See also: [Cypher README](../README.md) · [Configuration & CLI](./configuration.md) · [Usage](./usage.md)

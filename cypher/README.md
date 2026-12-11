@@ -1,10 +1,10 @@
 # Cypher
 
-`cypher` is a terminal-based coding agent written in Rust. It connects to any OpenAI-compatible Chat Completions streaming API (such as `llama-server`, `splash`, or hosted endpoints), runs an interactive Ratatui TUI or headless CLI mode, and equips the model with a workspace-confined file editor and a persistent, OS-sandboxed shell.
+`cypher` is a terminal-based coding agent written in Rust. It connects to any OpenAI-compatible Chat Completions streaming API (such as `llama-server`, `splash`, or hosted endpoints), runs an interactive Ratatui TUI or headless CLI mode, and equips the model with a workspace-confined file editor, file search tools (`glob`/`grep`), and a persistent, OS-sandboxed shell.
 
 ## Quickstart
 
-Requires stable Rust (`edition = "2021"`), `bash` (Unix) or PowerShell 7 `pwsh` (Windows), an OpenAI-compatible `/v1/chat/completions` streaming endpoint, and a model specified via `--model`, `CYPHER_MODEL`, or `cypher.toml` (see [Building & Compiling](./docs/building.md) and [Configuration & CLI](./docs/configuration.md)).
+Requires stable Rust (`edition = "2021"`), `bash` (Unix) or PowerShell 7 `pwsh` (Windows), an OpenAI-compatible `/v1/chat/completions` streaming endpoint, and a model specified via `--model`, `CYPHER_MODEL`, or `cypher.toml` (see [Building & Compiling](./docs/build.md) and [Configuration & CLI](./docs/configuration.md)).
 
 1. **Build or install `cypher`:**
 
@@ -28,6 +28,6 @@ Requires stable Rust (`edition = "2021"`), `bash` (Unix) or PowerShell 7 `pwsh` 
 
 ## Documentation
 
-- [Building & Compiling](./docs/building.md) — Requirements, Cargo builds, test/lint checks, and cross-compilation aliases
+- [Building & Compiling](./docs/build.md) — Requirements, Cargo builds, test/lint checks, and cross-compilation aliases
 - [Configuration & CLI](./docs/configuration.md) — Precedence order, `cypher.toml`, `CYPHER_*` environment variables, and CLI options
-- [TUI, Tools & Sessions](./docs/tui-and-tools.md) — Keybindings, slash commands, approval prompts, built-in tools, OS sandboxing, and session persistence/compaction
+- [Usage](./docs/usage.md) — Keybindings, slash commands, approval prompts, built-in tools, OS sandboxing, and session persistence/compaction

@@ -246,6 +246,7 @@ where
     let mut pending_submit = false;
     terminal.draw(|frame| ui::draw(frame, &mut app))?;
     let mut dirty = false;
+    let mut spinner_ticks: u8 = 0;
 
     let outcome = loop {
         tokio::select! {
@@ -336,6 +337,16 @@ where
                             dirty = true;
                         }
                     }
+                }
+                if app.active {
+                    spinner_ticks = spinner_ticks.wrapping_add(1);
+                    if spinner_ticks >= 4 {
+                        spinner_ticks = 0;
+                        app.advance_spinner();
+                        dirty = true;
+                    }
+                } else {
+                    spinner_ticks = 0;
                 }
                 if dirty {
                     if let Err(error) = terminal.draw(|frame| ui::draw(frame, &mut app)) {

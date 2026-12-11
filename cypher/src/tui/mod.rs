@@ -5,6 +5,8 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::io::{self, Stdout, Write};
 use std::path::{Path, PathBuf};
+#[cfg(not(windows))]
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -15,7 +17,13 @@ use crossterm::event::{
     DisableMouseCapture, EnableMouseCapture, Event, EventStream, KeyCode, KeyEvent, KeyEventKind,
     KeyModifiers, MouseEventKind,
 };
+#[cfg(not(windows))]
+use crossterm::event::{
+    KeyboardEnhancementFlags, PopKeyboardEnhancementFlags, PushKeyboardEnhancementFlags,
+};
 use crossterm::execute;
+#[cfg(not(windows))]
+use crossterm::terminal::supports_keyboard_enhancement;
 use crossterm::terminal::{
     disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen,
 };
@@ -42,6 +50,11 @@ use crate::workspace::Workspace;
 // Keys arriving this soon after Enter are a paste, so Enter becomes a newline.
 const PASTE_WINDOW: Duration = Duration::from_millis(15);
 
+#[cfg(not(windows))]
+static KEYBOARD_ENHANCED: AtomicBool = AtomicBool::new(false);
+#[cfg(not(windows))]
+static MODIFY_OTHER_KEYS: AtomicBool = AtomicBool::new(false);
+
 struct TerminalGuard(Terminal<CrosstermBackend<Stdout>>);
 
 impl TerminalGuard {
@@ -54,6 +67,8 @@ impl TerminalGuard {
         // Windows consoles deliver pastes as key events instead.
         #[cfg(not(windows))]
         let _ = execute!(io::stdout(), crossterm::event::EnableBracketedPaste);
+        #[cfg(not(windows))]
+        enable_keyboard_disambiguation();
         match Terminal::new(CrosstermBackend::new(io::stdout())) {
             Ok(terminal) => Ok(Self(terminal)),
             Err(error) => {
@@ -64,6 +79,28 @@ impl TerminalGuard {
     }
 }
 
+#[cfg(not(windows))]
+fn enable_keyboard_disambiguation() {
+    if supports_keyboard_enhancement().unwrap_or(false)
+        && execute!(
+            io::stdout(),
+            PushKeyboardEnhancementFlags(KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES)
+        )
+        .is_ok()
+    {
+        KEYBOARD_ENHANCED.store(true, Ordering::Relaxed);
+        return;
+    }
+    let mut out = io::stdout();
+    if out
+        .write_all(b"\x1b[>4;1m")
+        .and_then(|()| out.flush())
+        .is_ok()
+    {
+        MODIFY_OTHER_KEYS.store(true, Ordering::Relaxed);
+    }
+}
+
 impl Drop for TerminalGuard {
     fn drop(&mut self) {
         restore_terminal();
@@ -71,15 +108,24 @@ impl Drop for TerminalGuard {
 }
 
 fn restore_terminal() {
-    let _ = disable_raw_mode();
     #[cfg(not(windows))]
-    let _ = execute!(io::stdout(), crossterm::event::DisableBracketedPaste);
+    {
+        if KEYBOARD_ENHANCED.swap(false, Ordering::Relaxed) {
+            let _ = execute!(io::stdout(), PopKeyboardEnhancementFlags);
+        }
+        if MODIFY_OTHER_KEYS.swap(false, Ordering::Relaxed) {
+            let mut out = io::stdout();
+            let _ = out.write_all(b"\x1b[>4;0m").and_then(|()| out.flush());
+        }
+        let _ = execute!(io::stdout(), crossterm::event::DisableBracketedPaste);
+    }
     let _ = execute!(
         io::stdout(),
         DisableMouseCapture,
         LeaveAlternateScreen,
         Show
     );
+    let _ = disable_raw_mode();
 }
 
 type PanicHook = Box<dyn Fn(&std::panic::PanicHookInfo<'_>) + Sync + Send + 'static>;
@@ -246,6 +292,7 @@ where
     let mut pending_submit = false;
     terminal.draw(|frame| ui::draw(frame, &mut app))?;
     let mut dirty = false;
+    let mut spinner_ticks: u8 = 0;
 
     let outcome = loop {
         tokio::select! {
@@ -336,6 +383,16 @@ where
                             dirty = true;
                         }
                     }
+                }
+                if app.active {
+                    spinner_ticks = spinner_ticks.wrapping_add(1);
+                    if spinner_ticks >= 4 {
+                        spinner_ticks = 0;
+                        app.advance_spinner();
+                        dirty = true;
+                    }
+                } else {
+                    spinner_ticks = 0;
                 }
                 if dirty {
                     if let Err(error) = terminal.draw(|frame| ui::draw(frame, &mut app)) {
@@ -658,6 +715,12 @@ async fn submit(
                                 }
                                 loaded.tools = tools;
                             }
+                            loaded.set_extra_system_context(Some(
+                                crate::context::build_agent_context(
+                                    &state.workspace.root,
+                                    state.workspace.sandbox_mode,
+                                ),
+                            ));
                         }
                         state.pending_attachments.clear();
                         app.mode = loaded_mode;
@@ -812,6 +875,14 @@ async fn submit(
                             }
                             state.workspace.sandbox_mode = mode;
                             app.sandbox_mode = mode;
+                            if app.mode == AgentMode::Agent {
+                                session.lock().await.set_extra_system_context(Some(
+                                    crate::context::build_agent_context(
+                                        &state.workspace.root,
+                                        mode,
+                                    ),
+                                ));
+                            }
                             app.push(
                                 EntryKind::Status,
                                 format!("Sandbox mode set to {}", mode.as_str()),
@@ -926,6 +997,10 @@ async fn switch_mode(
             } else {
                 locked.tools = tools;
             }
+            locked.set_extra_system_context(Some(crate::context::build_agent_context(
+                &state.workspace.root,
+                state.workspace.sandbox_mode,
+            )));
             app.current_tokens = locked.current_tokens();
             if state.workspace.root.is_dir() {
                 app.refresh_workspace_files(&state.workspace.root);
@@ -937,6 +1012,7 @@ async fn switch_mode(
             locked.set_mode(AgentMode::Chat);
             let updated = locked.sync_default_system_prompt(mode);
             locked.tools = ToolRegistry::default();
+            locked.set_extra_system_context(None);
             app.current_tokens = locked.current_tokens();
             updated
         }

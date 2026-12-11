@@ -1,3 +1,4 @@
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use anyhow::{bail, Context, Result};
@@ -5,20 +6,49 @@ use async_stream::try_stream;
 use async_trait::async_trait;
 use eventsource_stream::{EventStreamError, Eventsource};
 use futures_util::StreamExt;
-use reqwest::header::ACCEPT;
-use serde::Deserialize;
+use reqwest::header::{ACCEPT, RETRY_AFTER};
+use reqwest::StatusCode;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use super::{CompletionDelta, CompletionRequest, CompletionStream, FinishReason, LlmProvider};
+use super::{
+    CompletionDelta, CompletionRequest, CompletionStream, FinishReason, LlmProvider, Message,
+};
+use crate::tools::ToolDefinition;
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
 const MAX_ERROR_BODY: usize = 2048;
+const MAX_RETRIES: u32 = 3;
+const DEFAULT_RETRY_BASE_DELAY: Duration = Duration::from_millis(250);
+const MAX_RETRY_DELAY: Duration = Duration::from_secs(5);
+
+#[derive(Serialize)]
+struct WireStreamOptions {
+    include_usage: bool,
+}
+
+#[derive(Serialize)]
+struct WireCompletionRequest<'a> {
+    model: &'a str,
+    messages: &'a [Message],
+    #[serde(skip_serializing_if = "no_tools")]
+    tools: &'a [ToolDefinition],
+    stream: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    stream_options: Option<WireStreamOptions>,
+}
+
+fn no_tools(tools: &&[ToolDefinition]) -> bool {
+    tools.is_empty()
+}
 
 pub struct ChatCompletionsProvider {
     client: reqwest::Client,
     endpoint: reqwest::Url,
     api_key: Option<String>,
     idle_timeout: Duration,
+    retry_base_delay: Duration,
+    send_stream_options: AtomicBool,
 }
 
 /// Validates `llm.base_url` and returns its Chat Completions endpoint.
@@ -54,30 +84,76 @@ impl ChatCompletionsProvider {
             endpoint: endpoint(base_url)?,
             api_key,
             idle_timeout,
+            retry_base_delay: DEFAULT_RETRY_BASE_DELAY,
+            send_stream_options: AtomicBool::new(true),
         })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_retry_base_delay(mut self, delay: Duration) -> Self {
+        self.retry_base_delay = delay;
+        self
     }
 }
 
 #[async_trait]
 impl LlmProvider for ChatCompletionsProvider {
     async fn stream(&self, request: CompletionRequest<'_>) -> Result<CompletionStream> {
-        let mut builder = self
-            .client
-            .post(self.endpoint.clone())
-            .header(ACCEPT, "text/event-stream")
-            .json(&request);
-        if let Some(key) = &self.api_key {
-            builder = builder.bearer_auth(key);
-        }
-        let response = builder
-            .send()
-            .await
-            .context("Chat Completions request failed")?;
-        let status = response.status();
-        if !status.is_success() {
+        let mut include_stream_options =
+            request.stream && self.send_stream_options.load(Ordering::Relaxed);
+        let mut retries = 0u32;
+        let response = loop {
+            let wire_request = WireCompletionRequest {
+                model: request.model,
+                messages: request.messages,
+                tools: request.tools,
+                stream: request.stream,
+                stream_options: include_stream_options.then_some(WireStreamOptions {
+                    include_usage: true,
+                }),
+            };
+            let mut builder = self
+                .client
+                .post(self.endpoint.clone())
+                .header(ACCEPT, "text/event-stream")
+                .json(&wire_request);
+            if let Some(key) = &self.api_key {
+                builder = builder.bearer_auth(key);
+            }
+            let response = match builder.send().await {
+                Ok(response) => response,
+                Err(error)
+                    if (error.is_connect() || error.is_timeout() || error.is_request())
+                        && retries < MAX_RETRIES =>
+                {
+                    let delay = backoff_delay(self.retry_base_delay, retries);
+                    retries += 1;
+                    tokio::time::sleep(delay).await;
+                    continue;
+                }
+                Err(error) => return Err(error).context("Chat Completions request failed"),
+            };
+            let status = response.status();
+            if status.is_success() {
+                break response;
+            }
+            if is_retryable_status(status) && retries < MAX_RETRIES {
+                let delay = retry_delay(response.headers(), self.retry_base_delay, retries);
+                retries += 1;
+                tokio::time::sleep(delay).await;
+                continue;
+            }
             let detail = error_detail(response, self.api_key.as_deref()).await;
+            if status == StatusCode::BAD_REQUEST
+                && include_stream_options
+                && detail.to_ascii_lowercase().contains("stream_options")
+            {
+                self.send_stream_options.store(false, Ordering::Relaxed);
+                include_stream_options = false;
+                continue;
+            }
             bail!("Chat Completions returned HTTP {status}{detail}");
-        }
+        };
         let key = self.api_key.clone();
         let idle_timeout = self.idle_timeout;
         let deltas = try_stream! {
@@ -137,6 +213,7 @@ impl LlmProvider for ChatCompletionsProvider {
                         finish = Some(match reason.as_str() {
                             "stop" => FinishReason::Stop,
                             "tool_calls" => FinishReason::ToolCalls,
+                            "length" => FinishReason::Length,
                             _ => Err::<FinishReason, _>(anyhow::anyhow!("Chat Completions stopped with finish reason: {reason}"))?,
                         });
                     }
@@ -156,6 +233,34 @@ impl LlmProvider for ChatCompletionsProvider {
         };
         Ok(Box::pin(deltas))
     }
+}
+
+fn is_retryable_status(status: StatusCode) -> bool {
+    matches!(
+        status,
+        StatusCode::REQUEST_TIMEOUT
+            | StatusCode::TOO_MANY_REQUESTS
+            | StatusCode::INTERNAL_SERVER_ERROR
+            | StatusCode::BAD_GATEWAY
+            | StatusCode::SERVICE_UNAVAILABLE
+            | StatusCode::GATEWAY_TIMEOUT
+    )
+}
+
+fn backoff_delay(base: Duration, attempt: u32) -> Duration {
+    let shift = attempt.min(10);
+    base.saturating_mul(1u32 << shift).min(MAX_RETRY_DELAY)
+}
+
+fn retry_delay(headers: &reqwest::header::HeaderMap, base: Duration, attempt: u32) -> Duration {
+    if let Some(secs) = headers
+        .get(RETRY_AFTER)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|raw| raw.trim().parse::<u64>().ok())
+    {
+        return Duration::from_secs(secs.min(10));
+    }
+    backoff_delay(base, attempt)
 }
 
 async fn error_detail(mut response: reqwest::Response, key: Option<&str>) -> String {
@@ -429,6 +534,107 @@ mod tests {
         assert_eq!(body["messages"][0]["content"], "hello");
         assert_eq!(body["tools"][0]["function"]["name"], "mock");
         assert_eq!(body["stream"], true);
+        assert_eq!(body["stream_options"]["include_usage"], true);
+    }
+
+    #[tokio::test]
+    async fn disables_stream_options_after_400_rejection_and_retries() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let mut bodies = Vec::new();
+            for attempt in 0..3 {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut req = Vec::new();
+                while !req.windows(4).any(|b| b == b"\r\n\r\n") {
+                    let mut buf = [0; 1024];
+                    let n = socket.read(&mut buf).await.unwrap();
+                    req.extend_from_slice(&buf[..n]);
+                }
+                let header_end = req.windows(4).position(|b| b == b"\r\n\r\n").unwrap() + 4;
+                let headers = String::from_utf8(req[..header_end].to_vec()).unwrap();
+                let body_len = headers
+                    .lines()
+                    .find_map(|line| {
+                        line.split_once(':').and_then(|(k, v)| {
+                            k.eq_ignore_ascii_case("content-length")
+                                .then(|| v.trim().parse::<usize>().unwrap())
+                        })
+                    })
+                    .unwrap();
+                while req.len() < header_end + body_len {
+                    let mut buf = [0; 1024];
+                    let n = socket.read(&mut buf).await.unwrap();
+                    req.extend_from_slice(&buf[..n]);
+                }
+                let body: Value =
+                    serde_json::from_slice(&req[header_end..header_end + body_len]).unwrap();
+                bodies.push(body);
+                if attempt == 0 {
+                    let err = br#"{"error":{"message":"Unknown field: stream_options"}}"#;
+                    let resp = format!(
+                        "HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        err.len()
+                    );
+                    socket.write_all(resp.as_bytes()).await.unwrap();
+                    socket.write_all(err).await.unwrap();
+                } else {
+                    let resp = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n";
+                    socket.write_all(resp.as_bytes()).await.unwrap();
+                    let payload = frame(serde_json::json!({
+                        "choices": [{"index": 0, "delta": {"content": "ok"}, "finish_reason": "stop"}]
+                    }));
+                    socket
+                        .write_all(format!("{:X}\r\n", payload.len()).as_bytes())
+                        .await
+                        .unwrap();
+                    socket.write_all(&payload).await.unwrap();
+                    socket.write_all(b"\r\n0\r\n\r\n").await.unwrap();
+                }
+            }
+            bodies
+        });
+
+        let provider =
+            ChatCompletionsProvider::new(&format!("http://{address}/v1"), None, IDLE).unwrap();
+        let events1: Vec<_> = provider
+            .stream(request())
+            .await
+            .unwrap()
+            .collect::<Vec<_>>()
+            .await
+            .into_iter()
+            .collect::<Result<_>>()
+            .unwrap();
+        assert_eq!(
+            events1,
+            vec![
+                CompletionDelta::AssistantText("ok".into()),
+                CompletionDelta::Finished(FinishReason::Stop),
+            ]
+        );
+        let events2: Vec<_> = provider
+            .stream(request())
+            .await
+            .unwrap()
+            .collect::<Vec<_>>()
+            .await
+            .into_iter()
+            .collect::<Result<_>>()
+            .unwrap();
+        assert_eq!(
+            events2,
+            vec![
+                CompletionDelta::AssistantText("ok".into()),
+                CompletionDelta::Finished(FinishReason::Stop),
+            ]
+        );
+
+        let bodies = server.await.unwrap();
+        assert_eq!(bodies.len(), 3);
+        assert_eq!(bodies[0]["stream_options"]["include_usage"], true);
+        assert!(bodies[1].get("stream_options").is_none());
+        assert!(bodies[2].get("stream_options").is_none());
     }
 
     #[tokio::test]
@@ -540,7 +746,7 @@ mod tests {
         let (url, server) = serve_once(
             "200 OK",
             vec![frame(
-                serde_json::json!({"choices": [{"delta": {}, "finish_reason": "length"}]}),
+                serde_json::json!({"choices": [{"delta": {}, "finish_reason": "content_filter"}]}),
             )],
         )
         .await;
@@ -557,7 +763,7 @@ mod tests {
             .as_ref()
             .unwrap_err()
             .to_string()
-            .contains("length"));
+            .contains("content_filter"));
         server.await.unwrap();
 
         let (url, server) = serve_once("200 OK", vec![b"data: {not JSON}\r\n\r\n".to_vec()]).await;
@@ -670,5 +876,105 @@ mod tests {
             "{error:#}"
         );
         server.abort();
+    }
+
+    #[tokio::test]
+    async fn accepts_length_finish_reason() {
+        let (url, server) = serve_once(
+            "200 OK",
+            vec![frame(serde_json::json!({
+                "choices": [{"index": 0, "delta": {"content": "cut off"}, "finish_reason": "length"}]
+            }))],
+        )
+        .await;
+        let provider = ChatCompletionsProvider::new(&url, None, IDLE).unwrap();
+        let events: Vec<_> = provider
+            .stream(request())
+            .await
+            .unwrap()
+            .collect::<Vec<_>>()
+            .await
+            .into_iter()
+            .collect::<Result<_>>()
+            .unwrap();
+        assert_eq!(
+            events,
+            vec![
+                CompletionDelta::AssistantText("cut off".into()),
+                CompletionDelta::Finished(FinishReason::Length),
+            ]
+        );
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn retries_transient_503_and_429_and_does_not_retry_401() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            for attempt in 0..3 {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut buf = [0; 4096];
+                let _ = socket.read(&mut buf).await;
+                match attempt {
+                    0 => {
+                        socket
+                            .write_all(b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                            .await
+                            .unwrap();
+                    }
+                    1 => {
+                        socket
+                            .write_all(b"HTTP/1.1 429 Too Many Requests\r\nRetry-After: 0\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                            .await
+                            .unwrap();
+                    }
+                    _ => {
+                        socket
+                            .write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n")
+                            .await
+                            .unwrap();
+                        let payload = frame(serde_json::json!({
+                            "choices": [{"index": 0, "delta": {"content": "recovered"}, "finish_reason": "stop"}]
+                        }));
+                        socket
+                            .write_all(format!("{:X}\r\n", payload.len()).as_bytes())
+                            .await
+                            .unwrap();
+                        socket.write_all(&payload).await.unwrap();
+                        socket.write_all(b"\r\n0\r\n\r\n").await.unwrap();
+                    }
+                }
+            }
+        });
+
+        let provider = ChatCompletionsProvider::new(&format!("http://{address}/v1"), None, IDLE)
+            .unwrap()
+            .with_retry_base_delay(Duration::from_millis(1));
+        let events: Vec<_> = provider
+            .stream(request())
+            .await
+            .unwrap()
+            .collect::<Vec<_>>()
+            .await
+            .into_iter()
+            .collect::<Result<_>>()
+            .unwrap();
+        assert_eq!(
+            events,
+            vec![
+                CompletionDelta::AssistantText("recovered".into()),
+                CompletionDelta::Finished(FinishReason::Stop),
+            ]
+        );
+        server.await.unwrap();
+
+        // 401 should fail immediately on first attempt without opening a second connection.
+        let (url, server) = serve_once("401 Unauthorized", vec![]).await;
+        let provider = ChatCompletionsProvider::new(&url, None, IDLE)
+            .unwrap()
+            .with_retry_base_delay(Duration::from_millis(1));
+        assert!(provider.stream(request()).await.is_err());
+        server.await.unwrap();
     }
 }

@@ -1,0 +1,84 @@
+# Usage
+
+## Interactive TUI
+
+### Keybindings
+
+| Key | Action |
+| --- | --- |
+| `Enter` | Submit prompt or slash command |
+| `Shift+Enter` / `Alt+Enter` / `Ctrl+Enter` / `Ctrl+J` / `\`+`Enter` | Insert newline in prompt (`Ctrl+J` and `\`+`Enter` work in terminals without `Shift+Enter` disambiguation) |
+| `Tab` | Accept selected `/command` or `@file` completion |
+| `Up` / `Down` | Select completion item (when popup open) or navigate input history |
+| `Ctrl+T` | Toggle collapsed thinking blocks |
+| `Ctrl+O` | Toggle compact/expanded tool output and results |
+| `Ctrl+U` | Clear the input box |
+| `PgUp` / `PgDn` / Mouse Wheel | Scroll transcript |
+| `End` | Jump back to bottom and resume auto-follow |
+| `Ctrl+C` | Cancel active turn, or quit when idle |
+| `Esc` | Quit when idle (or deny when an approval modal is open) |
+
+### Slash Commands
+
+| Command | Description |
+| --- | --- |
+| `/help` | Show available commands and shortcuts |
+| `/mode [agent\|chat]` | Show or switch harness mode (`agent` enables tools/shell; `chat` is tool-free) |
+| `/preset [NAME]` | List presets or apply a named mode/system-prompt preset |
+| `/system [TEXT]` | Show or update the active system prompt |
+| `/retry` | Regenerate the last assistant response |
+| `/edit` | Pull the last user prompt back into the input box for editing |
+| `/undo` | Remove the last user turn from conversation history |
+| `/attach <PATH>` | Attach a UTF-8 workspace file (up to 64 KiB) to your next message |
+| `/export <PATH>` | Export the conversation to a new Markdown file in the workspace |
+| `/copy [code]` | Copy the last assistant message (or last fenced code block) to clipboard |
+| `/thinking` | Toggle collapsed thinking blocks (`Ctrl+T`) |
+| `/mouse` | Toggle terminal mouse capture for native text selection |
+| `/sessions` | List recent saved sessions |
+| `/resume [ID\|latest]` | Resume a saved session without restarting |
+| `/compact` | Summarize older turns in memory using the configured model |
+| `/model [NAME]` | Show the active model or switch to `NAME` |
+| `/sandbox [MODE]` | Show the active sandbox mode or switch (`read-only`, `workspace-write`, `off`) |
+| `/clear` | Clear in-memory conversation history and start a fresh session log |
+| `/quit` | Exit the TUI |
+
+### Approval Prompts
+
+When confirmation is enabled (`--confirm`), a sandboxed command hits a permission/network block, or the editor is asked to modify `.git/` or access a file outside the workspace root, `cypher` opens an approval prompt with three choices:
+
+- `[y]` Allow once
+- `[a]` Allow for the rest of the session (tracked by subcommand-scoped command pattern—or exact command for pipelines/wrappers—or by file path)
+- `[n]` or `Esc` Deny
+
+## Built-in Tools & Sandboxing
+
+In `agent` mode (the default), `cypher` injects `<environment_context>` plus any discovered `AGENTS.override.md` / `AGENTS.md` instructions into the model request and gives the model four built-in tools (in `chat` mode, no tools or workspace instructions are injected or prewarmed):
+
+- **Editor (`str_replace_editor`):** `view` (line-numbered), `create`, `str_replace`, and `insert` with atomic file writes and unified diff previews. Access is confined to `--root`, and writes inside `.git/` require approval unless already escalated.
+- **Shell (`bash` / `pwsh`):** Persistent `bash` (Unix) or `pwsh` (Windows) session with streaming output, timeouts, and output truncation (`max_tool_output_bytes`).
+- **Glob (`glob`):** Workspace-confined recursive file finder supporting `*`, `**`, and `?` while respecting `.gitignore` and `.git/info/exclude`.
+- **Grep (`grep`):** Workspace-confined UTF-8 text search supporting literal text, `|`, `^`, `$`, `.*`, glob filters, and case-insensitive matching while respecting `.gitignore` and `.git/info/exclude`.
+
+### Sandbox Modes
+
+- `workspace-write` *(default)*: Allows writes inside the workspace root and `/tmp`, blocks network access, and permits read access to system/toolchain paths and the workspace.
+- `read-only`: Denies writes and network access.
+- `off`: Disables OS-level sandboxing.
+
+**Platform behavior:**
+
+- **macOS:** Enforced with `/usr/bin/sandbox-exec` using a generated Seatbelt profile (including read-only protection for `.git/` in `workspace-write` mode).
+- **Linux:** Enforced with Landlock (`ABI::V5`) and seccomp network filtering.
+- **Windows:** No OS-level sandboxing is applied; shell commands run directly (use `--confirm` if interactive approval is needed).
+
+## Session Persistence & Context Compaction
+
+- **Session logs:** Conversations are persisted as append-only JSONL files (mode `0600` on Unix) in:
+  - **macOS / Linux:** `$XDG_DATA_HOME/cypher/sessions` or `~/.local/share/cypher/sessions`
+  - **Windows:** `%LOCALAPPDATA%\cypher\sessions` (or `%APPDATA%\cypher\sessions`)
+- **Listing & resuming:** Run `cypher --list-sessions` to inspect saved sessions, `cypher --resume` to resume the latest session, or `cypher --resume <ID|PATH>` to resume a specific session by full path, filename, ID, or unique ID prefix.
+- **Compaction:** When token usage reaches 85% of `llm.context_window` (or when you run `/compact`), `cypher` summarizes older turns in memory into a structured handoff while keeping recent turns verbatim and leaving the on-disk `.jsonl` log uncompacted.
+
+---
+
+See also: [Cypher README](../README.md) · [Building & Compiling](./building.md) · [Configuration & CLI](./configuration.md)

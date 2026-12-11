@@ -303,9 +303,11 @@ async fn run_with(args: Args) -> Result<u8> {
         config.llm.api_key,
         Duration::from_secs(config.llm.idle_timeout),
     )?);
-    let agent = Agent::new(provider, config.llm.model, config.agent.max_iterations)
-        .with_history_budget(config.agent.max_history_bytes)
+    let mut agent = Agent::new(provider, config.llm.model, config.agent.max_iterations)
         .with_context_window(config.llm.context_window);
+    if let Some(budget) = config.agent.max_history_bytes {
+        agent = agent.with_history_budget(budget);
+    }
 
     let sessions_dir = default_sessions_dir();
     let mut session = if let Some(target) = args.resume {
@@ -341,6 +343,10 @@ async fn run_with(args: Args) -> Result<u8> {
     if session.mode() == AgentMode::Agent {
         let (tools, sh) = registered_tools(&config.workspace)?;
         session.tools = tools;
+        session.set_extra_system_context(Some(crate::context::build_agent_context(
+            &config.workspace.root,
+            config.workspace.sandbox_mode,
+        )));
         shell = Some(sh);
     }
 

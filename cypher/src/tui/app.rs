@@ -72,18 +72,29 @@ pub enum EntryKind {
     Assistant,
     Thinking,
     Tool,
+    ToolResult,
     Diff,
     Stdout,
     Stderr,
     Status,
+    TurnFooter,
     Error,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ToolState {
+    Running,
+    Succeeded,
+    Failed,
 }
 
 pub struct Entry {
     pub kind: EntryKind,
     pub text: String,
-    /// Wrapped line count at a width, kept by the renderer and cleared when `text` changes.
-    pub(super) height: Option<(u16, usize)>,
+    pub tool_state: Option<ToolState>,
+    pub duration_ms: Option<u64>,
+    /// Wrapped line count at `(width, prev_kind)`, cleared when `text` or layout state changes.
+    pub(super) height: Option<(u16, Option<EntryKind>, usize)>,
 }
 
 impl Entry {
@@ -91,6 +102,18 @@ impl Entry {
         Self {
             kind,
             text,
+            tool_state: None,
+            duration_ms: None,
+            height: None,
+        }
+    }
+
+    fn tool(text: String, state: ToolState) -> Self {
+        Self {
+            kind: EntryKind::Tool,
+            text,
+            tool_state: Some(state),
+            duration_ms: None,
             height: None,
         }
     }
@@ -123,11 +146,16 @@ pub struct App {
     pub approval: Option<ApprovalPrompt>,
     pub scroll: usize,
     pub workspace_files: Vec<String>,
+    pub completion_index: usize,
+    pub spinner_frame: usize,
     pub last_tok_per_sec: Option<f64>,
     pub last_ttft_ms: Option<u64>,
     turn_started: Option<Instant>,
     first_token_at: Option<Instant>,
     streamed_chars: usize,
+    active_tool_started: Option<Instant>,
+    active_tool_label: Option<String>,
+    turn_tools: usize,
     input_history: Vec<String>,
     history_cursor: Option<usize>,
     history_draft: String,
@@ -148,7 +176,7 @@ impl App {
             context_window: 0,
             current_tokens: 0,
             thinking_collapsed: true,
-            tools_collapsed: false,
+            tools_collapsed: true,
             mouse_capture: true,
             entries: VecDeque::new(),
             textarea: new_textarea(),
@@ -156,11 +184,16 @@ impl App {
             approval: None,
             scroll: 0,
             workspace_files: Vec::new(),
+            completion_index: 0,
+            spinner_frame: 0,
             last_tok_per_sec: None,
             last_ttft_ms: None,
             turn_started: None,
             first_token_at: None,
             streamed_chars: 0,
+            active_tool_started: None,
+            active_tool_label: None,
+            turn_tools: 0,
             input_history: Vec::new(),
             history_cursor: None,
             history_draft: String::new(),
@@ -208,7 +241,7 @@ impl App {
                         self.push(EntryKind::Assistant, text.to_owned());
                     }
                     for call in tool_calls {
-                        self.push(EntryKind::Tool, describe_call(call));
+                        self.push_entry(Entry::tool(describe_call(call), ToolState::Succeeded));
                     }
                 }
                 Message::Tool { content, .. } => {
@@ -216,7 +249,7 @@ impl App {
                     let kind = if content.starts_with("Error:") {
                         EntryKind::Error
                     } else {
-                        EntryKind::Status
+                        EntryKind::ToolResult
                     };
                     self.push(kind, line);
                 }
@@ -230,10 +263,7 @@ impl App {
     }
 
     pub fn refresh_workspace_files(&mut self, root: &Path) {
-        let mut files = Vec::new();
-        collect_workspace_paths(root, root, &mut files, 2000);
-        files.sort();
-        self.workspace_files = files;
+        self.workspace_files = crate::tools::search::collect_workspace_files(root, 2000);
     }
 
     pub fn completions(&self) -> Vec<CompletionItem> {
@@ -289,9 +319,46 @@ impl App {
     pub fn toggle_tools_collapsed(&mut self) {
         self.tools_collapsed = !self.tools_collapsed;
         for entry in &mut self.entries {
-            if matches!(entry.kind, EntryKind::Stdout | EntryKind::Stderr) {
+            if matches!(
+                entry.kind,
+                EntryKind::Stdout | EntryKind::Stderr | EntryKind::ToolResult
+            ) {
                 entry.height = None;
             }
+        }
+    }
+
+    pub fn advance_spinner(&mut self) {
+        self.spinner_frame = self.spinner_frame.wrapping_add(1);
+    }
+
+    pub fn invalidate_last_height(&mut self) {
+        if let Some(last) = self.entries.back_mut() {
+            last.height = None;
+        }
+    }
+
+    pub fn active_activity_label(&self) -> Option<String> {
+        if !self.active {
+            return None;
+        }
+        let elapsed = self
+            .turn_started
+            .map(|started| format!("{:.1}s", started.elapsed().as_secs_f64()))
+            .unwrap_or_else(|| "0.0s".to_owned());
+        if let Some(tool) = self.active_tool_label.as_deref() {
+            return Some(format!("Running {tool} ({elapsed})"));
+        }
+        match self.entries.back().map(|e| e.kind) {
+            Some(EntryKind::Thinking) => Some(format!("Thinking… ({elapsed})")),
+            Some(EntryKind::Assistant) => {
+                if let Some(tps) = self.live_tok_per_sec() {
+                    Some(format!("Responding… ({elapsed} · {tps:.1} tok/s)"))
+                } else {
+                    Some(format!("Responding… ({elapsed})"))
+                }
+            }
+            _ => Some(format!("Working… ({elapsed})")),
         }
     }
 
@@ -350,9 +417,14 @@ impl App {
     pub fn begin_turn(&mut self, prompt: String) {
         self.active = true;
         self.scroll = 0;
+        self.completion_index = 0;
+        self.spinner_frame = 0;
         self.turn_started = Some(Instant::now());
         self.first_token_at = None;
         self.streamed_chars = 0;
+        self.active_tool_started = None;
+        self.active_tool_label = None;
+        self.turn_tools = 0;
         self.push(EntryKind::User, prompt);
     }
 
@@ -404,6 +476,11 @@ impl App {
             self.toggle_tools_collapsed();
             return Action::None;
         }
+        let completion_count = if !self.active && self.approval.is_none() {
+            self.completions().len()
+        } else {
+            0
+        };
         match key.code {
             KeyCode::Esc if !self.active => Action::Quit,
             KeyCode::PageUp => {
@@ -420,10 +497,25 @@ impl App {
             }
             _ if self.active => Action::None,
             KeyCode::Tab => {
-                self.apply_top_completion();
+                self.apply_selected_completion();
+                Action::None
+            }
+            KeyCode::Up if completion_count > 0 => {
+                let current = self.completion_index.min(completion_count - 1);
+                self.completion_index = if current == 0 {
+                    completion_count - 1
+                } else {
+                    current - 1
+                };
+                Action::None
+            }
+            KeyCode::Down if completion_count > 0 => {
+                let current = self.completion_index.min(completion_count - 1);
+                self.completion_index = (current + 1) % completion_count;
                 Action::None
             }
             KeyCode::Up if self.textarea.cursor().0 == 0 => {
+                self.completion_index = 0;
                 self.history_prev();
                 Action::None
             }
@@ -431,23 +523,37 @@ impl App {
                 if self.history_cursor.is_some()
                     && self.textarea.cursor().0 + 1 >= self.textarea.lines().len() =>
             {
+                self.completion_index = 0;
                 self.history_next();
                 Action::None
             }
             KeyCode::Enter
-                if key
-                    .modifiers
-                    .intersects(KeyModifiers::SHIFT | KeyModifiers::ALT) =>
+                if key.modifiers.intersects(
+                    KeyModifiers::SHIFT | KeyModifiers::ALT | KeyModifiers::CONTROL,
+                ) =>
             {
-                if self.input_text().len() < MAX_INPUT_BYTES {
-                    self.textarea.insert_newline();
-                }
+                self.insert_newline();
+                Action::None
+            }
+            KeyCode::Char('j' | 'J')
+                if key.modifiers.contains(KeyModifiers::CONTROL)
+                    && !key.modifiers.contains(KeyModifiers::ALT) =>
+            {
+                self.insert_newline();
+                Action::None
+            }
+            KeyCode::Char('\n') => {
+                self.insert_newline();
                 Action::None
             }
             KeyCode::Enter => {
-                if self.input_text().trim().is_empty() {
+                if self.take_trailing_backslash_before_cursor() {
+                    self.insert_newline();
+                    Action::None
+                } else if self.input_text().trim().is_empty() {
                     Action::None
                 } else {
+                    self.completion_index = 0;
                     Action::Submit
                 }
             }
@@ -458,12 +564,14 @@ impl App {
             {
                 if self.input_text().len() + character.len_utf8() <= MAX_INPUT_BYTES {
                     self.textarea.insert_char(character);
+                    self.completion_index = 0;
                 }
                 Action::None
             }
             KeyCode::Char('u' | 'U') if key.modifiers.contains(KeyModifiers::CONTROL) => {
                 self.textarea = new_textarea();
                 self.history_cursor = None;
+                self.completion_index = 0;
                 Action::None
             }
             KeyCode::Char(character)
@@ -472,20 +580,51 @@ impl App {
             {
                 if self.input_text().len() + character.len_utf8() <= MAX_INPUT_BYTES {
                     self.textarea.insert_char(character);
+                    self.completion_index = 0;
                 }
                 Action::None
             }
             _ => {
                 self.textarea.input(key);
+                self.completion_index = 0;
                 Action::None
             }
         }
     }
 
-    fn apply_top_completion(&mut self) {
-        let Some(item) = self.completions().into_iter().next() else {
-            return;
+    fn insert_newline(&mut self) {
+        if self.input_text().len() < MAX_INPUT_BYTES {
+            self.textarea.insert_newline();
+            self.completion_index = 0;
+        }
+    }
+
+    fn take_trailing_backslash_before_cursor(&mut self) -> bool {
+        let (row, col) = self.textarea.cursor();
+        let Some(line) = self.textarea.lines().get(row) else {
+            return false;
         };
+        let byte_idx = line
+            .char_indices()
+            .nth(col)
+            .map_or(line.len(), |(idx, _)| idx);
+        let before = &line[..byte_idx];
+        if before.ends_with('\\') && !before.ends_with("\\\\") {
+            self.textarea.delete_char();
+            true
+        } else {
+            false
+        }
+    }
+
+    fn apply_selected_completion(&mut self) {
+        let items = self.completions();
+        if items.is_empty() {
+            return;
+        }
+        let idx = self.completion_index.min(items.len() - 1);
+        let item = items[idx].clone();
+        self.completion_index = 0;
         if item.replace_prefix.starts_with('/') {
             let suffix = if matches!(
                 item.insertion.as_str(),
@@ -570,6 +709,7 @@ impl App {
         }
         self.history_cursor = None;
         self.history_draft.clear();
+        self.completion_index = 0;
         self.textarea = new_textarea();
         text
     }
@@ -578,6 +718,7 @@ impl App {
         if self.active {
             return;
         }
+        self.completion_index = 0;
         let current_len = self.input_text().len();
         let mut accepted = String::new();
         for character in text.replace("\r\n", "\n").chars() {
@@ -614,11 +755,16 @@ impl App {
                 self.append(EntryKind::Thinking, &text);
             }
             AgentEvent::ToolStarted(call) => {
+                self.invalidate_last_height();
+                self.turn_tools += 1;
+                self.active_tool_started = Some(Instant::now());
+                let summary = describe_call(&call);
+                self.active_tool_label = Some(summary.clone());
                 self.shell_active = call.function.name == self.shell;
                 self.call_output = 0;
                 self.tail = None;
                 self.streamed = false;
-                self.push(EntryKind::Tool, describe_call(&call));
+                self.push_entry(Entry::tool(summary, ToolState::Running));
             }
             AgentEvent::ToolOutput { stream, chunk, .. } => {
                 let kind = match stream {
@@ -630,6 +776,20 @@ impl App {
             }
             AgentEvent::ToolFinished(result) => {
                 self.shell_active = false;
+                let elapsed_ms = self
+                    .active_tool_started
+                    .take()
+                    .map(|started| started.elapsed().as_millis() as u64);
+                self.active_tool_label = None;
+                self.settle_running_tool(
+                    if result.is_error {
+                        ToolState::Failed
+                    } else {
+                        ToolState::Succeeded
+                    },
+                    elapsed_ms,
+                );
+                self.invalidate_last_height();
                 // Streamed output is already shown; keep only the status line.
                 let content = if std::mem::take(&mut self.streamed) {
                     result.content.lines().next().unwrap_or_default().to_owned()
@@ -640,7 +800,7 @@ impl App {
                     if result.is_error {
                         EntryKind::Error
                     } else {
-                        EntryKind::Status
+                        EntryKind::ToolResult
                     },
                     content,
                 );
@@ -655,12 +815,20 @@ impl App {
             }
             AgentEvent::Error(error) => {
                 self.finish_telemetry();
+                self.active_tool_started = None;
+                self.active_tool_label = None;
+                self.settle_running_tool(ToolState::Failed, None);
+                self.invalidate_last_height();
                 self.active = false;
                 self.approval = None;
                 self.push(EntryKind::Error, error.to_string());
             }
             AgentEvent::Cancelled => {
                 self.finish_telemetry();
+                self.active_tool_started = None;
+                self.active_tool_label = None;
+                self.settle_running_tool(ToolState::Failed, None);
+                self.invalidate_last_height();
                 self.active = false;
                 self.approval = None;
                 let message = if self.shell_active {
@@ -672,10 +840,30 @@ impl App {
                 self.push(EntryKind::Status, message.to_owned());
             }
             AgentEvent::Completed => {
+                let turn_elapsed = self.turn_started.map(|started| started.elapsed());
                 self.finish_telemetry();
+                self.active_tool_started = None;
+                self.active_tool_label = None;
+                self.settle_running_tool(ToolState::Succeeded, None);
+                self.invalidate_last_height();
                 self.active = false;
                 self.approval = None;
-                self.push(EntryKind::Status, "Turn complete".to_owned());
+                let mut parts = vec!["Turn complete".to_owned()];
+                if let Some(elapsed) = turn_elapsed.filter(|d| d.as_millis() >= 100) {
+                    parts.push(format!("{:.1}s", elapsed.as_secs_f64()));
+                }
+                if self.turn_tools > 0 {
+                    let noun = if self.turn_tools == 1 {
+                        "tool"
+                    } else {
+                        "tools"
+                    };
+                    parts.push(format!("{} {noun}", self.turn_tools));
+                }
+                if let Some(tps) = self.last_tok_per_sec {
+                    parts.push(format!("{tps:.1} tok/s"));
+                }
+                self.push(EntryKind::TurnFooter, parts.join(" · "));
             }
         }
     }
@@ -712,9 +900,26 @@ impl App {
         } else {
             text
         };
-        self.bytes += text.len();
-        self.entries.push_back(Entry::new(kind, text));
+        self.push_entry(Entry::new(kind, text));
+    }
+
+    fn push_entry(&mut self, mut entry: Entry) {
+        entry.text = display_text(entry.text);
+        self.bytes += entry.text.len();
+        self.entries.push_back(entry);
         self.trim();
+    }
+
+    fn settle_running_tool(&mut self, state: ToolState, duration_ms: Option<u64>) {
+        if let Some(entry) = self.entries.iter_mut().rev().find(|entry| {
+            entry.kind == EntryKind::Tool && entry.tool_state == Some(ToolState::Running)
+        }) {
+            entry.tool_state = Some(state);
+            if duration_ms.is_some() {
+                entry.duration_ms = duration_ms;
+            }
+            entry.height = None;
+        }
     }
 
     /// Adds text to the transcript, continuing the last entry when it has the same kind.
@@ -817,39 +1022,6 @@ fn at_token_at_cursor(textarea: &TextArea<'static>) -> Option<String> {
     let token_start = before.rfind(char::is_whitespace).map_or(0, |idx| idx + 1);
     let token = &before[token_start..];
     token.starts_with('@').then(|| token.to_owned())
-}
-
-fn collect_workspace_paths(root: &Path, dir: &Path, out: &mut Vec<String>, limit: usize) {
-    if out.len() >= limit {
-        return;
-    }
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return;
-    };
-    for entry in entries.flatten() {
-        if out.len() >= limit {
-            break;
-        }
-        let path = entry.path();
-        let Ok(ft) = entry.file_type() else {
-            continue;
-        };
-        if ft.is_symlink() {
-            continue;
-        }
-        let name = entry.file_name();
-        let name = name.to_string_lossy();
-        if ft.is_dir() {
-            if matches!(name.as_ref(), ".git" | "target" | "node_modules" | ".hg") {
-                continue;
-            }
-            collect_workspace_paths(root, &path, out, limit);
-        } else if ft.is_file() {
-            if let Ok(rel) = path.strip_prefix(root) {
-                out.push(rel.to_string_lossy().replace('\\', "/"));
-            }
-        }
-    }
 }
 
 fn display_text(text: String) -> String {
@@ -1109,9 +1281,53 @@ mod tests {
         assert!(app.thinking_collapsed);
         app.key(KeyEvent::new(KeyCode::Char('t'), KeyModifiers::CONTROL));
         assert!(!app.thinking_collapsed);
-        assert!(!app.tools_collapsed);
-        app.key(KeyEvent::new(KeyCode::Char('o'), KeyModifiers::CONTROL));
         assert!(app.tools_collapsed);
+        app.key(KeyEvent::new(KeyCode::Char('o'), KeyModifiers::CONTROL));
+        assert!(!app.tools_collapsed);
+
+        // Down selects the second completion item and Tab inserts it.
+        app.key(KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL));
+        app.paste("open @");
+        let list = app.completions();
+        assert!(list.len() >= 2);
+        app.key(key(KeyCode::Down));
+        app.key(key(KeyCode::Tab));
+        assert_eq!(app.input_text(), format!("open {} ", list[1].insertion));
+    }
+
+    #[test]
+    fn tracks_tool_state_results_and_turn_footer() {
+        let mut app = App::new("local".into(), "bash".into());
+        app.begin_turn("check files".into());
+        app.apply(AgentEvent::ToolStarted(ToolCall::new(
+            "t1".into(),
+            "str_replace_editor".into(),
+            r#"{"command":"view","path":"src/lib.rs"}"#.into(),
+        )));
+        assert_eq!(
+            app.entries.back().unwrap().tool_state,
+            Some(ToolState::Running)
+        );
+
+        app.apply(AgentEvent::ToolFinished(ToolResult {
+            call_id: "t1".into(),
+            content: "1: fn main() {}\n2: // ok\n".into(),
+            is_error: false,
+            diff: None,
+        }));
+        let tool_entry = app
+            .entries
+            .iter()
+            .find(|e| e.kind == EntryKind::Tool)
+            .unwrap();
+        assert_eq!(tool_entry.tool_state, Some(ToolState::Succeeded));
+        assert_eq!(app.entries.back().unwrap().kind, EntryKind::ToolResult);
+
+        app.apply(AgentEvent::Completed);
+        let footer = app.entries.back().unwrap();
+        assert_eq!(footer.kind, EntryKind::TurnFooter);
+        assert!(footer.text.contains("Turn complete"));
+        assert!(footer.text.contains("1 tool"));
     }
 
     #[test]
@@ -1226,5 +1442,37 @@ mod tests {
             .iter()
             .all(|entry| !entry.text.contains('\x1b') && !entry.text.contains('\r')));
         assert!(!app.active);
+    }
+
+    #[test]
+    fn supports_shift_alt_ctrl_enter_ctrl_j_and_backslash_newlines() {
+        let mut app = App::new("local".into(), "bash".into());
+
+        // Shift+Enter, Alt+Enter, Ctrl+Enter, Ctrl+J, and literal '\n' insert newlines even from empty.
+        app.key(KeyEvent::new(KeyCode::Enter, KeyModifiers::SHIFT));
+        assert_eq!(app.input_text(), "\n");
+
+        app.key(KeyEvent::new(KeyCode::Enter, KeyModifiers::ALT));
+        assert_eq!(app.input_text(), "\n\n");
+
+        app.key(KeyEvent::new(KeyCode::Enter, KeyModifiers::CONTROL));
+        assert_eq!(app.input_text(), "\n\n\n");
+
+        app.key(KeyEvent::new(KeyCode::Char('j'), KeyModifiers::CONTROL));
+        assert_eq!(app.input_text(), "\n\n\n\n");
+
+        app.key(KeyEvent::new(KeyCode::Char('\n'), KeyModifiers::NONE));
+        assert_eq!(app.input_text(), "\n\n\n\n\n");
+
+        // Typing `hello\` + plain Enter strips the single backslash and inserts a newline.
+        app.set_textarea_text("hello\\");
+        app.textarea.move_cursor(tui_textarea::CursorMove::End);
+        assert_eq!(app.key(key(KeyCode::Enter)), Action::None);
+        assert_eq!(app.input_text(), "hello\n");
+
+        // Double backslash `hello\\` + plain Enter submits normally.
+        app.set_textarea_text("hello\\\\");
+        app.textarea.move_cursor(tui_textarea::CursorMove::End);
+        assert_eq!(app.key(key(KeyCode::Enter)), Action::Submit);
     }
 }

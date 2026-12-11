@@ -7,7 +7,7 @@
 | Key | Action |
 | --- | --- |
 | `Enter` | Submit prompt or slash command |
-| `Shift+Enter` / `Alt+Enter` | Insert newline in prompt |
+| `Shift+Enter` / `Alt+Enter` / `Ctrl+Enter` / `Ctrl+J` / `\`+`Enter` | Insert newline in prompt (`Ctrl+J` and `\`+`Enter` work in terminals without `Shift+Enter` disambiguation) |
 | `Tab` | Accept selected `/command` or `@file` completion |
 | `Up` / `Down` | Select completion item (when popup open) or navigate input history |
 | `Ctrl+T` | Toggle collapsed thinking blocks |

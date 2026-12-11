@@ -5,6 +5,8 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::io::{self, Stdout, Write};
 use std::path::{Path, PathBuf};
+#[cfg(not(windows))]
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -15,7 +17,13 @@ use crossterm::event::{
     DisableMouseCapture, EnableMouseCapture, Event, EventStream, KeyCode, KeyEvent, KeyEventKind,
     KeyModifiers, MouseEventKind,
 };
+#[cfg(not(windows))]
+use crossterm::event::{
+    KeyboardEnhancementFlags, PopKeyboardEnhancementFlags, PushKeyboardEnhancementFlags,
+};
 use crossterm::execute;
+#[cfg(not(windows))]
+use crossterm::terminal::supports_keyboard_enhancement;
 use crossterm::terminal::{
     disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen,
 };
@@ -42,6 +50,11 @@ use crate::workspace::Workspace;
 // Keys arriving this soon after Enter are a paste, so Enter becomes a newline.
 const PASTE_WINDOW: Duration = Duration::from_millis(15);
 
+#[cfg(not(windows))]
+static KEYBOARD_ENHANCED: AtomicBool = AtomicBool::new(false);
+#[cfg(not(windows))]
+static MODIFY_OTHER_KEYS: AtomicBool = AtomicBool::new(false);
+
 struct TerminalGuard(Terminal<CrosstermBackend<Stdout>>);
 
 impl TerminalGuard {
@@ -54,6 +67,8 @@ impl TerminalGuard {
         // Windows consoles deliver pastes as key events instead.
         #[cfg(not(windows))]
         let _ = execute!(io::stdout(), crossterm::event::EnableBracketedPaste);
+        #[cfg(not(windows))]
+        enable_keyboard_disambiguation();
         match Terminal::new(CrosstermBackend::new(io::stdout())) {
             Ok(terminal) => Ok(Self(terminal)),
             Err(error) => {
@@ -64,6 +79,28 @@ impl TerminalGuard {
     }
 }
 
+#[cfg(not(windows))]
+fn enable_keyboard_disambiguation() {
+    if supports_keyboard_enhancement().unwrap_or(false)
+        && execute!(
+            io::stdout(),
+            PushKeyboardEnhancementFlags(KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES)
+        )
+        .is_ok()
+    {
+        KEYBOARD_ENHANCED.store(true, Ordering::Relaxed);
+        return;
+    }
+    let mut out = io::stdout();
+    if out
+        .write_all(b"\x1b[>4;1m")
+        .and_then(|()| out.flush())
+        .is_ok()
+    {
+        MODIFY_OTHER_KEYS.store(true, Ordering::Relaxed);
+    }
+}
+
 impl Drop for TerminalGuard {
     fn drop(&mut self) {
         restore_terminal();
@@ -71,15 +108,24 @@ impl Drop for TerminalGuard {
 }
 
 fn restore_terminal() {
-    let _ = disable_raw_mode();
     #[cfg(not(windows))]
-    let _ = execute!(io::stdout(), crossterm::event::DisableBracketedPaste);
+    {
+        if KEYBOARD_ENHANCED.swap(false, Ordering::Relaxed) {
+            let _ = execute!(io::stdout(), PopKeyboardEnhancementFlags);
+        }
+        if MODIFY_OTHER_KEYS.swap(false, Ordering::Relaxed) {
+            let mut out = io::stdout();
+            let _ = out.write_all(b"\x1b[>4;0m").and_then(|()| out.flush());
+        }
+        let _ = execute!(io::stdout(), crossterm::event::DisableBracketedPaste);
+    }
     let _ = execute!(
         io::stdout(),
         DisableMouseCapture,
         LeaveAlternateScreen,
         Show
     );
+    let _ = disable_raw_mode();
 }
 
 type PanicHook = Box<dyn Fn(&std::panic::PanicHookInfo<'_>) + Sync + Send + 'static>;

@@ -23,7 +23,7 @@ Pass a preset profile name to start an inference server with pre-configured mode
 - `voice` (`llama.cpp`)
 - `writing` (`llama.cpp`)
 
-If options are provided without a profile name (for example, `llamactl --port 9000`), `voice` is used by default. You can override a profile's engine with `--engine llama.cpp` or `--engine splash`.
+If options are provided without a profile name or `--model` (for example, `llamactl --port 9000`), `voice` is used by default. You can override a profile's engine with `--engine llama.cpp` or `--engine splash`.
 
 ## Options
 
@@ -38,7 +38,7 @@ If options are provided without a profile name (for example, `llamactl --port 90
 | `--multimodal` | Enable multimodal projection (`mmproj` / vision is disabled by default) |
 | `--disable-reasoning` | Disable model reasoning (`--reasoning off` / `--reasoning-effort none`) |
 | `--ephemeral` | Stop the server when `cypher` exits (only if started by `llamactl cypher`) |
-| `--verbose` | Run in the foreground with console output instead of background mode |
+| `--verbose` | Run in the foreground with console output instead of background mode (cannot be combined with `cypher`) |
 
 ## Examples
 
@@ -82,7 +82,7 @@ Each background instance is managed by its port. Start multiple instances on dif
 
 Use `llamactl stop --port 9000` (or `llamactl --port 9000 stop`) to stop only that instance. Bare `llamactl stop` always targets port `8888`; it does not select an arbitrary instance or stop every instance. Only `--port` is accepted with `stop`.
 
-Use `llamactl list` to show tracked background instances in port order, with their model identifier, PID, and `running`/`stopping`/`stale`/`unknown` status. For older live records without a stored model identifier, `list` queries the server endpoint when available. Legacy instances are marked as such. Corrupt state and process-inspection errors are displayed and cause the command to return an error rather than silently omit a record. Foreground instances started with `--verbose` remain terminal-managed and are not included in the list; they should be stopped from their terminal. Instances started outside `llamactl` are not listed.
+Use `llamactl list` to show tracked background instances in port order, with their engine, model identifier, PID, and `running`/`stopping`/`stale`/`unknown` status. For older live records without a stored model identifier, `list` queries the server endpoint when available. Legacy instances are marked as such. Corrupt state and process-inspection errors are displayed and cause the command to return an error rather than silently omit a record. Foreground instances started with `--verbose` remain terminal-managed and are not included in the list; they should be stopped from their terminal. Instances started outside `llamactl` are not listed.
 
 Background state is stored separately for each port:
 
@@ -95,4 +95,4 @@ Instances started by older versions using `~/.llamactl/llama-server.pid` remain 
 
 ---
 
-See also: [README](../README.md) · [Build & Install](./build-and-install.md) · [Cypher](../cypher/README.md)
+See also: [README](../README.md) · [Build & Install](./build.md) · [Cypher](../cypher/README.md)

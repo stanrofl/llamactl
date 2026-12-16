@@ -29,7 +29,7 @@ Both scripts compile `llamactl` and a release `cypher` binary together. Pass `--
 .\build.ps1 -Release
 ```
 
-For standalone `cypher` build options and cross-compilation aliases, see [Cypher Building & Compiling](../cypher/docs/building.md).
+For standalone `cypher` build options and cross-compilation aliases, see [Cypher Building & Compiling](../cypher/docs/build.md).
 
 ## Install & Update Inference Engines
 
@@ -42,7 +42,7 @@ llamactl install --engine llama.cpp
 llamactl install --engine splash
 ```
 
-To pull the latest default branch (`master` for `llama.cpp`, `main` for `splash`) and rebuild:
+To pull the latest default branch (`master` for `llama.cpp`, `main` for `splash`) and rebuild (or upgrade a Homebrew Splash installation via `brew upgrade`):
 
 ```sh
 llamactl update
@@ -58,7 +58,7 @@ llamactl update --build 11913
 llamactl update --engine splash --commit <sha-or-tag>
 ```
 
-These selectors apply to that update only. A later bare `llamactl update` returns to tracking the engine's default branch (`master` / `main`). `llama.cpp` build numbers are resolved against all commits reachable from fetched `master` history; a missing or ambiguous number is rejected.
+These selectors apply to that update only (when `--engine` is omitted, `--commit` and `--build` target `llama.cpp`; `--commit` cannot be combined with `--engine all`, and `--commit` with `--engine splash` requires a source installation). A later bare `llamactl update` returns to tracking the engine's default branch (`master` / `main`). `llama.cpp` build numbers are resolved against all commits reachable from fetched `master` history; a missing or ambiguous number is rejected.
 
 ---
 

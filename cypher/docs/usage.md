@@ -68,7 +68,7 @@ In `agent` mode (the default), `cypher` injects `<environment_context>` plus any
 **Platform behavior:**
 
 - **macOS:** Enforced with `/usr/bin/sandbox-exec` using a generated Seatbelt profile (including read-only protection for `.git/` in `workspace-write` mode).
-- **Linux:** Enforced with Landlock (`ABI::V5`) and seccomp network filtering.
+- **Linux:** Enforced with Landlock (`ABI::V5`) and seccomp network filtering (fails closed if Landlock is unsupported by the kernel—pass `--sandbox off` to opt out; `.git/` write protection is enforced at the `str_replace_editor` approval layer).
 - **Windows:** No OS-level sandboxing is applied; shell commands run directly (use `--confirm` if interactive approval is needed).
 
 ## Session Persistence & Context Compaction

@@ -67,21 +67,31 @@ impl Editor {
     }
 
     fn write_replacement(&self, path: &Path, content: &str) -> Result<()> {
+        let permissions = fs::metadata(path)
+            .with_context(|| format!("cannot inspect {}", path.display()))?
+            .permissions();
         let parent = path.parent().context("file path has no parent")?;
         let temporary = parent.join(format!(
             ".cypher-{}-{}.tmp",
             std::process::id(),
             NEXT_REPLACEMENT.fetch_add(1, Ordering::Relaxed)
         ));
-        let mut file = OpenOptions::new()
-            .write(true)
-            .create_new(true)
+        let mut options = OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let mut file = options
             .open(&temporary)
             .with_context(|| format!("cannot stage replacement for {}", path.display()))?;
         let result = (|| -> Result<()> {
+            // Write under owner-only 0600 mode so secret files are never world-readable while staged,
+            // and read-only targets (0444) remain writable before restoring their permissions.
             file.write_all(content.as_bytes())
                 .context("cannot write replacement")?;
-            file.set_permissions(fs::metadata(path)?.permissions())
+            file.set_permissions(permissions)
                 .context("cannot preserve file permissions")?;
             file.sync_all().context("cannot sync replacement")?;
             drop(file);
@@ -326,6 +336,15 @@ impl Editor {
         command: EditorCommand,
         escalated: bool,
     ) -> std::result::Result<ToolResponse, ToolError> {
+        let path_targets_outside = |command: &EditorCommand| -> bool {
+            let p = match command {
+                EditorCommand::View { path, .. }
+                | EditorCommand::Create { path, .. }
+                | EditorCommand::StrReplace { path, .. }
+                | EditorCommand::Insert { path, .. } => path.as_path(),
+            };
+            path_targets_outside_workspace(&self.workspace, p)
+        };
         if !escalated {
             if let Some(approval) = self.git_write_approval(&command) {
                 return Err(approval);
@@ -361,7 +380,10 @@ impl Editor {
         };
         match result {
             Ok(response) => Ok(response),
-            Err(error) if !escalated && is_outside_workspace_error(&error) => {
+            Err(error)
+                if !escalated
+                    && (is_outside_workspace_error(&error) || path_targets_outside(&command)) =>
+            {
                 if let Some(approval) = self.outside_workspace_approval(&command) {
                     return Err(approval);
                 }
@@ -387,7 +409,7 @@ impl Editor {
                     message: format!("create inside .git declined for {}", resolved.display()),
                     summary: format!("create {}", resolved.display()),
                     detail: Some(preview),
-                    session_pattern: format!("editor:{}", resolved.display()),
+                    session_pattern: format!("editor-write:{}", resolved.display()),
                 })
             }
             EditorCommand::StrReplace {
@@ -405,7 +427,7 @@ impl Editor {
                     message: format!("edit inside .git declined for {}", resolved.display()),
                     summary: format!("str_replace {}", resolved.display()),
                     detail: Some(diff),
-                    session_pattern: format!("editor:{}", resolved.display()),
+                    session_pattern: format!("editor-write:{}", resolved.display()),
                 })
             }
             EditorCommand::Insert {
@@ -433,7 +455,7 @@ impl Editor {
                     message: format!("insert inside .git declined for {}", resolved.display()),
                     summary: format!("insert {}", resolved.display()),
                     detail: Some(diff),
-                    session_pattern: format!("editor:{}", resolved.display()),
+                    session_pattern: format!("editor-write:{}", resolved.display()),
                 })
             }
         }
@@ -453,7 +475,12 @@ impl Editor {
                 }
                 let resolved = match self.workspace.resolve_new_file(path) {
                     Ok(resolved) => resolved,
-                    Err(error) if is_outside_workspace_error(&error) => return Ok(None),
+                    Err(error)
+                        if is_outside_workspace_error(&error)
+                            || path_targets_outside_workspace(&self.workspace, path) =>
+                    {
+                        return Ok(None)
+                    }
                     Err(error) => return Err(ToolError::Recoverable(format!("{error:#}"))),
                 };
                 let preview = unified_diff(&resolved, "", file_text);
@@ -475,7 +502,12 @@ impl Editor {
                 let (resolved, _, _, _, diff) =
                     match self.plan_str_replace(path, old_str, new_str, false) {
                         Ok(planned) => planned,
-                        Err(error) if is_outside_workspace_error(&error) => return Ok(None),
+                        Err(error)
+                            if is_outside_workspace_error(&error)
+                                || path_targets_outside_workspace(&self.workspace, path) =>
+                        {
+                            return Ok(None)
+                        }
                         Err(error) => return Err(ToolError::Recoverable(format!("{error:#}"))),
                     };
                 ToolError::ApprovalRequired {
@@ -504,7 +536,12 @@ impl Editor {
                     false,
                 ) {
                     Ok(planned) => planned,
-                    Err(error) if is_outside_workspace_error(&error) => return Ok(None),
+                    Err(error)
+                        if is_outside_workspace_error(&error)
+                            || path_targets_outside_workspace(&self.workspace, path) =>
+                    {
+                        return Ok(None)
+                    }
                     Err(error) => return Err(ToolError::Recoverable(format!("{error:#}"))),
                 };
                 ToolError::ApprovalRequired {
@@ -522,33 +559,40 @@ impl Editor {
     }
 
     fn outside_workspace_approval(&self, command: &EditorCommand) -> Option<ToolError> {
+        const DECLINED: &str = "access outside workspace declined";
         match command {
             EditorCommand::View { path, .. } => {
-                let resolved = self.workspace.resolve_existing_unconfined(path).ok()?;
+                if path.as_os_str().is_empty() {
+                    return None;
+                }
+                let target = self
+                    .workspace
+                    .resolve_existing_unconfined(path)
+                    .unwrap_or_else(|_| raw_outside_target(&self.workspace, path));
                 Some(ToolError::ApprovalRequired {
-                    message: format!(
-                        "access outside workspace declined for {}",
-                        resolved.display()
-                    ),
-                    summary: format!("view {}", resolved.display()),
+                    message: DECLINED.to_owned(),
+                    summary: format!("view {}", target.display()),
                     detail: None,
-                    session_pattern: format!("editor:{}", resolved.display()),
+                    session_pattern: format!("editor-read:{}", target.display()),
                 })
             }
             EditorCommand::Create { path, file_text } => {
-                if file_text.contains('\0') {
+                if path.as_os_str().is_empty() {
                     return None;
                 }
-                let resolved = self.workspace.resolve_new_file_unconfined(path).ok()?;
-                let preview = unified_diff(&resolved, "", file_text);
+                let (target, detail) = if file_text.contains('\0') {
+                    (raw_outside_target(&self.workspace, path), None)
+                } else if let Ok(resolved) = self.workspace.resolve_new_file_unconfined(path) {
+                    let preview = unified_diff(&resolved, "", file_text);
+                    (resolved, Some(preview))
+                } else {
+                    (raw_outside_target(&self.workspace, path), None)
+                };
                 Some(ToolError::ApprovalRequired {
-                    message: format!(
-                        "create outside workspace declined for {}",
-                        resolved.display()
-                    ),
-                    summary: format!("create {}", resolved.display()),
-                    detail: Some(preview),
-                    session_pattern: format!("editor:{}", resolved.display()),
+                    message: DECLINED.to_owned(),
+                    summary: format!("create {}", target.display()),
+                    detail,
+                    session_pattern: format!("editor-write:{}", target.display()),
                 })
             }
             EditorCommand::StrReplace {
@@ -556,13 +600,23 @@ impl Editor {
                 old_str,
                 new_str,
             } => {
-                let (resolved, _, _, _, diff) =
-                    self.plan_str_replace(path, old_str, new_str, true).ok()?;
+                if path.as_os_str().is_empty() {
+                    return None;
+                }
+                let (target, detail) = match self.plan_str_replace(path, old_str, new_str, true) {
+                    Ok((resolved, _, _, _, diff)) => (resolved, Some(diff)),
+                    Err(_) => (
+                        self.workspace
+                            .resolve_existing_unconfined(path)
+                            .unwrap_or_else(|_| raw_outside_target(&self.workspace, path)),
+                        None,
+                    ),
+                };
                 Some(ToolError::ApprovalRequired {
-                    message: format!("edit outside workspace declined for {}", resolved.display()),
-                    summary: format!("str_replace {}", resolved.display()),
-                    detail: Some(diff),
-                    session_pattern: format!("editor:{}", resolved.display()),
+                    message: DECLINED.to_owned(),
+                    summary: format!("str_replace {}", target.display()),
+                    detail,
+                    session_pattern: format!("editor-write:{}", target.display()),
                 })
             }
             EditorCommand::Insert {
@@ -572,36 +626,81 @@ impl Editor {
                 expected_before,
                 expected_after,
             } => {
-                let (resolved, _, _, _, diff) = self
-                    .plan_insert(
-                        path,
-                        *insert_line,
-                        new_str,
-                        expected_before.as_deref(),
-                        expected_after.as_deref(),
-                        true,
-                    )
-                    .ok()?;
-                Some(ToolError::ApprovalRequired {
-                    message: format!(
-                        "insert outside workspace declined for {}",
-                        resolved.display()
+                if path.as_os_str().is_empty() {
+                    return None;
+                }
+                let (target, detail) = match self.plan_insert(
+                    path,
+                    *insert_line,
+                    new_str,
+                    expected_before.as_deref(),
+                    expected_after.as_deref(),
+                    true,
+                ) {
+                    Ok((resolved, _, _, _, diff)) => (resolved, Some(diff)),
+                    Err(_) => (
+                        self.workspace
+                            .resolve_existing_unconfined(path)
+                            .unwrap_or_else(|_| raw_outside_target(&self.workspace, path)),
+                        None,
                     ),
-                    summary: format!("insert {}", resolved.display()),
-                    detail: Some(diff),
-                    session_pattern: format!("editor:{}", resolved.display()),
+                };
+                Some(ToolError::ApprovalRequired {
+                    message: DECLINED.to_owned(),
+                    summary: format!("insert {}", target.display()),
+                    detail,
+                    session_pattern: format!("editor-write:{}", target.display()),
                 })
             }
         }
     }
 }
 
+fn raw_outside_target(workspace: &Workspace, path: &Path) -> PathBuf {
+    if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        workspace.root().join(path)
+    }
+}
+
 fn is_inside_git_dir(workspace: &Workspace, resolved: &Path) -> bool {
-    resolved
-        .strip_prefix(workspace.root())
-        .ok()
-        .and_then(|rel| rel.components().next())
-        .is_some_and(|first| first == std::path::Component::Normal(std::ffi::OsStr::new(".git")))
+    if let Ok(rel) = resolved.strip_prefix(workspace.root()) {
+        if rel.components().any(|component| {
+            matches!(
+                component,
+                std::path::Component::Normal(name)
+                    if name.to_str().is_some_and(|text| text.eq_ignore_ascii_case(".git"))
+            )
+        }) {
+            return true;
+        }
+    }
+    worktree_gitdir_within_workspace(workspace.root())
+        .is_some_and(|gitdir| resolved.starts_with(&gitdir))
+}
+
+fn worktree_gitdir_within_workspace(workspace: &Path) -> Option<PathBuf> {
+    let dot_git = workspace.join(".git");
+    if !dot_git.is_file() {
+        return None;
+    }
+    let contents = fs::read_to_string(&dot_git).ok()?;
+    let raw = contents
+        .lines()
+        .find_map(|line| line.trim().strip_prefix("gitdir:"))?
+        .trim();
+    if raw.is_empty() {
+        return None;
+    }
+    let target = Path::new(raw);
+    let candidate = if target.is_absolute() {
+        target.to_path_buf()
+    } else {
+        workspace.join(target)
+    };
+    let canonical = candidate.canonicalize().ok()?;
+    canonical.starts_with(workspace).then_some(canonical)
 }
 
 fn is_outside_workspace_error(error: &anyhow::Error) -> bool {
@@ -609,6 +708,36 @@ fn is_outside_workspace_error(error: &anyhow::Error) -> bool {
     text.contains("path escapes workspace root")
         || text.contains("invalid workspace path: traversal or empty path")
         || text.contains("invalid workspace path: rooted or drive-relative path")
+}
+
+fn path_targets_outside_workspace(workspace: &Workspace, path: &Path) -> bool {
+    if path.as_os_str().is_empty() {
+        return false;
+    }
+    if path.components().any(|part| {
+        matches!(
+            part,
+            std::path::Component::ParentDir
+                | std::path::Component::RootDir
+                | std::path::Component::Prefix(_)
+        )
+    }) && !path.is_absolute()
+    {
+        return true;
+    }
+    if !path.is_absolute() {
+        return false;
+    }
+    let mut probe = path;
+    loop {
+        if probe.exists() {
+            return workspace.resolve_existing(probe).is_err();
+        }
+        let Some(parent) = probe.parent() else {
+            return !path.starts_with(workspace.root());
+        };
+        probe = parent;
+    }
 }
 
 fn unified_diff(path: &Path, old: &str, new: &str) -> String {
@@ -781,7 +910,11 @@ mod tests {
             editor
                 .execute(json!({"command":"view","path":"../outside.txt"}), context())
                 .await,
-            Err(ToolError::Recoverable(_))
+            Err(ToolError::ApprovalRequired {
+                ref message,
+                detail: None,
+                ..
+            }) if message == "access outside workspace declined"
         ));
     }
 
@@ -1260,5 +1393,162 @@ mod tests {
             blocked_again,
             Err(ToolError::ApprovalRequired { .. })
         ));
+    }
+
+    #[tokio::test]
+    async fn outside_workspace_patterns_split_reads_from_writes_and_hide_oracle() {
+        let workspace_dir = TempWorkspace::new();
+        let outside_dir = TempWorkspace::new();
+        let outside_existing = outside_dir.0.join("secret.txt");
+        fs::write(&outside_existing, "secret-token\n").unwrap();
+        let outside_missing = outside_dir.0.join("missing.txt");
+        let editor = Editor::new(Workspace::new(&workspace_dir.0).unwrap(), 1024);
+
+        let view_existing = editor
+            .execute(
+                json!({"command":"view","path":&outside_existing}),
+                context(),
+            )
+            .await;
+        let view_missing = editor
+            .execute(json!({"command":"view","path":&outside_missing}), context())
+            .await;
+        match (&view_existing, &view_missing) {
+            (
+                Err(ToolError::ApprovalRequired {
+                    message: m1,
+                    detail: None,
+                    session_pattern: p1,
+                    ..
+                }),
+                Err(ToolError::ApprovalRequired {
+                    message: m2,
+                    detail: None,
+                    session_pattern: p2,
+                    ..
+                }),
+            ) => {
+                assert_eq!(m1, "access outside workspace declined");
+                assert_eq!(m1, m2);
+                assert!(p1.starts_with("editor-read:"));
+                assert!(p2.starts_with("editor-read:"));
+            }
+            other => panic!("expected opaque ApprovalRequired for both views, got {other:?}"),
+        }
+
+        let edit_miss = editor
+            .execute(
+                json!({"command":"str_replace","path":&outside_existing,"old_str":"wrong","new_str":"x"}),
+                context(),
+            )
+            .await;
+        let edit_nonexistent = editor
+            .execute(
+                json!({"command":"str_replace","path":&outside_missing,"old_str":"wrong","new_str":"x"}),
+                context(),
+            )
+            .await;
+        match (&edit_miss, &edit_nonexistent) {
+            (
+                Err(ToolError::ApprovalRequired {
+                    message: m1,
+                    detail: None,
+                    session_pattern: p1,
+                    ..
+                }),
+                Err(ToolError::ApprovalRequired {
+                    message: m2,
+                    detail: None,
+                    session_pattern: p2,
+                    ..
+                }),
+            ) => {
+                assert_eq!(m1, "access outside workspace declined");
+                assert_eq!(m1, m2);
+                assert!(p1.starts_with("editor-write:"));
+                assert!(p2.starts_with("editor-write:"));
+            }
+            other => {
+                panic!("expected opaque ApprovalRequired for failed outside edits, got {other:?}")
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn protects_nested_case_insensitive_and_worktree_git_dirs() {
+        let temp = TempWorkspace::new();
+        fs::create_dir_all(temp.0.join("sub/.git/hooks")).unwrap();
+        fs::write(temp.0.join("sub/.git/hooks/pre-commit"), "echo 1\n").unwrap();
+        fs::create_dir_all(temp.0.join(".GIT")).unwrap();
+        fs::write(temp.0.join(".GIT/config"), "bare = false\n").unwrap();
+
+        let editor = Editor::new(Workspace::new(&temp.0).unwrap(), 1024);
+        for (path, old) in [
+            ("sub/.git/hooks/pre-commit", "echo 1"),
+            (".GIT/config", "bare = false"),
+        ] {
+            let res = editor
+                .execute(
+                    json!({"command":"str_replace","path":path,"old_str":old,"new_str":"x"}),
+                    context(),
+                )
+                .await;
+            assert!(
+                matches!(
+                    res,
+                    Err(ToolError::ApprovalRequired {
+                        ref session_pattern,
+                        ..
+                    }) if session_pattern.starts_with("editor-write:")
+                ),
+                "expected approval for {path}, got {res:?}"
+            );
+        }
+
+        let worktree = TempWorkspace::new();
+        fs::create_dir_all(worktree.0.join("wt-git")).unwrap();
+        fs::write(worktree.0.join("wt-git/HEAD"), "ref: refs/heads/main\n").unwrap();
+        fs::write(worktree.0.join(".git"), "gitdir: wt-git\n").unwrap();
+
+        let wt_editor = Editor::new(Workspace::new(&worktree.0).unwrap(), 1024);
+        let res = wt_editor
+            .execute(
+                json!({"command":"str_replace","path":"wt-git/HEAD","old_str":"main","new_str":"x"}),
+                context(),
+            )
+            .await;
+        assert!(
+            matches!(
+                res,
+                Err(ToolError::ApprovalRequired {
+                    ref session_pattern,
+                    ..
+                }) if session_pattern.starts_with("editor-write:")
+            ),
+            "expected approval for worktree gitdir, got {res:?}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn str_replace_preserves_private_file_permissions() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let temp = TempWorkspace::new();
+        let secret = temp.0.join("secret.env");
+        fs::write(&secret, "KEY=old\n").unwrap();
+        fs::set_permissions(&secret, fs::Permissions::from_mode(0o600)).unwrap();
+
+        let editor = Editor::new(Workspace::new(&temp.0).unwrap(), 1024);
+        editor
+            .execute(
+                json!({"command":"str_replace","path":"secret.env","old_str":"old","new_str":"new"}),
+                context(),
+            )
+            .await
+            .unwrap();
+        let mode = fs::metadata(&secret).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+        assert_eq!(fs::read_to_string(&secret).unwrap(), "KEY=new\n");
     }
 }

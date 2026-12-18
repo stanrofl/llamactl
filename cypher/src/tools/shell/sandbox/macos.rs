@@ -59,8 +59,10 @@ fn build_seatbelt_profile(policy: &SandboxPolicy) -> Result<String> {
     if let Some(home) = env::var_os("HOME").map(std::path::PathBuf::from) {
         for sub in [
             ".rustup",
-            ".cargo",
-            ".local",
+            ".cargo/bin",
+            ".cargo/registry",
+            ".cargo/git",
+            ".local/bin",
             ".config/git",
             ".nvm",
             ".pyenv",
@@ -77,7 +79,8 @@ fn build_seatbelt_profile(policy: &SandboxPolicy) -> Result<String> {
         "(version 1)\n\
          (deny default)\n\
          (import \"bsd.sb\")\n\
-         (allow process-exec process-fork signal process-info*)\n\
+         (allow process-exec process-fork process-info*)\n\
+         (allow signal (target same-sandbox))\n\
          (allow file-read-metadata)\n\
          (allow file-read*\n",
     );
@@ -103,11 +106,16 @@ fn build_seatbelt_profile(policy: &SandboxPolicy) -> Result<String> {
     profile.push_str(")\n");
 
     if policy.allow_write {
+        let workspace_regex = escape_sbpl_regex(&workspace)?;
         let mut git_deny_subpaths = vec![escape_sbpl_path(&workspace.join(".git"))?];
         if let Some(gitdir) = worktree_gitdir_within_workspace(&workspace) {
             git_deny_subpaths.push(escape_sbpl_path(&gitdir)?);
         }
         profile.push_str("(deny file-write*\n");
+        let _ = writeln!(
+            profile,
+            "    (regex #\"^{workspace_regex}(/.*)?/\\.[gG][iI][tT](/|$)\")"
+        );
         let _ = writeln!(profile, "    (literal \"{}\")", git_deny_subpaths[0]);
         for subpath in git_deny_subpaths {
             let _ = writeln!(profile, "    (subpath \"{subpath}\")");
@@ -155,6 +163,25 @@ fn escape_sbpl_path(path: &Path) -> Result<String> {
     Ok(text.replace('\\', "\\\\").replace('"', "\\\""))
 }
 
+fn escape_sbpl_regex(path: &Path) -> Result<String> {
+    let text = path.to_string_lossy();
+    if text.contains('\0') {
+        bail!("path contains NUL byte");
+    }
+    let mut out = String::with_capacity(text.len());
+    for ch in text.chars() {
+        match ch {
+            '\\' | '.' | '+' | '*' | '?' | '(' | ')' | '|' | '[' | ']' | '{' | '}' | '^' | '$' => {
+                out.push('\\');
+                out.push(ch);
+            }
+            '"' => out.push_str("\\\""),
+            _ => out.push(ch),
+        }
+    }
+    Ok(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::build_seatbelt_profile;
@@ -164,13 +191,35 @@ mod tests {
     #[test]
     fn workspace_write_profile_denies_writes_to_dot_git() {
         let temp = TempWorkspace::new();
+        let special = temp.0.join("dir+name[1].test");
+        std::fs::create_dir_all(&special).unwrap();
         let policy = SandboxPolicy {
-            workspace_root: temp.0.clone(),
+            workspace_root: special,
             allow_network: false,
             allow_write: true,
         };
         let profile = build_seatbelt_profile(&policy).unwrap();
+        assert!(
+            profile.contains("(allow signal (target same-sandbox))"),
+            "{profile}"
+        );
+        assert!(
+            !profile.contains("(allow process-exec process-fork signal"),
+            "{profile}"
+        );
+        assert!(
+            profile.contains("/.local/bin\")") || std::env::var_os("HOME").is_none(),
+            "{profile}"
+        );
+        assert!(!profile.contains("/.local\")"), "{profile}");
+        assert!(!profile.contains("/.cargo\")"), "{profile}");
         assert!(profile.contains("(deny file-write*"), "{profile}");
         assert!(profile.contains("/.git\")"), "{profile}");
+        assert!(
+            profile.contains(r#"(regex #"^"#)
+                && profile.contains(r"dir\+name\[1\]\.test(/.*)?/\.[gG][iI][tT](/|$)")
+                && profile.contains(r#"")"#),
+            "{profile}"
+        );
     }
 }

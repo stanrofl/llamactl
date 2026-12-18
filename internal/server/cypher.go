@@ -67,23 +67,24 @@ func runCypherWithDeps(params CypherParams, deps cypherRunnerDeps) error {
 	if err != nil {
 		return err
 	}
+	if isCypherMetaCommand(params.Args) {
+		return deps.execCypher(binary, params.Args)
+	}
 
 	port := params.Server.Port
 	startedByUs := false
 	fallbackModel := resolvedServerModel(params.Server)
 
-	instances, listErr := deps.listInstances()
+	instances, _ := deps.listInstances()
 	reused := false
-	if listErr == nil {
-		for _, inst := range instances {
-			if inst.Port == port && inst.Status == "running" {
-				reused = true
-				if strings.TrimSpace(inst.Model) != "" {
-					fallbackModel = strings.TrimSpace(inst.Model)
-				}
-				fmt.Printf("%sReusing running %s server on port %d (PID %d).%s\n", terminal.ColorCyan, inst.Engine, port, inst.PID, terminal.ColorReset)
-				break
+	for _, inst := range instances {
+		if inst.Port == port && inst.Status == "running" {
+			reused = true
+			if strings.TrimSpace(inst.Model) != "" {
+				fallbackModel = strings.TrimSpace(inst.Model)
 			}
+			fmt.Printf("%sReusing running %s server on port %d (PID %d).%s\n", terminal.ColorCyan, inst.Engine, port, inst.PID, terminal.ColorReset)
+			break
 		}
 	}
 
@@ -108,7 +109,7 @@ func runCypherWithDeps(params CypherParams, deps cypherRunnerDeps) error {
 		startedByUs = true
 	}
 
-	cypherArgs := buildCypherArgs(params, deps.lookupModel(port), fallbackModel)
+	cypherArgs := buildCypherArgs(params, deps.lookupModel(port), fallbackModel, reused)
 	runErr := deps.execCypher(binary, cypherArgs)
 
 	if params.Ephemeral && startedByUs {
@@ -147,7 +148,7 @@ func resolvedServerContextSize(server CLIParams) int {
 	return 0
 }
 
-func buildCypherArgs(params CypherParams, probedModel, fallbackModel string) []string {
+func buildCypherArgs(params CypherParams, probedModel, fallbackModel string, reused bool) []string {
 	baseURL := fmt.Sprintf("http://localhost:%d/v1", params.Server.Port)
 	args := []string{"--base-url", baseURL}
 
@@ -159,15 +160,36 @@ func buildCypherArgs(params CypherParams, probedModel, fallbackModel string) []s
 		args = append(args, "--model", model)
 	}
 
-	if ctxSize := resolvedServerContextSize(params.Server); ctxSize > 0 {
-		args = append(args, "--context-window", strconv.Itoa(ctxSize))
+	if !hasCypherFlag(params.Args, "--context-window") {
+		if params.Server.ContextSize != nil && *params.Server.ContextSize > 0 {
+			args = append(args, "--context-window", strconv.Itoa(*params.Server.ContextSize))
+		} else if !reused {
+			if ctxSize := resolvedServerContextSize(params.Server); ctxSize > 0 {
+				args = append(args, "--context-window", strconv.Itoa(ctxSize))
+			}
+		}
 	}
 
-	if defaultChatModeProfile(params.Server) && !hasCypherFlag(params.Args, "--mode") {
+	if defaultChatModeProfile(params.Server) &&
+		!hasCypherFlag(params.Args, "--mode") &&
+		!hasCypherFlag(params.Args, "--preset") &&
+		!hasCypherFlag(params.Args, "--resume") {
 		args = append(args, "--mode", "chat")
 	}
 
 	return append(args, params.Args...)
+}
+
+func isCypherMetaCommand(args []string) bool {
+	for _, arg := range args {
+		if arg == "--" {
+			break
+		}
+		if arg == "--help" || arg == "-h" || arg == "--list-sessions" {
+			return true
+		}
+	}
+	return false
 }
 
 func defaultChatModeProfile(server CLIParams) bool {

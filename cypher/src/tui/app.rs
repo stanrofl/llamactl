@@ -655,7 +655,7 @@ impl App {
             let prefix_len = item.replace_prefix.len();
             if char_idx >= prefix_len {
                 let start = char_idx - prefix_len;
-                if line[start..char_idx] == item.replace_prefix {
+                if line.is_char_boundary(start) && line[start..char_idx] == item.replace_prefix {
                     line.replace_range(start..char_idx, &format!("{} ", item.insertion));
                     let new_text = lines.join("\n");
                     self.set_textarea_text(&new_text);
@@ -1019,7 +1019,11 @@ fn at_token_at_cursor(textarea: &TextArea<'static>) -> Option<String> {
         .nth(col)
         .map_or(line.len(), |(idx, _)| idx);
     let before = &line[..byte_idx];
-    let token_start = before.rfind(char::is_whitespace).map_or(0, |idx| idx + 1);
+    let token_start = before
+        .char_indices()
+        .rev()
+        .find(|(_, ch)| ch.is_whitespace())
+        .map_or(0, |(idx, ch)| idx + ch.len_utf8());
     let token = &before[token_start..];
     token.starts_with('@').then(|| token.to_owned())
 }
@@ -1474,5 +1478,31 @@ mod tests {
         app.set_textarea_text("hello\\\\");
         app.textarea.move_cursor(tui_textarea::CursorMove::End);
         assert_eq!(app.key(key(KeyCode::Enter)), Action::Submit);
+    }
+
+    #[test]
+    fn completions_handle_multibyte_unicode_whitespace_without_panicking() {
+        let mut app = App::new("local".into(), "bash".into());
+        app.workspace_files = vec!["src/lib.rs".into(), "Cargo.toml".into()];
+
+        app.set_textarea_text("hello\u{00A0}");
+        app.textarea.move_cursor(tui_textarea::CursorMove::End);
+        assert!(app.completions().is_empty());
+
+        app.set_textarea_text("hello\u{00A0}@src");
+        app.textarea.move_cursor(tui_textarea::CursorMove::End);
+        let items = app.completions();
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].insertion, "@src/lib.rs");
+        app.key(key(KeyCode::Tab));
+        assert_eq!(app.input_text(), "hello\u{00A0}@src/lib.rs ");
+
+        app.set_textarea_text("检查\u{3000}@Cargo");
+        app.textarea.move_cursor(tui_textarea::CursorMove::End);
+        let items = app.completions();
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].insertion, "@Cargo.toml");
+        app.key(key(KeyCode::Tab));
+        assert_eq!(app.input_text(), "检查\u{3000}@Cargo.toml ");
     }
 }

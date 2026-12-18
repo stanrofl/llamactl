@@ -47,29 +47,22 @@ func isSplashHost(goos, goarch string) bool {
 	return goos == "darwin" && goarch == "arm64"
 }
 
-func resolveEngine(configEngine, overrideEngine, goos, goarch string) (string, bool, error) {
+func resolveEngine(preferSplash bool, overrideEngine, goos, goarch string) (string, error) {
 	overrideEngine = strings.TrimSpace(overrideEngine)
 	if overrideEngine != "" {
 		if !IsSupportedEngine(overrideEngine) {
-			return "", false, fmt.Errorf("invalid engine %q. Must be one of: %s", overrideEngine, strings.Join(SupportedEngines(), ", "))
+			return "", fmt.Errorf("invalid engine %q. Must be one of: %s", overrideEngine, strings.Join(SupportedEngines(), ", "))
 		}
 		if overrideEngine == EngineSplash && !isSplashHost(goos, goarch) {
-			return "", false, fmt.Errorf("splash is only supported on Apple Silicon (darwin/arm64), not %s/%s", goos, goarch)
+			return "", fmt.Errorf("splash is only supported on Apple Silicon (darwin/arm64), not %s/%s", goos, goarch)
 		}
-		return overrideEngine, false, nil
+		return overrideEngine, nil
 	}
 
-	resolved := strings.TrimSpace(configEngine)
-	if resolved == "" {
-		return EngineLlamaCPP, false, nil
+	if preferSplash && isSplashHost(goos, goarch) {
+		return EngineSplash, nil
 	}
-	if !IsSupportedEngine(resolved) {
-		return "", false, fmt.Errorf("invalid preset engine %q", resolved)
-	}
-	if resolved == EngineSplash && !isSplashHost(goos, goarch) {
-		return EngineLlamaCPP, true, nil
-	}
-	return resolved, false, nil
+	return EngineLlamaCPP, nil
 }
 
 // Run starts the configured inference engine with the given parameters.
@@ -77,19 +70,16 @@ func Run(params CLIParams) error {
 	customModel := strings.TrimSpace(params.Model)
 	config, ok := modelConfigs[params.Type]
 	if customModel != "" {
-		config = ModelConfig{Engine: EngineLlamaCPP, Model: customModel}
+		config = ModelConfig{Model: customModel}
 		ok = true
 	}
 	if !ok {
 		return fmt.Errorf("unknown model type: %s", params.Type)
 	}
 
-	selectedEngine, fellBack, err := resolveEngine(config.Engine, params.Engine, runtime.GOOS, runtime.GOARCH)
+	selectedEngine, err := resolveEngine(config.Splash != nil, params.Engine, runtime.GOOS, runtime.GOARCH)
 	if err != nil {
 		return err
-	}
-	if fellBack {
-		fmt.Printf("%sPreset %q targets splash, which requires Apple Silicon; falling back to %s on %s/%s.%s\n", terminal.ColorYellow, params.Type, selectedEngine, runtime.GOOS, runtime.GOARCH, terminal.ColorReset)
 	}
 
 	var binary string

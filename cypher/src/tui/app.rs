@@ -155,6 +155,7 @@ pub struct App {
     streamed_chars: usize,
     active_tool_started: Option<Instant>,
     active_tool_label: Option<String>,
+    background_label: Option<String>,
     turn_tools: usize,
     input_history: Vec<String>,
     history_cursor: Option<usize>,
@@ -193,6 +194,7 @@ impl App {
             streamed_chars: 0,
             active_tool_started: None,
             active_tool_label: None,
+            background_label: None,
             turn_tools: 0,
             input_history: Vec::new(),
             history_cursor: None,
@@ -346,6 +348,9 @@ impl App {
             .turn_started
             .map(|started| format!("{:.1}s", started.elapsed().as_secs_f64()))
             .unwrap_or_else(|| "0.0s".to_owned());
+        if let Some(label) = self.background_label.as_deref() {
+            return Some(format!("{label} ({elapsed})"));
+        }
         if let Some(tool) = self.active_tool_label.as_deref() {
             return Some(format!("Running {tool} ({elapsed})"));
         }
@@ -424,8 +429,23 @@ impl App {
         self.streamed_chars = 0;
         self.active_tool_started = None;
         self.active_tool_label = None;
+        self.background_label = None;
         self.turn_tools = 0;
         self.push(EntryKind::User, prompt);
+    }
+
+    pub fn begin_background_task(&mut self, label: impl Into<String>) {
+        self.active = true;
+        self.scroll = 0;
+        self.completion_index = 0;
+        self.spinner_frame = 0;
+        self.turn_started = Some(Instant::now());
+        self.first_token_at = None;
+        self.streamed_chars = 0;
+        self.active_tool_started = None;
+        self.active_tool_label = None;
+        self.background_label = Some(label.into());
+        self.turn_tools = 0;
     }
 
     /// Shows the approval modal for `prompt`.
@@ -820,6 +840,7 @@ impl App {
                 self.finish_telemetry();
                 self.active_tool_started = None;
                 self.active_tool_label = None;
+                self.background_label = None;
                 self.settle_running_tool(ToolState::Failed, None);
                 self.invalidate_last_height();
                 self.active = false;
@@ -830,6 +851,7 @@ impl App {
                 self.finish_telemetry();
                 self.active_tool_started = None;
                 self.active_tool_label = None;
+                self.background_label = None;
                 self.settle_running_tool(ToolState::Failed, None);
                 self.invalidate_last_height();
                 self.active = false;
@@ -844,6 +866,7 @@ impl App {
             }
             AgentEvent::Completed => {
                 let turn_elapsed = self.turn_started.map(|started| started.elapsed());
+                let background = self.background_label.take().is_some();
                 self.finish_telemetry();
                 self.active_tool_started = None;
                 self.active_tool_label = None;
@@ -851,6 +874,9 @@ impl App {
                 self.invalidate_last_height();
                 self.active = false;
                 self.approval = None;
+                if background {
+                    return;
+                }
                 let mut parts = vec!["Turn complete".to_owned()];
                 if let Some(elapsed) = turn_elapsed.filter(|d| d.as_millis() >= 100) {
                     parts.push(format!("{:.1}s", elapsed.as_secs_f64()));

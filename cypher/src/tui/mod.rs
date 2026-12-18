@@ -823,33 +823,57 @@ async fn submit(
             "/compact" => {
                 let context_window = agent.context_window().unwrap_or(128_000);
                 let model = agent.model();
-                let mut locked = session.lock().await;
-                let cancel = CancellationToken::new();
-                match compact::compact_session(
-                    agent.provider().as_ref(),
-                    &model,
-                    &mut locked,
-                    context_window,
-                    &cancel,
-                )
-                .await
-                {
-                    Ok(Some(stats)) => {
-                        app.current_tokens = locked.current_tokens();
-                        app.push(
-                            EntryKind::Status,
-                            format!(
-                                "Compacted context: {} -> {} tokens ({} messages summarized)",
-                                stats.before_tokens, stats.after_tokens, stats.compacted_messages
-                            ),
-                        );
+                app.begin_background_task("Compacting context…");
+                let token = CancellationToken::new();
+                let handle = tokio::spawn({
+                    let agent = agent.clone();
+                    let session = session.clone();
+                    let sender = sender.clone();
+                    let cancellation = token.clone();
+                    async move {
+                        let mut locked = session.lock().await;
+                        match compact::compact_session(
+                            agent.provider().as_ref(),
+                            &model,
+                            &mut locked,
+                            context_window,
+                            &cancellation,
+                        )
+                        .await
+                        {
+                            Ok(Some(stats)) => {
+                                let _ = sender
+                                    .send(AgentEvent::Status(format!(
+                                        "Compacted context: {} -> {} tokens ({} messages summarized)",
+                                        stats.before_tokens,
+                                        stats.after_tokens,
+                                        stats.compacted_messages
+                                    )))
+                                    .await;
+                                let _ = sender.send(AgentEvent::Completed).await;
+                                Ok(TurnOutcome::Completed)
+                            }
+                            Ok(None) => {
+                                let _ = sender
+                                    .send(AgentEvent::Status("Nothing to compact".to_owned()))
+                                    .await;
+                                let _ = sender.send(AgentEvent::Completed).await;
+                                Ok(TurnOutcome::Completed)
+                            }
+                            Err(_) if cancellation.is_cancelled() => {
+                                let _ = sender.send(AgentEvent::Cancelled).await;
+                                Ok(TurnOutcome::Cancelled)
+                            }
+                            Err(error) => {
+                                let err =
+                                    AgentError::Runtime(format!("Compaction failed: {error:#}"));
+                                let _ = sender.send(AgentEvent::Error(err.clone())).await;
+                                Err(err)
+                            }
+                        }
                     }
-                    Ok(None) => app.push(EntryKind::Status, "Nothing to compact".to_owned()),
-                    Err(error) => {
-                        app.push(EntryKind::Error, format!("Compaction failed: {error:#}"))
-                    }
-                }
-                return SubmitOutcome::None;
+                });
+                return SubmitOutcome::Turn((token, handle));
             }
             "/model" => {
                 if arg.is_empty() {
@@ -1879,5 +1903,58 @@ mod tests {
             .await;
         assert!(matches!(res, Err(ToolError::ApprovalRequired { .. })));
         assert!(!temp.0.join("blocked.txt").exists());
+    }
+
+    #[tokio::test]
+    async fn compact_command_runs_asynchronously_and_can_be_cancelled_with_ctrl_c() {
+        let (started_tx, mut started_rx) = mpsc::unbounded_channel();
+        let provider = Arc::new(PendingTurn {
+            started: started_tx,
+        });
+        let agent = Arc::new(Agent::new(provider, "local", 4).with_context_window(16_000));
+        let mut session_val = Session::new("sys", ToolRegistry::default());
+        session_val.push_message(Message::User {
+            content: "first".into(),
+        });
+        session_val.push_message(Message::Assistant {
+            content: Some("a".repeat(2000)),
+            reasoning_content: None,
+            tool_calls: vec![],
+        });
+        session_val.push_message(Message::User {
+            content: "second".into(),
+        });
+        session_val.push_message(Message::Assistant {
+            content: Some("ok".into()),
+            reasoning_content: None,
+            tool_calls: vec![],
+        });
+        let session = Arc::new(Mutex::new(session_val));
+        let (sender, driver) = spawn_driver(agent, session, no_approvals());
+
+        submit(&sender, "/compact");
+        tokio::time::timeout(Duration::from_secs(2), started_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        sender
+            .send(Ok(Event::Key(KeyEvent::new(
+                KeyCode::Char('c'),
+                KeyModifiers::CONTROL,
+            ))))
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        send_key(&sender, KeyCode::Esc);
+
+        let app = tokio::time::timeout(Duration::from_secs(3), driver)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert!(!app.active);
+        assert!(app
+            .entries
+            .iter()
+            .any(|e| e.text.contains("Turn cancelled")));
     }
 }

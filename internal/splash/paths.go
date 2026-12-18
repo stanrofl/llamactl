@@ -156,7 +156,9 @@ func findInstalledSplash(paths splashPaths, goos, goarch string, lookPath execut
 	if !isSupportedPlatform(goos, goarch) {
 		return splashInstallation{}, fmt.Errorf("splash is only supported on Apple Silicon (darwin/arm64), not %s/%s", goos, goarch)
 	}
-	if validateSplashCheckout(paths.repoDir) == nil && validateInstalledArtifacts(paths) == nil {
+	sourceCheckoutErr := validateSplashCheckout(paths.repoDir)
+	sourceArtifactsErr := validateInstalledArtifacts(paths)
+	if sourceCheckoutErr == nil && sourceArtifactsErr == nil {
 		return splashInstallation{
 			kind:           installKindSource,
 			repoDir:        paths.repoDir,
@@ -181,7 +183,10 @@ func findInstalledSplash(paths splashPaths, goos, goarch string, lookPath execut
 			}, nil
 		}
 	}
-	return splashInstallation{}, validateInstalledArtifacts(paths)
+	if sourceArtifactsErr != nil {
+		return splashInstallation{}, sourceArtifactsErr
+	}
+	return splashInstallation{}, fmt.Errorf("splash source checkout is incomplete; run 'llamactl install --engine splash': %w", sourceCheckoutErr)
 }
 
 func managedInstallation() (splashInstallation, error) {

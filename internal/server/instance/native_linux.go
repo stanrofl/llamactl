@@ -25,6 +25,7 @@ func inspectProcess(pid int) (processIdentity, error) {
 		// A live zombie also loses its exe link; distinguish it from a query failure.
 		return processIdentity{}, processExecutableQueryError(pid, started, err, linuxProcessStart)
 	}
+	executable = normalizeLinuxExecutablePath(executable)
 	if !filepath.IsAbs(executable) {
 		return processIdentity{}, fmt.Errorf("non-absolute executable for process %d: %q", pid, executable)
 	}
@@ -36,7 +37,15 @@ func inspectProcess(pid int) (processIdentity, error) {
 		return processIdentity{}, fmt.Errorf("process %d was replaced: %w", pid, errProcessNotFound)
 	}
 	// /proc/PID/exe resolves the executable itself, rather than the invocation symlink.
-	return processIdentity{Executable: filepath.Clean(executable), Started: started}, nil
+	return processIdentity{Executable: executable, Started: started}, nil
+}
+
+func normalizeLinuxExecutablePath(raw string) string {
+	cleaned := strings.TrimSuffix(raw, " (deleted)")
+	if cleaned == "" {
+		return ""
+	}
+	return filepath.Clean(cleaned)
 }
 
 func linuxProcessStart(pid int) (string, error) {

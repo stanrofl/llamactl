@@ -5,6 +5,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"runtime"
 	"strings"
 	"testing"
 
@@ -397,6 +398,9 @@ func TestUpdateSplashRequiresInstalledArtifacts(t *testing.T) {
 }
 
 func TestResolvedLaunchTargetResolvesParentDirSymlink(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("Splash is Apple Silicon only and os.Symlink requires elevated privileges on Windows")
+	}
 	root := t.TempDir()
 	cellarDir := filepath.Join(root, "Cellar", "splash", "1.7.8")
 	optLink := filepath.Join(root, "opt", "splash")

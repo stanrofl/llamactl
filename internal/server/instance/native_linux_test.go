@@ -47,3 +47,22 @@ func TestNativeLinuxStartToken(t *testing.T) {
 		}
 	}
 }
+
+func TestNativeLinuxNormalizeExecutablePath(t *testing.T) {
+	tests := []struct {
+		raw  string
+		want string
+	}{
+		{raw: "/usr/local/bin/llama-server", want: "/usr/local/bin/llama-server"},
+		{raw: "/home/user/workspace/llama.cpp/build/bin/llama-server (deleted)", want: "/home/user/workspace/llama.cpp/build/bin/llama-server"},
+		{raw: "/opt/splash/0.1.0//python3 (deleted)", want: "/opt/splash/0.1.0/python3"},
+		{raw: "relative/llama-server (deleted)", want: "relative/llama-server"},
+		{raw: " (deleted)", want: ""},
+		{raw: "", want: ""},
+	}
+	for _, test := range tests {
+		if got := normalizeLinuxExecutablePath(test.raw); got != test.want {
+			t.Errorf("normalizeLinuxExecutablePath(%q) = %q, want %q", test.raw, got, test.want)
+		}
+	}
+}

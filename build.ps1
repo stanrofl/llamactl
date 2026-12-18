@@ -9,6 +9,21 @@ param (
 
 $ErrorActionPreference = "Stop"
 
+function Invoke-NativeCommand {
+    param (
+        [Parameter(Mandatory = $true)]
+        [scriptblock]$Command
+    )
+    $prevPreference = $ErrorActionPreference
+    $ErrorActionPreference = "Continue"
+    try {
+        & $Command
+    }
+    finally {
+        $ErrorActionPreference = $prevPreference
+    }
+}
+
 $ProjectRoot = (Resolve-Path -LiteralPath $PSScriptRoot).Path
 $BinaryName = "llamactl.exe"
 
@@ -31,7 +46,7 @@ if (-not (Get-Command go -ErrorAction SilentlyContinue)) {
     Write-Host "Error: Go is not installed or not in PATH." -ForegroundColor Red
     exit 1
 }
-$goVersion = go version 2>&1
+$goVersion = Invoke-NativeCommand { go version 2>&1 }
 if ($LASTEXITCODE -ne 0) {
     Write-Host "Error: Go failed to run: $goVersion" -ForegroundColor Red
     exit 1
@@ -43,7 +58,7 @@ if (-not (Get-Command cargo -ErrorAction SilentlyContinue)) {
     Write-Host "Error: Cargo is not installed or not in PATH." -ForegroundColor Red
     exit 1
 }
-$cargoVersion = cargo --version 2>&1
+$cargoVersion = Invoke-NativeCommand { cargo --version 2>&1 }
 if ($LASTEXITCODE -ne 0) {
     Write-Host "Error: Cargo failed to run: $cargoVersion" -ForegroundColor Red
     exit 1
@@ -88,7 +103,7 @@ Write-Host "Version: $version" -ForegroundColor DarkGray
 $buildExitCode = 0
 Push-Location $ProjectRoot
 try {
-    go build $buildFlags ./cmd/llamactl
+    Invoke-NativeCommand { go build $buildFlags ./cmd/llamactl }
     $buildExitCode = $LASTEXITCODE
 }
 finally {
@@ -103,7 +118,7 @@ Write-Host ""
 Write-Host "Building cypher..." -ForegroundColor Yellow
 $cypherManifest = Join-Path $ProjectRoot "cypher\Cargo.toml"
 Write-Host "Running: cargo build --release --locked --manifest-path $cypherManifest" -ForegroundColor Gray
-cargo build --release --locked --manifest-path $cypherManifest
+Invoke-NativeCommand { cargo build --release --locked --manifest-path $cypherManifest }
 if ($LASTEXITCODE -ne 0) {
     Write-Host "cypher build failed." -ForegroundColor Red
     exit 1

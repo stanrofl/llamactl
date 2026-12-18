@@ -87,8 +87,10 @@ fi
 
 if [ "$release" -eq 1 ]; then
     cypher_out="$resolved_out_dir/cypher"
-    cp "$project_root/cypher/target/release/cypher" "$cypher_out"
-    chmod +x "$cypher_out"
+    cypher_tmp="$resolved_out_dir/.cypher.tmp.$$"
+    cp "$project_root/cypher/target/release/cypher" "$cypher_tmp"
+    chmod +x "$cypher_tmp"
+    mv -f "$cypher_tmp" "$cypher_out"
 else
     cypher_out="$project_root/cypher/target/release/cypher"
 fi

@@ -330,18 +330,21 @@ fn draw_approval_modal(frame: &mut Frame<'_>, area: Rect, prompt: &ApprovalPromp
             .fg(Color::Yellow)
             .add_modifier(Modifier::BOLD),
     )));
+    let summary = super::app::display_inline_text(&prompt.summary);
+    let session_pattern = super::app::display_inline_text(&prompt.session_pattern);
     body.push(Line::from(vec![
         Span::styled("Target:  ", Style::default().fg(MUTED)),
-        Span::styled(prompt.summary.clone(), Style::default().fg(Color::Reset)),
+        Span::styled(summary, Style::default().fg(Color::Reset)),
     ]));
     body.push(Line::from(vec![
         Span::styled("Session: ", Style::default().fg(MUTED)),
-        Span::styled(prompt.session_pattern.clone(), Style::default().fg(ACCENT)),
+        Span::styled(session_pattern, Style::default().fg(ACCENT)),
     ]));
     if let Some(detail) = prompt.detail.as_deref().filter(|d| !d.is_empty()) {
+        let detail = super::app::display_text(detail.to_owned());
         body.push(Line::raw(""));
         if detail.contains("@@ ") || detail.starts_with("--- ") {
-            for line in diff_lines(detail).into_iter().take(16) {
+            for line in diff_lines(&detail).into_iter().take(16) {
                 body.push(line);
             }
         } else {
@@ -1498,5 +1501,39 @@ mod tests {
         let expanded = screen(&terminal);
         assert!(expanded.contains("1: fn add() {}"), "{expanded}");
         assert!(expanded.contains("2: // line two"), "{expanded}");
+    }
+
+    #[test]
+    fn approval_modal_strips_ansi_and_control_sequences() {
+        let mut app = App::new("local".into(), "bash".into());
+        app.request_approval(ApprovalPrompt {
+            call: crate::llm::ToolCall::new("1".into(), "bash".into(), "{}".into()),
+            kind: ApprovalKind::PreCall,
+            summary: "bash: echo \x1b[31mhacked\x1b[0m\r\nnext".into(),
+            detail: Some("echo \x1b]52;c;AAAA\x07ok\r\nline2".into()),
+            session_pattern: "bash:echo\x1b[2J".into(),
+        });
+        let stored = app.approval.as_ref().unwrap();
+        assert!(!stored.summary.contains('\x1b') && !stored.summary.contains('\r'));
+        assert!(!stored.summary.contains('\n'));
+        assert!(!stored.session_pattern.contains('\x1b'));
+        assert!(stored
+            .detail
+            .as_deref()
+            .is_some_and(|d| !d.contains('\x1b') && !d.contains('\x07') && !d.contains('\r')));
+
+        // Also verify direct field assignment is sanitized during draw.
+        app.approval = Some(ApprovalPrompt {
+            call: crate::llm::ToolCall::new("2".into(), "bash".into(), "{}".into()),
+            kind: ApprovalKind::SandboxEscalation,
+            summary: "cmd \x1b[31mred".into(),
+            detail: Some("det \x1b]52;c;x\x07end".into()),
+            session_pattern: "pat\x1b[0m".into(),
+        });
+        let mut terminal = Terminal::new(TestBackend::new(90, 24)).unwrap();
+        terminal.draw(|frame| draw(frame, &mut app)).unwrap();
+        let rendered = screen(&terminal);
+        assert!(!rendered.contains('\x1b') && !rendered.contains('\x07'));
+        assert!(rendered.contains("cmd  [31mred"), "{rendered}");
     }
 }

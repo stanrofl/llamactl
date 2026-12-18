@@ -429,7 +429,10 @@ impl App {
     }
 
     /// Shows the approval modal for `prompt`.
-    pub fn request_approval(&mut self, prompt: ApprovalPrompt) {
+    pub fn request_approval(&mut self, mut prompt: ApprovalPrompt) {
+        prompt.summary = display_inline_text(&prompt.summary);
+        prompt.session_pattern = display_inline_text(&prompt.session_pattern);
+        prompt.detail = prompt.detail.map(display_text);
         self.approval = Some(prompt);
         self.scroll = 0;
     }
@@ -1028,11 +1031,24 @@ fn at_token_at_cursor(textarea: &TextArea<'static>) -> Option<String> {
     token.starts_with('@').then(|| token.to_owned())
 }
 
-fn display_text(text: String) -> String {
+pub(super) fn display_text(text: String) -> String {
     text.chars()
         .filter(|character| *character != '\r')
         .map(|character| {
             if character.is_control() && character != '\n' {
+                ' '
+            } else {
+                character
+            }
+        })
+        .collect()
+}
+
+pub(super) fn display_inline_text(text: &str) -> String {
+    text.chars()
+        .filter(|character| *character != '\r')
+        .map(|character| {
+            if character.is_control() {
                 ' '
             } else {
                 character

@@ -44,7 +44,7 @@
 
 ### Approval Prompts
 
-When confirmation is enabled (`--confirm`), a sandboxed command hits a permission/network block, or the editor is asked to modify `.git/` or access a file outside the workspace root, `cypher` opens an approval prompt with three choices:
+When confirmation is enabled (`--confirm`), a sandboxed command hits a permission/network block, or the editor is asked to write in `read-only` sandbox mode, modify `.git/`, or access a file outside the workspace root, `cypher` opens an approval prompt with three choices:
 
 - `[y]` Allow once
 - `[a]` Allow for the rest of the session (tracked by subcommand-scoped command pattern—or exact command for pipelines/wrappers—or by file path)
@@ -54,7 +54,7 @@ When confirmation is enabled (`--confirm`), a sandboxed command hits a permissio
 
 In `agent` mode (the default), `cypher` injects `<environment_context>` plus any discovered `AGENTS.override.md` / `AGENTS.md` instructions into the model request and gives the model four built-in tools (in `chat` mode, no tools or workspace instructions are injected or prewarmed):
 
-- **Editor (`str_replace_editor`):** `view` (line-numbered), `create`, `str_replace`, and `insert` with atomic file writes and unified diff previews. Access is confined to `--root`, and writes inside `.git/` require approval unless already escalated.
+- **Editor (`str_replace_editor`):** `view` (line-numbered), `create`, `str_replace`, and `insert` with atomic file writes and unified diff previews. Access is confined to `--root`; writes in `read-only` sandbox mode or inside `.git/` require approval (and are declined in headless non-interactive mode) unless already escalated.
 - **Shell (`bash` / `pwsh`):** Persistent `bash` (Unix) or `pwsh` (Windows) session with streaming output, timeouts, and output truncation (`max_tool_output_bytes`).
 - **Glob (`glob`):** Workspace-confined recursive file finder supporting `*`, `**`, and `?` while respecting `.gitignore` and `.git/info/exclude`.
 - **Grep (`grep`):** Workspace-confined UTF-8 text search supporting literal text, `|`, `^`, `$`, `.*`, glob filters, and case-insensitive matching while respecting `.gitignore` and `.git/info/exclude`.
@@ -62,7 +62,7 @@ In `agent` mode (the default), `cypher` injects `<environment_context>` plus any
 ### Sandbox Modes
 
 - `workspace-write` *(default)*: Allows writes inside the workspace root and `/tmp`, blocks network access, and permits read access to system/toolchain paths and the workspace.
-- `read-only`: Denies writes and network access.
+- `read-only`: Denies writes (editor writes require explicit approval and are declined in non-interactive mode) and network access.
 - `off`: Disables OS-level sandboxing.
 
 **Platform behavior:**

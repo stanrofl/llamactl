@@ -322,7 +322,7 @@ fn draw_approval_modal(frame: &mut Frame<'_>, area: Rect, prompt: &ApprovalPromp
     let heading = match prompt.kind {
         ApprovalKind::PreCall => "Confirm tool call",
         ApprovalKind::SandboxEscalation => "Sandbox blocked command — re-run unsandboxed?",
-        ApprovalKind::OutsideWorkspace => "Outside-workspace editor access",
+        ApprovalKind::OutsideWorkspace => "Editor access requires approval",
     };
     body.push(Line::from(Span::styled(
         heading,

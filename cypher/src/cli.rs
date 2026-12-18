@@ -423,10 +423,10 @@ pub(crate) fn registered_tools(
         .with_sandbox_mode(workspace_cfg.sandbox_mode),
     );
     tools.register(shell.clone())?;
-    tools.register(Arc::new(Editor::new(
-        workspace.clone(),
-        workspace_cfg.max_tool_output_bytes,
-    )))?;
+    tools.register(Arc::new(
+        Editor::new(workspace.clone(), workspace_cfg.max_tool_output_bytes)
+            .with_sandbox_mode(shell.sandbox_mode_handle()),
+    ))?;
     tools.register(Arc::new(GlobTool::new(
         workspace.clone(),
         workspace_cfg.max_tool_output_bytes,

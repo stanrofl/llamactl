@@ -980,11 +980,15 @@ async fn switch_mode(
                 let ws = Workspace::new(&state.workspace.root)?;
                 let mut rebuilt = ToolRegistry::default();
                 let active_sh = state.shell.as_ref().unwrap().clone();
+                let sandbox_mode = active_sh.sandbox_mode_handle();
                 rebuilt.register(active_sh)?;
-                rebuilt.register(Arc::new(crate::tools::editor::Editor::new(
-                    ws.clone(),
-                    state.workspace.max_tool_output_bytes,
-                )))?;
+                rebuilt.register(Arc::new(
+                    crate::tools::editor::Editor::new(
+                        ws.clone(),
+                        state.workspace.max_tool_output_bytes,
+                    )
+                    .with_sandbox_mode(sandbox_mode),
+                ))?;
                 rebuilt.register(Arc::new(crate::tools::search::GlobTool::new(
                     ws.clone(),
                     state.workspace.max_tool_output_bytes,

@@ -2,6 +2,7 @@ use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, RwLock};
 
 use anyhow::{bail, Context, Result};
 use async_trait::async_trait;
@@ -10,6 +11,7 @@ use serde_json::{json, Value};
 use similar::TextDiff;
 
 use super::{Tool, ToolContext, ToolDefinition, ToolError, ToolResponse};
+use crate::config::SandboxMode;
 use crate::workspace::Workspace;
 
 static NEXT_REPLACEMENT: AtomicU64 = AtomicU64::new(0);
@@ -22,6 +24,7 @@ const SNIPPET_CONTEXT: usize = 3;
 pub struct Editor {
     workspace: Workspace,
     max_output_bytes: usize,
+    sandbox_mode: Arc<RwLock<SandboxMode>>,
 }
 
 impl Editor {
@@ -29,7 +32,13 @@ impl Editor {
         Self {
             workspace,
             max_output_bytes,
+            sandbox_mode: Arc::new(RwLock::new(SandboxMode::WorkspaceWrite)),
         }
+    }
+
+    pub fn with_sandbox_mode(mut self, sandbox_mode: Arc<RwLock<SandboxMode>>) -> Self {
+        self.sandbox_mode = sandbox_mode;
+        self
     }
 
     fn read_text(&self, path: &Path, allow_outside: bool) -> Result<(PathBuf, String)> {
@@ -321,6 +330,11 @@ impl Editor {
             if let Some(approval) = self.git_write_approval(&command) {
                 return Err(approval);
             }
+            if *self.sandbox_mode.read().unwrap() == SandboxMode::ReadOnly {
+                if let Some(approval) = self.read_only_write_approval(&command)? {
+                    return Err(approval);
+                }
+            }
         }
         let result = match &command {
             EditorCommand::View { path, view_range } => self.view(path, *view_range, escalated),
@@ -423,6 +437,88 @@ impl Editor {
                 })
             }
         }
+    }
+
+    fn read_only_write_approval(
+        &self,
+        command: &EditorCommand,
+    ) -> std::result::Result<Option<ToolError>, ToolError> {
+        let approval = match command {
+            EditorCommand::View { .. } => return Ok(None),
+            EditorCommand::Create { path, file_text } => {
+                if file_text.contains('\0') {
+                    return Err(ToolError::Recoverable(
+                        "file_text must be UTF-8 text without NUL bytes".into(),
+                    ));
+                }
+                let resolved = match self.workspace.resolve_new_file(path) {
+                    Ok(resolved) => resolved,
+                    Err(error) if is_outside_workspace_error(&error) => return Ok(None),
+                    Err(error) => return Err(ToolError::Recoverable(format!("{error:#}"))),
+                };
+                let preview = unified_diff(&resolved, "", file_text);
+                ToolError::ApprovalRequired {
+                    message: format!(
+                        "write in read-only sandbox declined for {}",
+                        resolved.display()
+                    ),
+                    summary: format!("create {}", resolved.display()),
+                    detail: Some(preview),
+                    session_pattern: format!("editor-write:{}", resolved.display()),
+                }
+            }
+            EditorCommand::StrReplace {
+                path,
+                old_str,
+                new_str,
+            } => {
+                let (resolved, _, _, _, diff) =
+                    match self.plan_str_replace(path, old_str, new_str, false) {
+                        Ok(planned) => planned,
+                        Err(error) if is_outside_workspace_error(&error) => return Ok(None),
+                        Err(error) => return Err(ToolError::Recoverable(format!("{error:#}"))),
+                    };
+                ToolError::ApprovalRequired {
+                    message: format!(
+                        "write in read-only sandbox declined for {}",
+                        resolved.display()
+                    ),
+                    summary: format!("str_replace {}", resolved.display()),
+                    detail: Some(diff),
+                    session_pattern: format!("editor-write:{}", resolved.display()),
+                }
+            }
+            EditorCommand::Insert {
+                path,
+                insert_line,
+                new_str,
+                expected_before,
+                expected_after,
+            } => {
+                let (resolved, _, _, _, diff) = match self.plan_insert(
+                    path,
+                    *insert_line,
+                    new_str,
+                    expected_before.as_deref(),
+                    expected_after.as_deref(),
+                    false,
+                ) {
+                    Ok(planned) => planned,
+                    Err(error) if is_outside_workspace_error(&error) => return Ok(None),
+                    Err(error) => return Err(ToolError::Recoverable(format!("{error:#}"))),
+                };
+                ToolError::ApprovalRequired {
+                    message: format!(
+                        "write in read-only sandbox declined for {}",
+                        resolved.display()
+                    ),
+                    summary: format!("insert {}", resolved.display()),
+                    detail: Some(diff),
+                    session_pattern: format!("editor-write:{}", resolved.display()),
+                }
+            }
+        };
+        Ok(Some(approval))
     }
 
     fn outside_workspace_approval(&self, command: &EditorCommand) -> Option<ToolError> {
@@ -1058,5 +1154,111 @@ mod tests {
             .await
             .unwrap();
         assert!(!ok.is_error);
+    }
+
+    #[tokio::test]
+    async fn read_only_sandbox_requires_approval_for_writes_and_allows_views() {
+        let temp = TempWorkspace::new();
+        let file_path = temp.0.join("notes.txt");
+        fs::write(&file_path, "one\ntwo\n").unwrap();
+
+        let sandbox_mode = Arc::new(RwLock::new(SandboxMode::ReadOnly));
+        let editor = Editor::new(Workspace::new(&temp.0).unwrap(), 1024)
+            .with_sandbox_mode(Arc::clone(&sandbox_mode));
+
+        let viewed = editor
+            .execute(json!({"command":"view","path":"notes.txt"}), context())
+            .await
+            .unwrap();
+        assert!(viewed.content.contains("1: one"));
+
+        let created = editor
+            .execute(
+                json!({"command":"create","path":"new.txt","file_text":"hello\n"}),
+                context(),
+            )
+            .await;
+        assert!(matches!(
+            created,
+            Err(ToolError::ApprovalRequired {
+                detail: Some(ref diff),
+                ref session_pattern,
+                ..
+            }) if diff.contains("+hello") && session_pattern.starts_with("editor-write:")
+        ));
+        assert!(!temp.0.join("new.txt").exists());
+
+        let replaced = editor
+            .execute(
+                json!({"command":"str_replace","path":"notes.txt","old_str":"two","new_str":"TWO"}),
+                context(),
+            )
+            .await;
+        assert!(matches!(
+            replaced,
+            Err(ToolError::ApprovalRequired {
+                detail: Some(ref diff),
+                ref session_pattern,
+                ..
+            }) if diff.contains("+TWO") && session_pattern.starts_with("editor-write:")
+        ));
+        assert_eq!(fs::read_to_string(&file_path).unwrap(), "one\ntwo\n");
+
+        let inserted = editor
+            .execute(
+                json!({"command":"insert","path":"notes.txt","insert_line":1,"new_str":"mid","expected_before":"one","expected_after":"two"}),
+                context(),
+            )
+            .await;
+        assert!(matches!(
+            inserted,
+            Err(ToolError::ApprovalRequired {
+                detail: Some(ref diff),
+                ref session_pattern,
+                ..
+            }) if diff.contains("+mid") && session_pattern.starts_with("editor-write:")
+        ));
+        assert_eq!(fs::read_to_string(&file_path).unwrap(), "one\ntwo\n");
+
+        // Escalated write succeeds in read-only mode.
+        let (output, _) = mpsc::channel(1);
+        let mut esc = ToolContext::new(CancellationToken::new(), output);
+        esc.escalated = true;
+        let ok = editor
+            .execute(
+                json!({"command":"str_replace","path":"notes.txt","old_str":"two","new_str":"TWO"}),
+                esc,
+            )
+            .await
+            .unwrap();
+        assert!(!ok.is_error);
+        assert_eq!(fs::read_to_string(&file_path).unwrap(), "one\nTWO\n");
+
+        // Dynamically switching the shared mode toggles enforcement.
+        *sandbox_mode.write().unwrap() = SandboxMode::WorkspaceWrite;
+        let created_ok = editor
+            .execute(
+                json!({"command":"create","path":"new.txt","file_text":"hello\n"}),
+                context(),
+            )
+            .await
+            .unwrap();
+        assert!(!created_ok.is_error);
+        assert_eq!(
+            fs::read_to_string(temp.0.join("new.txt")).unwrap(),
+            "hello\n"
+        );
+
+        *sandbox_mode.write().unwrap() = SandboxMode::ReadOnly;
+        let blocked_again = editor
+            .execute(
+                json!({"command":"str_replace","path":"new.txt","old_str":"hello","new_str":"hi"}),
+                context(),
+            )
+            .await;
+        assert!(matches!(
+            blocked_again,
+            Err(ToolError::ApprovalRequired { .. })
+        ));
     }
 }

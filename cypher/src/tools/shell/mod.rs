@@ -38,7 +38,7 @@ pub struct Shell {
     timeout: Duration,
     max_timeout: Duration,
     max_output_bytes: usize,
-    sandbox_mode: std::sync::RwLock<SandboxMode>,
+    sandbox_mode: Arc<std::sync::RwLock<SandboxMode>>,
     sandbox_runner: Arc<dyn SandboxRunner>,
 }
 
@@ -79,7 +79,7 @@ impl Shell {
             timeout,
             max_timeout: timeout,
             max_output_bytes,
-            sandbox_mode: std::sync::RwLock::new(SandboxMode::WorkspaceWrite),
+            sandbox_mode: Arc::new(std::sync::RwLock::new(SandboxMode::WorkspaceWrite)),
             sandbox_runner: Arc::from(default_runner()),
         }
     }
@@ -91,6 +91,10 @@ impl Shell {
 
     pub fn sandbox_mode(&self) -> SandboxMode {
         *self.sandbox_mode.read().unwrap()
+    }
+
+    pub fn sandbox_mode_handle(&self) -> Arc<std::sync::RwLock<SandboxMode>> {
+        Arc::clone(&self.sandbox_mode)
     }
 
     /// Updates the active sandbox policy and resets the persistent worker so the next command

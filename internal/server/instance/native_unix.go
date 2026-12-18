@@ -30,11 +30,15 @@ func terminateProcess(pid int, expected processIdentity, force bool) error {
 	if !sameProcessIdentity(expected, actual) {
 		return fmt.Errorf("process %d identity changed: %w", pid, errProcessNotFound)
 	}
+	target := pid
 	signal := unix.SIGTERM
 	if force {
 		signal = unix.SIGKILL
+		if pgid, pgidErr := unix.Getpgid(pid); pgidErr == nil && pgid == pid {
+			target = -pid
+		}
 	}
-	if err := unix.Kill(pid, signal); err != nil {
+	if err := unix.Kill(target, signal); err != nil {
 		if errors.Is(err, unix.ESRCH) {
 			return fmt.Errorf("signal process %d: %w", pid, errProcessNotFound)
 		}

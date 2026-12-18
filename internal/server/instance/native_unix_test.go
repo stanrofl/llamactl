@@ -11,9 +11,13 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
+	"strings"
 	"syscall"
 	"testing"
 	"time"
+
+	"golang.org/x/sys/unix"
 )
 
 func TestNativeExecutableQueryErrorForLiveProcess(t *testing.T) {
@@ -150,5 +154,106 @@ func TestLaunchForegroundSurvivesSIGINT(t *testing.T) {
 	tail := <-restCh
 	if !bytes.Contains([]byte(tail), []byte("child-graceful")) || !bytes.Contains([]byte(tail), []byte("foreground-returned")) {
 		t.Fatalf("unexpected output after SIGINT: %q (stderr: %s)", tail, stderr.String())
+	}
+}
+
+func TestNativeUnixForceTerminateKillsProcessGroup(t *testing.T) {
+	pidFile := filepath.Join(t.TempDir(), "grandchild.pid")
+	cmd := exec.Command("/bin/sh", "-c", "trap '' TERM; sleep 60 & echo $! > \"$1\"; printf 'ready\\n'; wait", "sh", pidFile)
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	exited := make(chan error, 1)
+	go func() { exited <- cmd.Wait() }()
+	waited := false
+	grandchildPID := 0
+	t.Cleanup(func() {
+		if grandchildPID > 0 {
+			_ = unix.Kill(grandchildPID, unix.SIGKILL)
+		}
+		if !waited && cmd.Process != nil {
+			_ = unix.Kill(-cmd.Process.Pid, unix.SIGKILL)
+			<-exited
+		}
+	})
+
+	line, err := bufio.NewReader(stdout).ReadString('\n')
+	if err != nil || line != "ready\n" {
+		t.Fatalf("expected ready line, got %q (err=%v)", line, err)
+	}
+	pidBytes, err := os.ReadFile(pidFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	grandchildPID, err = strconv.Atoi(strings.TrimSpace(string(pidBytes)))
+	if err != nil || grandchildPID <= 0 {
+		t.Fatalf("invalid grandchild PID %q: %v", string(pidBytes), err)
+	}
+
+	identity, err := inspectProcess(cmd.Process.Pid)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := terminateProcess(cmd.Process.Pid, identity, true); err != nil {
+		t.Fatalf("terminateProcess force failed: %v", err)
+	}
+
+	select {
+	case <-exited:
+		waited = true
+	case <-time.After(3 * time.Second):
+		t.Fatal("leader process did not exit after force terminateProcess")
+	}
+
+	deadline := time.Now().Add(3 * time.Second)
+	for {
+		err := unix.Kill(grandchildPID, 0)
+		if errors.Is(err, unix.ESRCH) {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("grandchild PID %d survived force terminateProcess (kill 0 err=%v)", grandchildPID, err)
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+
+	// Non-leader child (no Setsid) must still be killed individually without signaling the test PGID.
+	nonLeader := exec.Command("/bin/sh", "-c", "printf 'ready\\n'; sleep 60")
+	nlOut, err := nonLeader.StdoutPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := nonLeader.Start(); err != nil {
+		t.Fatal(err)
+	}
+	nlExited := make(chan error, 1)
+	go func() { nlExited <- nonLeader.Wait() }()
+	nlWaited := false
+	t.Cleanup(func() {
+		if !nlWaited && nonLeader.Process != nil {
+			_ = nonLeader.Process.Kill()
+			<-nlExited
+		}
+	})
+	if line, err := bufio.NewReader(nlOut).ReadString('\n'); err != nil || line != "ready\n" {
+		t.Fatalf("non-leader ready failed: %q, %v", line, err)
+	}
+	nlIdentity, err := inspectProcess(nonLeader.Process.Pid)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := terminateProcess(nonLeader.Process.Pid, nlIdentity, true); err != nil {
+		t.Fatalf("terminateProcess on non-leader failed: %v", err)
+	}
+	select {
+	case <-nlExited:
+		nlWaited = true
+	case <-time.After(3 * time.Second):
+		t.Fatal("non-leader process did not exit after force terminateProcess")
 	}
 }

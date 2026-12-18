@@ -57,11 +57,7 @@ func startBackgroundForEngine(binary string, args []string, engine, model string
 		exited := make(chan error, 1)
 		go func() { exited <- cmd.Wait() }()
 		rollback := func(cause error) error {
-			killErr := cmd.Process.Kill()
-			if errors.Is(killErr, os.ErrProcessDone) {
-				killErr = nil
-			}
-			if killErr != nil {
+			if killErr := killLaunchedProcess(cmd); killErr != nil {
 				return errors.Join(cause, fmt.Errorf("could not terminate child PID %d; it may still be running: %w", cmd.Process.Pid, killErr))
 			}
 			// Wait reaps the child. Its exit status is expected after rollback.

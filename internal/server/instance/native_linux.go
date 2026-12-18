@@ -13,23 +13,36 @@ import (
 )
 
 func inspectProcess(pid int) (processIdentity, error) {
+	return inspectProcessForMatch(pid, processIdentity{})
+}
+
+func inspectProcessForMatch(pid int, expected processIdentity) (processIdentity, error) {
+	return inspectLinuxProcess(pid, expected, linuxProcessStart, func(pid int) (string, error) {
+		return os.Readlink(fmt.Sprintf("/proc/%d/exe", pid))
+	})
+}
+
+func inspectLinuxProcess(pid int, expected processIdentity, readStart func(int) (string, error), readExe func(int) (string, error)) (processIdentity, error) {
 	if pid <= 0 {
 		return processIdentity{}, fmt.Errorf("invalid process ID %d", pid)
 	}
-	started, err := linuxProcessStart(pid)
+	started, err := readStart(pid)
 	if err != nil {
 		return processIdentity{}, err
 	}
-	executable, err := os.Readlink(fmt.Sprintf("/proc/%d/exe", pid))
+	if expected.Started != "" && started != expected.Started {
+		return processIdentity{}, fmt.Errorf("process %d start time changed: %w", pid, errProcessNotFound)
+	}
+	executable, err := readExe(pid)
 	if err != nil {
 		// A live zombie also loses its exe link; distinguish it from a query failure.
-		return processIdentity{}, processExecutableQueryError(pid, started, err, linuxProcessStart)
+		return processIdentity{}, processExecutableQueryError(pid, started, err, readStart)
 	}
 	executable = normalizeLinuxExecutablePath(executable)
 	if !filepath.IsAbs(executable) {
 		return processIdentity{}, fmt.Errorf("non-absolute executable for process %d: %q", pid, executable)
 	}
-	after, err := linuxProcessStart(pid)
+	after, err := readStart(pid)
 	if err != nil {
 		return processIdentity{}, err
 	}

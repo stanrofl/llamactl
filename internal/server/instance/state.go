@@ -274,7 +274,7 @@ func cleanupInstance(ref instanceRef) error {
 }
 
 func matchingProcess(state instanceState) (processIdentity, error) {
-	identity, err := inspectProcess(state.PID)
+	identity, err := inspectProcessForMatch(state.PID, state.Identity)
 	if err != nil {
 		return processIdentity{}, err
 	}

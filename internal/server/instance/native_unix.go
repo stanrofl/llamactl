@@ -23,7 +23,7 @@ func processExecutableQueryError(pid int, started string, queryErr error, proces
 }
 
 func terminateProcess(pid int, expected processIdentity, force bool) error {
-	actual, err := inspectProcess(pid)
+	actual, err := inspectProcessForMatch(pid, expected)
 	if err != nil {
 		return err
 	}

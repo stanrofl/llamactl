@@ -1,7 +1,9 @@
 package instance
 
 import (
+	"errors"
 	"fmt"
+	"os"
 	"strings"
 	"testing"
 )
@@ -64,5 +66,28 @@ func TestNativeLinuxNormalizeExecutablePath(t *testing.T) {
 		if got := normalizeLinuxExecutablePath(test.raw); got != test.want {
 			t.Errorf("normalizeLinuxExecutablePath(%q) = %q, want %q", test.raw, got, test.want)
 		}
+	}
+}
+
+func TestNativeLinuxInspectForMatchSkipsExeOnStartTimeMismatch(t *testing.T) {
+	exeCalled := false
+	expected := processIdentity{
+		Executable: "/usr/local/bin/llama-server",
+		Started:    "bc3ff1a2-6fce-499d-9ea4-b9e24e9d0697:100",
+	}
+	_, err := inspectLinuxProcess(1, expected,
+		func(int) (string, error) {
+			return "bc3ff1a2-6fce-499d-9ea4-b9e24e9d0697:200", nil
+		},
+		func(int) (string, error) {
+			exeCalled = true
+			return "", os.ErrPermission
+		},
+	)
+	if !errors.Is(err, errProcessNotFound) {
+		t.Fatalf("got err = %v, want errProcessNotFound", err)
+	}
+	if exeCalled {
+		t.Fatal("readExe should not be called when start time does not match")
 	}
 }

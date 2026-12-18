@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 	"syscall"
 	"testing"
 	"time"
@@ -307,5 +308,57 @@ func TestNativeDarwinStopAfterExecveAndSymlinkedUpdate(t *testing.T) {
 	}
 	if ref := readTestInstance(t, port); ref != nil {
 		t.Fatal("Stop left instance state behind")
+	}
+}
+
+func TestNativeDarwinReusedPrivilegedPIDReportsNotFound(t *testing.T) {
+	useTempHome(t)
+	port := freeTestPort(t)
+	token, err := newLaunchToken()
+	if err != nil {
+		t.Fatal(err)
+	}
+	state := instanceState{
+		Version: 1,
+		Engine:  "llama.cpp",
+		Port:    port,
+		Model:   "org/model",
+		PID:     1,
+		Identity: processIdentity{
+			Executable: "/usr/local/bin/llama-server",
+			Started:    "1:000000",
+		},
+		Token:  token,
+		Status: "running",
+	}
+	if _, err := matchingProcess(state); !errors.Is(err, errProcessNotFound) {
+		t.Fatalf("matchingProcess(PID 1) = %v, want errProcessNotFound", err)
+	}
+
+	dir, err := stateDir()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := saveState(instanceRef{path: instancePath(dir, port), state: state}); err != nil {
+		t.Fatal(err)
+	}
+
+	instances, err := List()
+	if err != nil {
+		t.Fatalf("List returned error for reused privileged PID: %v", err)
+	}
+	if len(instances) != 1 || instances[0].Status != "stale" {
+		t.Fatalf("List = %+v, want 1 stale instance", instances)
+	}
+
+	stopErr := Stop(port)
+	if stopErr == nil || !strings.Contains(stopErr.Error(), "removing stale state") {
+		t.Fatalf("Stop(port) = %v, want removing stale state", stopErr)
+	}
+	if ref := readTestInstance(t, port); ref != nil {
+		t.Fatal("Stop did not clean up stale state file")
 	}
 }

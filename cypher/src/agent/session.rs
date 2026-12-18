@@ -70,6 +70,7 @@ struct SessionPersistence {
     workspace: Option<PathBuf>,
     model: Option<String>,
     mode: AgentMode,
+    disk_message_count: usize,
 }
 
 pub struct Session {
@@ -79,6 +80,7 @@ pub struct Session {
     extra_system_context: Option<String>,
     approved_patterns: HashSet<String>,
     last_usage: Option<(usize, usize)>,
+    compacted_prefix_end: usize,
     persistence: Option<SessionPersistence>,
 }
 
@@ -99,6 +101,7 @@ impl Session {
             extra_system_context: None,
             approved_patterns: HashSet::new(),
             last_usage: None,
+            compacted_prefix_end: 0,
             persistence: None,
         }
     }
@@ -178,8 +181,9 @@ impl Session {
 
     pub fn set_system_prompt(&mut self, prompt: impl Into<String>) {
         let prompt = prompt.into();
+        let had_system = matches!(self.history.first(), Some(Message::System { .. }));
         if prompt.is_empty() {
-            if matches!(self.history.first(), Some(Message::System { .. })) {
+            if had_system {
                 self.history.remove(0);
             }
         } else if let Some(Message::System { content }) = self.history.first_mut() {
@@ -191,6 +195,25 @@ impl Session {
                     content: prompt.clone(),
                 },
             );
+        }
+        let has_system = matches!(self.history.first(), Some(Message::System { .. }));
+        if !had_system && has_system {
+            if self.compacted_prefix_end > 0 {
+                self.compacted_prefix_end += 1;
+            }
+            if let Some(persistence) = &mut self.persistence {
+                if persistence.path.is_some() {
+                    persistence.disk_message_count += 1;
+                }
+            }
+        } else if had_system && !has_system {
+            self.compacted_prefix_end = self.compacted_prefix_end.saturating_sub(1);
+            if let Some(persistence) = &mut self.persistence {
+                if persistence.path.is_some() {
+                    persistence.disk_message_count =
+                        persistence.disk_message_count.saturating_sub(1);
+                }
+            }
         }
         self.last_usage = None;
         if let Some(persistence) = &self.persistence {
@@ -220,13 +243,26 @@ impl Session {
         }
     }
 
+    pub(crate) fn apply_compaction(
+        &mut self,
+        system_end: usize,
+        split_idx: usize,
+        replacement: Vec<Message>,
+    ) {
+        let replacement_len = replacement.len();
+        self.history.splice(system_end..split_idx, replacement);
+        self.compacted_prefix_end = system_end + replacement_len;
+        self.reset_usage();
+    }
+
     /// Drops the trailing assistant/tool steps back to the most recent user message
     /// (keeping that user message) and returns its text so a turn can be retried.
     pub fn prepare_retry(&mut self) -> Option<String> {
-        let last_user_idx = self
-            .history
+        let search_start = self.compacted_prefix_end.min(self.history.len());
+        let rel_idx = self.history[search_start..]
             .iter()
             .rposition(|m| matches!(m, Message::User { .. }))?;
+        let last_user_idx = search_start + rel_idx;
         if last_user_idx + 1 >= self.history.len() {
             return None;
         }
@@ -234,32 +270,38 @@ impl Session {
             Message::User { content } => content.clone(),
             _ => return None,
         };
+        let dropped = self.history.len() - (last_user_idx + 1);
         self.history.truncate(last_user_idx + 1);
         self.last_usage = None;
-        self.record_rewind(self.history.len());
+        self.record_rewind_dropped(dropped);
         Some(prompt)
     }
 
     /// Removes the most recent user turn (that user message and everything after it)
     /// and returns its text (useful for `/edit` or `/undo`).
     pub fn rewind_last_user_turn(&mut self) -> Option<String> {
-        let last_user_idx = self
-            .history
+        let search_start = self.compacted_prefix_end.min(self.history.len());
+        let rel_idx = self.history[search_start..]
             .iter()
             .rposition(|m| matches!(m, Message::User { .. }))?;
+        let last_user_idx = search_start + rel_idx;
         let prompt = match &self.history[last_user_idx] {
             Message::User { content } => content.clone(),
             _ => return None,
         };
+        let dropped = self.history.len() - last_user_idx;
         self.history.truncate(last_user_idx);
         self.last_usage = None;
-        self.record_rewind(self.history.len());
+        self.record_rewind_dropped(dropped);
         Some(prompt)
     }
 
-    fn record_rewind(&self, keep: usize) {
-        if let Some(persistence) = &self.persistence {
+    fn record_rewind_dropped(&mut self, dropped: usize) {
+        if let Some(persistence) = &mut self.persistence {
             if let Some(path) = &persistence.path {
+                persistence.disk_message_count =
+                    persistence.disk_message_count.saturating_sub(dropped);
+                let keep = persistence.disk_message_count;
                 if let Ok(mut file) = open_append_private(path) {
                     let _ = write_record(&mut file, &LogRecord::Rewind { keep });
                 }
@@ -280,6 +322,7 @@ impl Session {
             workspace,
             model,
             mode: self.mode,
+            disk_message_count: 0,
         });
         self
     }
@@ -366,6 +409,7 @@ impl Session {
             .map(Path::to_path_buf)
             .unwrap_or_else(|| PathBuf::from("."));
 
+        let disk_message_count = history.len();
         Ok(Self {
             history,
             tools,
@@ -373,12 +417,14 @@ impl Session {
             extra_system_context: None,
             approved_patterns: HashSet::new(),
             last_usage: None,
+            compacted_prefix_end: 0,
             persistence: Some(SessionPersistence {
                 dir,
                 path: Some(path.to_path_buf()),
                 workspace,
                 model,
                 mode,
+                disk_message_count,
             }),
         })
     }
@@ -423,6 +469,7 @@ impl Session {
                 },
             );
             persistence.path = Some(path);
+            persistence.disk_message_count = self.history.len() + 1;
             return;
         }
         if let Some(path) = &persistence.path {
@@ -433,6 +480,7 @@ impl Session {
                         message: message.clone(),
                     },
                 );
+                persistence.disk_message_count += 1;
             }
         }
     }
@@ -479,8 +527,10 @@ impl Session {
         self.history.truncate(keep);
         self.approved_patterns.clear();
         self.last_usage = None;
+        self.compacted_prefix_end = 0;
         if let Some(persistence) = &mut self.persistence {
             persistence.path = None;
+            persistence.disk_message_count = 0;
         }
     }
 
@@ -520,8 +570,15 @@ impl Session {
             let Some(length) = self.history[start + 1..].iter().position(is_user) else {
                 return;
             };
+            let dropped_len = length + 1;
             let dropped = self.history.drain(start..=start + length);
             total -= dropped.as_slice().iter().map(message_bytes).sum::<usize>();
+            if start < self.compacted_prefix_end {
+                self.compacted_prefix_end = self
+                    .compacted_prefix_end
+                    .saturating_sub(dropped_len)
+                    .max(start);
+            }
         }
     }
 }
@@ -1096,5 +1153,58 @@ mod tests {
                     && content.contains("<environment_context>")
         ));
         assert_eq!(req.len(), 2);
+    }
+
+    #[test]
+    fn rewind_after_fit_history_preserves_untrimmed_disk_log() {
+        let temp = TempWorkspace::new();
+        let sessions_dir = temp.0.join("sessions");
+        let mut session = Session::new("sys", ToolRegistry::default()).with_persistence(
+            sessions_dir,
+            Some(temp.0.clone()),
+            Some("local".into()),
+        );
+        let out1 = "a".repeat(500);
+        let out2 = "b".repeat(500);
+        for (prompt, id, output, reply) in [
+            ("turn 1", "c1", out1.as_str(), "done 1"),
+            ("turn 2", "c2", out2.as_str(), "done 2"),
+            ("turn 3", "c3", "ok", "done 3"),
+        ] {
+            for msg in tool_turn(prompt, id, output) {
+                session.push_message(msg);
+            }
+            session.push_message(Message::Assistant {
+                content: Some(reply.into()),
+                reasoning_content: None,
+                tool_calls: vec![],
+            });
+        }
+        let path = session.log_path().unwrap().to_path_buf();
+
+        // Trim turn 1 in memory only.
+        session.fit_history(800);
+        assert!(session
+            .history
+            .iter()
+            .all(|m| !matches!(m, Message::User { content } if content == "turn 1")));
+
+        assert_eq!(session.prepare_retry().as_deref(), Some("turn 3"));
+        assert_eq!(session.rewind_last_user_turn().as_deref(), Some("turn 3"));
+
+        let reloaded = Session::load(&path, ToolRegistry::default(), None).unwrap();
+        let user_prompts: Vec<&str> = reloaded
+            .history
+            .iter()
+            .filter_map(|m| match m {
+                Message::User { content } => Some(content.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(user_prompts, vec!["turn 1", "turn 2"]);
+        assert!(matches!(
+            reloaded.history.last(),
+            Some(Message::Assistant { content: Some(reply), .. }) if reply == "done 2"
+        ));
     }
 }

@@ -5,6 +5,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"runtime"
 	"strings"
 	"testing"
 
@@ -397,6 +398,9 @@ func TestUpdateSplashRequiresInstalledArtifacts(t *testing.T) {
 }
 
 func TestResolvedLaunchTargetResolvesParentDirSymlink(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("Splash is Apple Silicon only and os.Symlink requires elevated privileges on Windows")
+	}
 	root := t.TempDir()
 	cellarDir := filepath.Join(root, "Cellar", "splash", "1.7.8")
 	optLink := filepath.Join(root, "opt", "splash")
@@ -445,5 +449,31 @@ func TestResolvedLaunchTargetResolvesParentDirSymlink(t *testing.T) {
 	}
 	if !reflect.DeepEqual(gotArgs, []string{"-B", "-u", wantLauncher}) {
 		t.Fatalf("prefixArgs = %v, want %v", gotArgs, []string{"-B", "-u", wantLauncher})
+	}
+}
+
+func TestFindInstalledSplashRejectsArtifactsWithoutGitCheckout(t *testing.T) {
+	paths := splashPathsForHome(t.TempDir())
+	for _, artifact := range []string{paths.pythonBinary, paths.launcherScript, paths.engineBinary, paths.metallibFile} {
+		if err := os.MkdirAll(filepath.Dir(artifact), 0755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(artifact, []byte("mock"), 0755); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	inst, err := findInstalledSplash(
+		paths,
+		"darwin",
+		"arm64",
+		func(string) (string, error) { return "", errors.New("not found") },
+		func(string, ...string) (string, error) { return "", errors.New("not found") },
+	)
+	if err == nil {
+		t.Fatalf("expected error when .git checkout is missing, got inst=%+v", inst)
+	}
+	if inst.pythonBinary != "" {
+		t.Fatalf("expected empty installation on error, got %+v", inst)
 	}
 }

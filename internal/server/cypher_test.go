@@ -175,7 +175,7 @@ func TestRunCypherPreservesExitCodeWithEphemeralStop(t *testing.T) {
 func TestBuildCypherArgsAddsChatModeForWritingProfiles(t *testing.T) {
 	got := buildCypherArgs(CypherParams{
 		Server: CLIParams{Type: "writing", Port: 8888},
-	}, "org/writer", "")
+	}, "org/writer", "", false)
 	want := []string{
 		"--base-url", "http://localhost:8888/v1",
 		"--model", "org/writer",
@@ -186,11 +186,11 @@ func TestBuildCypherArgsAddsChatModeForWritingProfiles(t *testing.T) {
 		t.Fatalf("writing args = %v, want %v", got, want)
 	}
 
-	// Explicit --mode in pass-through args suppresses automatic --mode chat.
+	// Explicit --mode, --preset, or --resume in pass-through args suppresses automatic --mode chat.
 	overridden := buildCypherArgs(CypherParams{
 		Server: CLIParams{Type: "voice", Port: 8888},
 		Args:   []string{"--mode", "agent"},
-	}, "org/voice", "")
+	}, "org/voice", "", false)
 	wantOverridden := []string{
 		"--base-url", "http://localhost:8888/v1",
 		"--model", "org/voice",
@@ -199,6 +199,110 @@ func TestBuildCypherArgsAddsChatModeForWritingProfiles(t *testing.T) {
 	}
 	if !reflect.DeepEqual(overridden, wantOverridden) {
 		t.Fatalf("overridden args = %v, want %v", overridden, wantOverridden)
+	}
+
+	for _, args := range [][]string{
+		{"--preset", "coding"},
+		{"--preset=coding"},
+		{"--resume", "sess-123"},
+		{"--resume"},
+	} {
+		suppressed := buildCypherArgs(CypherParams{
+			Server: CLIParams{Type: "writing", Port: 8888},
+			Args:   args,
+		}, "org/writer", "", false)
+		for _, a := range suppressed {
+			if a == "--mode" {
+				t.Fatalf("did not expect --mode chat with %v, got %v", args, suppressed)
+			}
+		}
+	}
+}
+
+func TestRunCypherMetaFlagsSkipServerLifecycle(t *testing.T) {
+	for _, flag := range []string{"--help", "-h", "--list-sessions"} {
+		t.Run(flag, func(t *testing.T) {
+			var gotArgs []string
+			deps := cypherRunnerDeps{
+				findBinary:    func() (string, error) { return "cypher", nil },
+				listInstances: func() ([]InstanceInfo, error) { t.Fatal("listInstances should not be called"); return nil, nil },
+				checkPort:     func(int) error { t.Fatal("checkPort should not be called"); return nil },
+				lookupModel:   func(int) string { t.Fatal("lookupModel should not be called"); return "" },
+				startServer:   func(CLIParams) error { t.Fatal("startServer should not be called"); return nil },
+				stopServer:    func(int) error { t.Fatal("stopServer should not be called"); return nil },
+				execCypher: func(_ string, args []string) error {
+					gotArgs = args
+					return nil
+				},
+			}
+			err := runCypherWithDeps(CypherParams{
+				Server: CLIParams{Type: "agentic", Port: 8888},
+				Args:   []string{flag},
+			}, deps)
+			if err != nil {
+				t.Fatalf("runCypherWithDeps(%s) returned error: %v", flag, err)
+			}
+			if !reflect.DeepEqual(gotArgs, []string{flag}) {
+				t.Fatalf("gotArgs = %v, want [%s]", gotArgs, flag)
+			}
+		})
+	}
+
+	// Positional task "-- --help" after "--" must still launch/reuse a server.
+	started := false
+	err := runCypherWithDeps(CypherParams{
+		Server: CLIParams{Type: "agentic", Port: 8888},
+		Args:   []string{"--", "--help"},
+	}, cypherRunnerDeps{
+		findBinary:    func() (string, error) { return "cypher", nil },
+		listInstances: func() ([]InstanceInfo, error) { return nil, nil },
+		checkPort:     func(int) error { return nil },
+		lookupModel:   func(int) string { return "org/model" },
+		startServer:   func(CLIParams) error { started = true; return nil },
+		stopServer:    func(int) error { return nil },
+		execCypher:    func(string, []string) error { return nil },
+	})
+	if err != nil || !started {
+		t.Fatalf("expected server startup for positional task after '--', started=%t err=%v", started, err)
+	}
+}
+
+func TestRunCypherReusesInstanceWithUnrelatedCorruptStateAndOmitsDefaultCtx(t *testing.T) {
+	started := false
+	var gotArgs []string
+	deps := cypherRunnerDeps{
+		findBinary: func() (string, error) { return "cypher", nil },
+		listInstances: func() ([]InstanceInfo, error) {
+			return []InstanceInfo{
+				{Port: 8888, Engine: "llama.cpp", Model: "voice/model", PID: 100, Status: "running"},
+				{Port: 9999, Status: "unknown", Problem: "corrupt state file"},
+			}, errors.New("corrupt state on port 9999")
+		},
+		checkPort:   func(int) error { t.Fatal("checkPort should not be called"); return nil },
+		lookupModel: func(int) string { return "" },
+		startServer: func(CLIParams) error { started = true; return nil },
+		stopServer:  func(int) error { return nil },
+		execCypher: func(_ string, args []string) error {
+			gotArgs = args
+			return nil
+		},
+	}
+
+	err := runCypherWithDeps(CypherParams{
+		Server: CLIParams{Type: "agentic", Port: 8888},
+	}, deps)
+	if err != nil {
+		t.Fatalf("runCypherWithDeps returned error: %v", err)
+	}
+	if started {
+		t.Fatal("did not expect startServer when valid running instance exists")
+	}
+	wantArgs := []string{
+		"--base-url", "http://localhost:8888/v1",
+		"--model", "voice/model",
+	}
+	if !reflect.DeepEqual(gotArgs, wantArgs) {
+		t.Fatalf("gotArgs = %v, want %v", gotArgs, wantArgs)
 	}
 }
 

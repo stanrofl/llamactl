@@ -11,12 +11,19 @@ import (
 )
 
 func inspectProcess(pid int) (processIdentity, error) {
+	return inspectProcessForMatch(pid, processIdentity{})
+}
+
+func inspectProcessForMatch(pid int, expected processIdentity) (processIdentity, error) {
 	if pid <= 0 {
 		return processIdentity{}, fmt.Errorf("invalid process ID %d", pid)
 	}
 	started, err := darwinProcessStart(pid)
 	if err != nil {
 		return processIdentity{}, err
+	}
+	if expected.Started != "" && started != expected.Started {
+		return processIdentity{}, fmt.Errorf("process %d start time changed: %w", pid, errProcessNotFound)
 	}
 	var executable string
 	if pid == os.Getpid() {

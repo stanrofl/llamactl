@@ -7,18 +7,6 @@ const (
 	defaultTemperature = 1.0
 )
 
-// LlamaCPPConfig holds llama.cpp-specific options for a model preset.
-type LlamaCPPConfig struct {
-	CacheTypeK string
-	CacheTypeV string
-	DryBase    float64
-	DryMulti   float64
-	SpecDecode string
-	SDModel    string
-	LoadMode   string
-	LazyMode   string
-}
-
 // SplashConfig holds splash-specific options for a model preset.
 type SplashConfig struct {
 	KVFormat     string
@@ -28,8 +16,8 @@ type SplashConfig struct {
 }
 
 // ModelConfig holds the configuration for a model type.
+// Presets default to llama.cpp; a non-nil Splash enables Splash on Apple Silicon (darwin/arm64).
 type ModelConfig struct {
-	Engine         string
 	Model          string
 	ContextSize    int
 	Temperature    float64
@@ -38,8 +26,19 @@ type ModelConfig struct {
 	MinP           *float64
 	RepeatPen      *float64
 	CypherChatMode bool
-	Splash         SplashConfig
-	LlamaCPP       LlamaCPPConfig
+
+	// llama.cpp options (default engine)
+	CacheTypeK string
+	CacheTypeV string
+	DryBase    float64
+	DryMulti   float64
+	SpecDecode string
+	SDModel    string
+	LoadMode   string
+	LazyMode   string
+
+	// Splash opts the preset into Splash on Apple Silicon; nil always uses llama.cpp.
+	Splash *SplashConfig
 }
 
 func intPtr(value int) *int {
@@ -52,41 +51,35 @@ func floatPtr(value float64) *float64 {
 
 var modelConfigs = map[string]ModelConfig{
 	"agentic": {
-		Engine:      EngineSplash,
 		Model:       "unsloth/Qwen4-35B-A3B-GGUF:UD-Q8_K_XL",
 		ContextSize: defaultContextSize,
 		Temperature: defaultTemperature,
 		TopK:        intPtr(20),
 		TopP:        floatPtr(0.95),
 		MinP:        floatPtr(0.0),
-		Splash: SplashConfig{
+		SpecDecode:  "MTP",
+		LoadMode:    "mmap",
+		LazyMode:    "on",
+		Splash: &SplashConfig{
 			KVFormat:     "bf16",
 			CachedStates: "exact",
 			Activations:  "bf16",
 			DisableANE:   true,
 		},
-		LlamaCPP: LlamaCPPConfig{
-			SpecDecode: "MTP",
-			LoadMode:   "mmap",
-			LazyMode:   "on",
-		},
 	},
 	"thinking": {
-		Engine:      EngineSplash,
 		Model:       "huihui-ai/Huihui-Qwen3.8-27B-abliterated-GGUF:UD-Q8_K_XL",
 		ContextSize: defaultContextSize,
 		Temperature: defaultTemperature,
 		TopK:        intPtr(0),
 		TopP:        floatPtr(1.0),
 		MinP:        floatPtr(0.06),
-		LlamaCPP: LlamaCPPConfig{
-			SpecDecode: "MTP",
-			LoadMode:   "mlock",
-			LazyMode:   "off",
-		},
+		SpecDecode:  "MTP",
+		LoadMode:    "mlock",
+		LazyMode:    "off",
+		Splash:      &SplashConfig{}, // use Splash defaults on Apple Silicon
 	},
 	"writing": {
-		Engine:         EngineLlamaCPP,
 		Model:          "llmfan46/gemma-4-Ortenzya-The-Creative-Wordsmith-31B-it-uncensored-heretic-GGUF:Q4_K_M",
 		ContextSize:    defaultContextSize,
 		Temperature:    defaultTemperature,
@@ -95,16 +88,13 @@ var modelConfigs = map[string]ModelConfig{
 		MinP:           floatPtr(0.03),
 		RepeatPen:      floatPtr(1.1),
 		CypherChatMode: true,
-		LlamaCPP: LlamaCPPConfig{
-			DryBase:    2.0,
-			DryMulti:   0.8,
-			SpecDecode: "none",
-			LoadMode:   "mlock",
-			LazyMode:   "off",
-		},
+		DryBase:        2.0,
+		DryMulti:       0.8,
+		SpecDecode:     "none",
+		LoadMode:       "mlock",
+		LazyMode:       "off",
 	},
 	"voice": {
-		Engine:         EngineLlamaCPP,
 		Model:          "unsloth/gemma-4-26B-A4B-it-qat-GGUF:UD-Q4_K_XL",
 		ContextSize:    defaultContextSize,
 		Temperature:    defaultTemperature,
@@ -112,11 +102,9 @@ var modelConfigs = map[string]ModelConfig{
 		TopP:           floatPtr(0.95),
 		MinP:           floatPtr(0.0),
 		CypherChatMode: true,
-		LlamaCPP: LlamaCPPConfig{
-			SpecDecode: "MTP",
-			LoadMode:   "mlock",
-			LazyMode:   "off",
-		},
+		SpecDecode:     "MTP",
+		LoadMode:       "mlock",
+		LazyMode:       "off",
 	},
 }
 

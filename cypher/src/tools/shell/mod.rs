@@ -38,7 +38,7 @@ pub struct Shell {
     timeout: Duration,
     max_timeout: Duration,
     max_output_bytes: usize,
-    sandbox_mode: std::sync::RwLock<SandboxMode>,
+    sandbox_mode: Arc<std::sync::RwLock<SandboxMode>>,
     sandbox_runner: Arc<dyn SandboxRunner>,
 }
 
@@ -79,7 +79,7 @@ impl Shell {
             timeout,
             max_timeout: timeout,
             max_output_bytes,
-            sandbox_mode: std::sync::RwLock::new(SandboxMode::WorkspaceWrite),
+            sandbox_mode: Arc::new(std::sync::RwLock::new(SandboxMode::WorkspaceWrite)),
             sandbox_runner: Arc::from(default_runner()),
         }
     }
@@ -91,6 +91,10 @@ impl Shell {
 
     pub fn sandbox_mode(&self) -> SandboxMode {
         *self.sandbox_mode.read().unwrap()
+    }
+
+    pub fn sandbox_mode_handle(&self) -> Arc<std::sync::RwLock<SandboxMode>> {
+        Arc::clone(&self.sandbox_mode)
     }
 
     /// Updates the active sandbox policy and resets the persistent worker so the next command
@@ -257,24 +261,79 @@ fn command_pattern(command: &str) -> String {
 }
 
 pub(crate) fn shell_session_pattern(prefix: &str, command: &str) -> String {
+    shell_session_pattern_for(prefix, command, cfg!(windows))
+}
+
+fn is_dangerous_env_var(key: &str) -> bool {
+    let upper = key.to_ascii_uppercase();
+    matches!(
+        upper.as_str(),
+        "PATH"
+            | "IFS"
+            | "ENV"
+            | "BASH_ENV"
+            | "CDPATH"
+            | "PROMPT_COMMAND"
+            | "SHELLOPTS"
+            | "BASHOPTS"
+            | "CC"
+            | "CXX"
+            | "EDITOR"
+            | "VISUAL"
+            | "PAGER"
+            | "BROWSER"
+            | "GOFLAGS"
+            | "PYTHONPATH"
+            | "PYTHONSTARTUP"
+            | "PYTHONHOME"
+            | "NODE_OPTIONS"
+            | "NODE_PATH"
+            | "RUBYOPT"
+            | "PERL5OPT"
+            | "PERL5LIB"
+            | "SSH_ASKPASS"
+            | "RUSTC_WRAPPER"
+            | "RUSTC_WORKSPACE_WRAPPER"
+            | "CARGO_BUILD_RUSTC_WRAPPER"
+    ) || upper.starts_with("LD_")
+        || upper.starts_with("DYLD_")
+        || upper.starts_with("GIT_")
+        || upper.starts_with("CARGO_TARGET_")
+}
+
+fn is_exact_git_flag(arg: &str) -> bool {
+    matches!(
+        arg,
+        "-c" | "--config-env"
+            | "--exec-path"
+            | "--git-dir"
+            | "--work-tree"
+            | "--upload-pack"
+            | "--receive-pack"
+    ) || arg.starts_with("-c")
+        || arg.starts_with("--config-env=")
+        || arg.starts_with("--exec-path=")
+        || arg.starts_with("--git-dir=")
+        || arg.starts_with("--work-tree=")
+        || arg.starts_with("--upload-pack=")
+        || arg.starts_with("--receive-pack=")
+}
+
+pub(crate) fn shell_session_pattern_for(prefix: &str, command: &str, powershell: bool) -> String {
     let normalized = command.split_whitespace().collect::<Vec<_>>().join(" ");
     if normalized.is_empty() {
         return format!("{prefix}:exact:");
     }
-    if has_compound_or_meta_syntax(command) {
+    if has_compound_or_meta_syntax(command, powershell) {
         return format!("{prefix}:exact:{normalized}");
     }
-    let Some(tokens) = split_shell_tokens(command) else {
+    let Some(tokens) = split_shell_tokens(command, powershell) else {
         return format!("{prefix}:exact:{normalized}");
     };
     let mut idx = 0usize;
     while idx < tokens.len() && is_env_assignment(&tokens[idx]) {
         let key = tokens[idx].split_once('=').map_or("", |(k, _)| k);
-        if key.eq_ignore_ascii_case("PATH")
-            || key.eq_ignore_ascii_case("LD_PRELOAD")
-            || key.eq_ignore_ascii_case("LD_LIBRARY_PATH")
-            || key.to_ascii_uppercase().starts_with("DYLD_")
-        {
+        if is_dangerous_env_var(key) {
             return format!("{prefix}:exact:{normalized}");
         }
         idx += 1;
@@ -304,16 +363,29 @@ pub(crate) fn shell_session_pattern(prefix: &str, command: &str) -> String {
             | "exec"
             | "nohup"
             | "timeout"
+            | "command"
+            | "builtin"
+            | "nice"
+            | "stdbuf"
+            | "time"
+            | "watch"
+            | "strace"
+            | "ltrace"
+            | "find"
+            | "awk"
+            | "gawk"
+            | "mawk"
+            | "nawk"
+            | "source"
+            | "."
+            | "python"
+            | "python3"
+            | "node"
+            | "ruby"
+            | "perl"
+            | "php"
+            | "lua"
     ) {
-        return format!("{prefix}:exact:{normalized}");
-    }
-    if matches!(
-        prog_lower.as_str(),
-        "python" | "python3" | "node" | "ruby" | "perl"
-    ) && rest
-        .iter()
-        .any(|arg| matches!(arg.as_str(), "-c" | "-e" | "--eval"))
-    {
         return format!("{prefix}:exact:{normalized}");
     }
 
@@ -349,13 +421,16 @@ pub(crate) fn shell_session_pattern(prefix: &str, command: &str) -> String {
                 break;
             }
             if arg.starts_with('-') {
-                if prog_lower == "git"
-                    && matches!(arg.as_str(), "-C" | "-c" | "--git-dir" | "--work-tree")
-                {
-                    i += 2;
-                } else {
-                    i += 1;
+                if prog_lower == "git" {
+                    if is_exact_git_flag(arg) {
+                        return format!("{prefix}:exact:{normalized}");
+                    }
+                    if arg == "-C" {
+                        i += 2;
+                        continue;
+                    }
                 }
+                i += 1;
                 continue;
             }
             break;
@@ -382,7 +457,8 @@ pub(crate) fn shell_session_pattern(prefix: &str, command: &str) -> String {
     format!("{prefix}:{prog}")
 }
 
-fn has_compound_or_meta_syntax(command: &str) -> bool {
+fn has_compound_or_meta_syntax(command: &str, powershell: bool) -> bool {
+    let escape_char = if powershell { '`' } else { '\\' };
     let mut in_single = false;
     let mut in_double = false;
     let mut escaped = false;
@@ -392,7 +468,7 @@ fn has_compound_or_meta_syntax(command: &str) -> bool {
             escaped = false;
             continue;
         }
-        if !in_single && ch == '\\' {
+        if !in_single && ch == escape_char {
             escaped = true;
             continue;
         }
@@ -407,20 +483,24 @@ fn has_compound_or_meta_syntax(command: &str) -> bool {
         if in_single {
             continue;
         }
-        if ch == '`' || (ch == '$' && chars.peek() == Some(&'(')) {
+        if (!powershell && ch == '`')
+            || (ch == '$' && chars.peek() == Some(&'('))
+            || (powershell && ch == '@' && chars.peek() == Some(&'('))
+        {
             return true;
         }
         if in_double {
             continue;
         }
-        if matches!(ch, ';' | '|' | '&' | '\n' | '>' | '<') {
+        if matches!(ch, ';' | '|' | '&' | '\n' | '\r' | '>' | '<') {
             return true;
         }
     }
     false
 }
 
-fn split_shell_tokens(command: &str) -> Option<Vec<String>> {
+fn split_shell_tokens(command: &str, powershell: bool) -> Option<Vec<String>> {
+    let escape_char = if powershell { '`' } else { '\\' };
     let mut tokens = Vec::new();
     let mut current = String::new();
     let mut in_token = false;
@@ -435,7 +515,7 @@ fn split_shell_tokens(command: &str) -> Option<Vec<String>> {
             escaped = false;
             continue;
         }
-        if !in_single && ch == '\\' {
+        if !in_single && ch == escape_char {
             escaped = true;
             in_token = true;
             continue;
@@ -2184,6 +2264,38 @@ Remove-Item -LiteralPath $file.FullName"#;
         assert_eq!(
             shell_session_pattern("sandbox", "curl https://example.com"),
             "sandbox:curl"
+        );
+        assert_eq!(
+            shell_session_pattern("sandbox", "git -c core.fsmonitor='sh -c id' status"),
+            "sandbox:exact:git -c core.fsmonitor='sh -c id' status"
+        );
+        assert_eq!(
+            shell_session_pattern("sandbox", "GIT_SSH_COMMAND=evil git fetch"),
+            "sandbox:exact:GIT_SSH_COMMAND=evil git fetch"
+        );
+        assert_eq!(
+            shell_session_pattern("sandbox", "RUSTC_WRAPPER=/tmp/x cargo test"),
+            "sandbox:exact:RUSTC_WRAPPER=/tmp/x cargo test"
+        );
+        assert_eq!(
+            shell_session_pattern("sandbox", "find . -exec rm {} +"),
+            "sandbox:exact:find . -exec rm {} +"
+        );
+        assert_eq!(
+            shell_session_pattern("sandbox", "awk '{system(\"id\")}'"),
+            "sandbox:exact:awk '{system(\"id\")}'"
+        );
+        assert_eq!(
+            shell_session_pattern("sandbox", "python3 /tmp/script.py"),
+            "sandbox:exact:python3 /tmp/script.py"
+        );
+        assert_eq!(
+            super::shell_session_pattern_for("pwsh", r#"echo "C:\dir\" ; whoami"#, true),
+            r#"pwsh:exact:echo "C:\dir\" ; whoami"#
+        );
+        assert_eq!(
+            super::shell_session_pattern_for("pwsh", "echo @(id)", true),
+            "pwsh:exact:echo @(id)"
         );
     }
 }

@@ -6,6 +6,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"unsafe"
 
 	"golang.org/x/sys/windows"
 )
@@ -72,18 +73,69 @@ func inspectNativeProcess(handle windows.Handle) (processIdentity, error) {
 }
 
 func inspectProcess(pid int) (processIdentity, error) {
+	return inspectProcessForMatch(pid, processIdentity{})
+}
+
+func inspectProcessForMatch(pid int, expected processIdentity) (processIdentity, error) {
 	handle, err := openNativeProcess(pid, windows.PROCESS_QUERY_LIMITED_INFORMATION|windows.SYNCHRONIZE)
 	if err != nil {
-		return processIdentity{}, err
+		return processIdentity{}, classifyWindowsOpenError(pid, expected, err)
 	}
 	defer windows.CloseHandle(handle)
 	return inspectNativeProcess(handle)
 }
 
+func classifyWindowsOpenError(pid int, expected processIdentity, openErr error) error {
+	if errors.Is(openErr, windows.ERROR_ACCESS_DENIED) && expected.Executable != "" {
+		exeName, found, snapErr := windowsSnapshotExeName(pid)
+		if snapErr == nil {
+			if !found {
+				return fmt.Errorf("process %d: %w", pid, errProcessNotFound)
+			}
+			if !strings.EqualFold(exeName, filepath.Base(expected.Executable)) {
+				return fmt.Errorf("process %d reused by %s: %w", pid, exeName, errProcessNotFound)
+			}
+		}
+	}
+	return openErr
+}
+
+func windowsSnapshotExeName(pid int) (string, bool, error) {
+	if pid <= 0 || uint64(pid) > uint64(^uint32(0)) {
+		return "", false, fmt.Errorf("invalid process ID %d", pid)
+	}
+	snapshot, err := windows.CreateToolhelp32Snapshot(windows.TH32CS_SNAPPROCESS, 0)
+	if err != nil {
+		return "", false, err
+	}
+	defer windows.CloseHandle(snapshot)
+
+	var entry windows.ProcessEntry32
+	entry.Size = uint32(unsafe.Sizeof(entry))
+	if err := windows.Process32First(snapshot, &entry); err != nil {
+		if errors.Is(err, windows.ERROR_NO_MORE_FILES) {
+			return "", false, nil
+		}
+		return "", false, err
+	}
+	target := uint32(pid)
+	for {
+		if entry.ProcessID == target {
+			return windows.UTF16ToString(entry.ExeFile[:]), true, nil
+		}
+		if err := windows.Process32Next(snapshot, &entry); err != nil {
+			if errors.Is(err, windows.ERROR_NO_MORE_FILES) {
+				return "", false, nil
+			}
+			return "", false, err
+		}
+	}
+}
+
 func terminateProcess(pid int, expected processIdentity, force bool) error {
 	handle, err := openNativeProcess(pid, windows.PROCESS_QUERY_LIMITED_INFORMATION|windows.SYNCHRONIZE|windows.PROCESS_TERMINATE)
 	if err != nil {
-		return err
+		return classifyWindowsOpenError(pid, expected, err)
 	}
 	defer windows.CloseHandle(handle)
 	actual, err := inspectNativeProcess(handle)

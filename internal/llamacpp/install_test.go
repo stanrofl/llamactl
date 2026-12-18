@@ -328,6 +328,34 @@ func TestInstallAndUpdateCheckOpenSSLBeforeGit(t *testing.T) {
 	}
 }
 
+func TestOpenSSLCheckProjectEnablesCLanguage(t *testing.T) {
+	var seenCMakeLists string
+	runner := func(name string, args ...string) error {
+		if name != "cmake" || len(args) != 4 || args[0] != "-S" || args[2] != "-B" {
+			t.Fatalf("unexpected cmake invocation: %s %v", name, args)
+		}
+		data, err := os.ReadFile(filepath.Join(args[1], "CMakeLists.txt"))
+		if err != nil {
+			t.Fatalf("read CMakeLists.txt: %v", err)
+		}
+		seenCMakeLists = string(data)
+		return nil
+	}
+
+	if err := checkOpenSSLDevelopmentFiles(runner); err != nil {
+		t.Fatalf("checkOpenSSLDevelopmentFiles failed: %v", err)
+	}
+	if !strings.Contains(seenCMakeLists, "project(llamactl_openssl_check LANGUAGES C)") {
+		t.Fatalf("CMakeLists.txt does not enable C language: %q", seenCMakeLists)
+	}
+	if strings.Contains(seenCMakeLists, "NONE") {
+		t.Fatalf("CMakeLists.txt still uses NONE: %q", seenCMakeLists)
+	}
+	if !strings.Contains(seenCMakeLists, "find_package(OpenSSL 3.0 QUIET COMPONENTS SSL)") {
+		t.Fatalf("CMakeLists.txt missing find_package(OpenSSL): %q", seenCMakeLists)
+	}
+}
+
 func TestUpdateLlamaCPPRequiresManagedServer(t *testing.T) {
 	paths := llamaPathsForHome(t.TempDir(), "linux")
 	if err := os.MkdirAll(filepath.Join(paths.repoDir, ".git"), 0755); err != nil {

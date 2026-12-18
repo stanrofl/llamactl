@@ -155,6 +155,7 @@ pub struct App {
     streamed_chars: usize,
     active_tool_started: Option<Instant>,
     active_tool_label: Option<String>,
+    background_label: Option<String>,
     turn_tools: usize,
     input_history: Vec<String>,
     history_cursor: Option<usize>,
@@ -193,6 +194,7 @@ impl App {
             streamed_chars: 0,
             active_tool_started: None,
             active_tool_label: None,
+            background_label: None,
             turn_tools: 0,
             input_history: Vec::new(),
             history_cursor: None,
@@ -346,6 +348,9 @@ impl App {
             .turn_started
             .map(|started| format!("{:.1}s", started.elapsed().as_secs_f64()))
             .unwrap_or_else(|| "0.0s".to_owned());
+        if let Some(label) = self.background_label.as_deref() {
+            return Some(format!("{label} ({elapsed})"));
+        }
         if let Some(tool) = self.active_tool_label.as_deref() {
             return Some(format!("Running {tool} ({elapsed})"));
         }
@@ -424,12 +429,30 @@ impl App {
         self.streamed_chars = 0;
         self.active_tool_started = None;
         self.active_tool_label = None;
+        self.background_label = None;
         self.turn_tools = 0;
         self.push(EntryKind::User, prompt);
     }
 
+    pub fn begin_background_task(&mut self, label: impl Into<String>) {
+        self.active = true;
+        self.scroll = 0;
+        self.completion_index = 0;
+        self.spinner_frame = 0;
+        self.turn_started = Some(Instant::now());
+        self.first_token_at = None;
+        self.streamed_chars = 0;
+        self.active_tool_started = None;
+        self.active_tool_label = None;
+        self.background_label = Some(label.into());
+        self.turn_tools = 0;
+    }
+
     /// Shows the approval modal for `prompt`.
-    pub fn request_approval(&mut self, prompt: ApprovalPrompt) {
+    pub fn request_approval(&mut self, mut prompt: ApprovalPrompt) {
+        prompt.summary = display_inline_text(&prompt.summary);
+        prompt.session_pattern = display_inline_text(&prompt.session_pattern);
+        prompt.detail = prompt.detail.map(display_text);
         self.approval = Some(prompt);
         self.scroll = 0;
     }
@@ -655,7 +678,7 @@ impl App {
             let prefix_len = item.replace_prefix.len();
             if char_idx >= prefix_len {
                 let start = char_idx - prefix_len;
-                if line[start..char_idx] == item.replace_prefix {
+                if line.is_char_boundary(start) && line[start..char_idx] == item.replace_prefix {
                     line.replace_range(start..char_idx, &format!("{} ", item.insertion));
                     let new_text = lines.join("\n");
                     self.set_textarea_text(&new_text);
@@ -817,6 +840,7 @@ impl App {
                 self.finish_telemetry();
                 self.active_tool_started = None;
                 self.active_tool_label = None;
+                self.background_label = None;
                 self.settle_running_tool(ToolState::Failed, None);
                 self.invalidate_last_height();
                 self.active = false;
@@ -827,6 +851,7 @@ impl App {
                 self.finish_telemetry();
                 self.active_tool_started = None;
                 self.active_tool_label = None;
+                self.background_label = None;
                 self.settle_running_tool(ToolState::Failed, None);
                 self.invalidate_last_height();
                 self.active = false;
@@ -841,6 +866,7 @@ impl App {
             }
             AgentEvent::Completed => {
                 let turn_elapsed = self.turn_started.map(|started| started.elapsed());
+                let background = self.background_label.take().is_some();
                 self.finish_telemetry();
                 self.active_tool_started = None;
                 self.active_tool_label = None;
@@ -848,6 +874,9 @@ impl App {
                 self.invalidate_last_height();
                 self.active = false;
                 self.approval = None;
+                if background {
+                    return;
+                }
                 let mut parts = vec!["Turn complete".to_owned()];
                 if let Some(elapsed) = turn_elapsed.filter(|d| d.as_millis() >= 100) {
                     parts.push(format!("{:.1}s", elapsed.as_secs_f64()));
@@ -1019,16 +1048,33 @@ fn at_token_at_cursor(textarea: &TextArea<'static>) -> Option<String> {
         .nth(col)
         .map_or(line.len(), |(idx, _)| idx);
     let before = &line[..byte_idx];
-    let token_start = before.rfind(char::is_whitespace).map_or(0, |idx| idx + 1);
+    let token_start = before
+        .char_indices()
+        .rev()
+        .find(|(_, ch)| ch.is_whitespace())
+        .map_or(0, |(idx, ch)| idx + ch.len_utf8());
     let token = &before[token_start..];
     token.starts_with('@').then(|| token.to_owned())
 }
 
-fn display_text(text: String) -> String {
+pub(super) fn display_text(text: String) -> String {
     text.chars()
         .filter(|character| *character != '\r')
         .map(|character| {
             if character.is_control() && character != '\n' {
+                ' '
+            } else {
+                character
+            }
+        })
+        .collect()
+}
+
+pub(super) fn display_inline_text(text: &str) -> String {
+    text.chars()
+        .filter(|character| *character != '\r')
+        .map(|character| {
+            if character.is_control() {
                 ' '
             } else {
                 character
@@ -1474,5 +1520,31 @@ mod tests {
         app.set_textarea_text("hello\\\\");
         app.textarea.move_cursor(tui_textarea::CursorMove::End);
         assert_eq!(app.key(key(KeyCode::Enter)), Action::Submit);
+    }
+
+    #[test]
+    fn completions_handle_multibyte_unicode_whitespace_without_panicking() {
+        let mut app = App::new("local".into(), "bash".into());
+        app.workspace_files = vec!["src/lib.rs".into(), "Cargo.toml".into()];
+
+        app.set_textarea_text("hello\u{00A0}");
+        app.textarea.move_cursor(tui_textarea::CursorMove::End);
+        assert!(app.completions().is_empty());
+
+        app.set_textarea_text("hello\u{00A0}@src");
+        app.textarea.move_cursor(tui_textarea::CursorMove::End);
+        let items = app.completions();
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].insertion, "@src/lib.rs");
+        app.key(key(KeyCode::Tab));
+        assert_eq!(app.input_text(), "hello\u{00A0}@src/lib.rs ");
+
+        app.set_textarea_text("检查\u{3000}@Cargo");
+        app.textarea.move_cursor(tui_textarea::CursorMove::End);
+        let items = app.completions();
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].insertion, "@Cargo.toml");
+        app.key(key(KeyCode::Tab));
+        assert_eq!(app.input_text(), "检查\u{3000}@Cargo.toml ");
     }
 }

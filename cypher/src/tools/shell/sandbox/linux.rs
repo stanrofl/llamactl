@@ -6,7 +6,7 @@ use std::sync::Mutex;
 use anyhow::{Context, Result};
 use landlock::{
     path_beneath_rules, Access, AccessFs, PathBeneath, PathFd, Ruleset, RulesetAttr,
-    RulesetCreatedAttr, ABI,
+    RulesetCreatedAttr, RulesetStatus, ABI,
 };
 use seccompiler::{
     BpfProgram, SeccompAction, SeccompCmpArgLen, SeccompCmpOp, SeccompCondition, SeccompFilter,
@@ -41,14 +41,24 @@ impl SandboxRunner for LinuxSandboxRunner {
         let ruleset = Mutex::new(Some(ruleset));
         // SAFETY: `pre_exec` runs between `fork` and `exec`. All ruleset construction and BPF
         // compilation occurred above in the parent; inside `pre_exec` we only invoke kernel
-        // syscalls via `restrict_self()` and `apply_filter()`.
+        // syscalls via `restrict_self()` and `apply_filter()` and return raw errno values
+        // without allocating or blocking.
         unsafe {
             command.pre_exec(move || {
-                if let Some(rs) = ruleset.lock().map_err(std::io::Error::other)?.take() {
-                    rs.restrict_self().map_err(std::io::Error::other)?;
+                let Ok(mut guard) = ruleset.try_lock() else {
+                    return Err(std::io::Error::from_raw_os_error(libc::EPERM));
+                };
+                if let Some(rs) = guard.take() {
+                    let status = rs
+                        .restrict_self()
+                        .map_err(|_| std::io::Error::from_raw_os_error(libc::EPERM))?;
+                    if status.ruleset == RulesetStatus::NotEnforced {
+                        return Err(std::io::Error::from_raw_os_error(libc::ENOSYS));
+                    }
                 }
                 if let Some(ref program) = bpf {
-                    seccompiler::apply_filter(program).map_err(std::io::Error::other)?;
+                    seccompiler::apply_filter(program)
+                        .map_err(|_| std::io::Error::from_raw_os_error(libc::EPERM))?;
                 }
                 Ok(())
             });
@@ -80,8 +90,10 @@ fn build_landlock_ruleset(policy: &SandboxPolicy) -> Result<landlock::RulesetCre
     if let Some(home) = env::var_os("HOME").map(PathBuf::from) {
         for sub in [
             ".rustup",
-            ".cargo",
-            ".local",
+            ".cargo/bin",
+            ".cargo/registry",
+            ".cargo/git",
+            ".local/bin",
             ".config/git",
             ".gitconfig",
             ".nvm",

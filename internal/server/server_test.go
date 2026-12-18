@@ -150,10 +150,8 @@ func TestBuildArgsIncludesModelConfigFlags(t *testing.T) {
 		TopK:      intPtr(0),
 		TopP:      floatPtr(1.0),
 		MinP:      floatPtr(0.08),
-		LlamaCPP: LlamaCPPConfig{
-			DryBase:  0.5,
-			DryMulti: 1.2,
-		},
+		DryBase:   0.5,
+		DryMulti:  1.2,
 	}
 	args := buildArgsForConfig(config, 32768, 1.0, 9000, "", false, false)
 
@@ -186,10 +184,17 @@ func TestBuildArgsUsesConfiguredModel(t *testing.T) {
 }
 
 func TestBuildArgsUsesConfiguredSpecDraftModel(t *testing.T) {
-	config := modelConfigs["agentic"]
+	config := ModelConfig{
+		Model:      "org/model",
+		SpecDecode: "DFlash",
+		SDModel:    "org/draft-model",
+	}
 	args := buildArgsForConfig(config, 4096, 1.0, 9000, "", false, false)
 
-	if !hasArgPair(args, "--spec-draft-hf", config.LlamaCPP.SDModel) {
+	if !hasArgPair(args, "--spec-type", "draft-dflash") || !hasArgPair(args, "--spec-draft-n-max", "15") {
+		t.Fatalf("expected DFlash speculative decoding flags in args: %v", args)
+	}
+	if !hasArgPair(args, "--spec-draft-hf", config.SDModel) {
 		t.Fatalf("expected configured speculative draft model in args: %v", args)
 	}
 }
@@ -257,11 +262,9 @@ func TestBuildArgsSupportsLlamaCPPKVCacheOverrides(t *testing.T) {
 	}
 
 	bf16Args := buildArgsForConfig(ModelConfig{
-		Model: "model",
-		LlamaCPP: LlamaCPPConfig{
-			CacheTypeK: "bf16",
-			CacheTypeV: "bf16",
-		},
+		Model:      "model",
+		CacheTypeK: "bf16",
+		CacheTypeV: "bf16",
 	}, 4096, 0.7, 9000, "", false, false)
 	if !hasArgPair(bf16Args, "--cache-type-k", "bf16") || !hasArgPair(bf16Args, "--cache-type-v", "bf16") {
 		t.Fatalf("expected bf16 KV cache override args: %v", bf16Args)
@@ -283,7 +286,7 @@ func TestBuildArgsScopesSpeculativeDecodingToProfiles(t *testing.T) {
 		}
 	}
 
-	unsupportedArgs := buildArgsForConfig(ModelConfig{Model: "model", LlamaCPP: LlamaCPPConfig{SpecDecode: "unsupported"}}, 4096, 0.7, 9000, "", false, false)
+	unsupportedArgs := buildArgsForConfig(ModelConfig{Model: "model", SpecDecode: "unsupported"}, 4096, 0.7, 9000, "", false, false)
 	for _, flag := range []string{"--spec-type", "--spec-draft-n-max"} {
 		if hasArg(unsupportedArgs, flag) {
 			t.Fatalf("did not expect speculative decoding flag %s for unsupported mode: %v", flag, unsupportedArgs)
@@ -318,31 +321,35 @@ func TestPrintRuntimeInfoIncludesVersionAndFlags(t *testing.T) {
 }
 
 func TestPresetEngineAssignments(t *testing.T) {
-	want := map[string]string{
-		"agentic":  "splash",
-		"thinking": "splash",
-		"voice":    "llama.cpp",
-		"writing":  "llama.cpp",
+	wantPreferSplash := map[string]bool{
+		"agentic":  true,
+		"thinking": true,
+		"voice":    false,
+		"writing":  false,
 	}
 	for _, profile := range SupportedModelTypes() {
 		config := modelConfigs[profile]
-		if got := config.Engine; got != want[profile] {
-			t.Errorf("modelConfigs[%q].Engine = %q, want %q", profile, got, want[profile])
+		preferSplash := config.Splash != nil
+		if preferSplash != wantPreferSplash[profile] {
+			t.Errorf("modelConfigs[%q].Splash != nil is %t, want %t", profile, preferSplash, wantPreferSplash[profile])
 		}
-		appleEngine, appleFallback, err := resolveEngine(config.Engine, "", "darwin", "arm64")
+		appleEngine, err := resolveEngine(preferSplash, "", "darwin", "arm64")
 		if err != nil {
 			t.Fatalf("resolveEngine(%q) on darwin/arm64 failed: %v", profile, err)
 		}
-		if appleEngine != want[profile] || appleFallback {
-			t.Errorf("resolveEngine(%q) on darwin/arm64 = (%q, %t), want (%q, false)", profile, appleEngine, appleFallback, want[profile])
+		wantAppleEngine := EngineLlamaCPP
+		if wantPreferSplash[profile] {
+			wantAppleEngine = EngineSplash
 		}
-		linuxEngine, linuxFallback, err := resolveEngine(config.Engine, "", "linux", "amd64")
+		if appleEngine != wantAppleEngine {
+			t.Errorf("resolveEngine(%q) on darwin/arm64 = %q, want %q", profile, appleEngine, wantAppleEngine)
+		}
+		linuxEngine, err := resolveEngine(preferSplash, "", "linux", "amd64")
 		if err != nil {
 			t.Fatalf("resolveEngine(%q) on linux/amd64 failed: %v", profile, err)
 		}
-		wantFallback := want[profile] == "splash"
-		if linuxEngine != "llama.cpp" || linuxFallback != wantFallback {
-			t.Errorf("resolveEngine(%q) on linux/amd64 = (%q, %t), want (\"llama.cpp\", %t)", profile, linuxEngine, linuxFallback, wantFallback)
+		if linuxEngine != EngineLlamaCPP {
+			t.Errorf("resolveEngine(%q) on linux/amd64 = %q, want %q", profile, linuxEngine, EngineLlamaCPP)
 		}
 	}
 }
@@ -350,26 +357,27 @@ func TestPresetEngineAssignments(t *testing.T) {
 func TestResolveEngineFallbacksAndOverrides(t *testing.T) {
 	tests := []struct {
 		name         string
-		configEngine string
+		preferSplash bool
 		override     string
 		goos         string
 		goarch       string
 		wantEngine   string
-		wantFallback bool
 		wantErr      bool
 	}{
-		{name: "splash preset on apple silicon", configEngine: EngineSplash, goos: "darwin", goarch: "arm64", wantEngine: EngineSplash},
-		{name: "splash preset falls back on linux", configEngine: EngineSplash, goos: "linux", goarch: "amd64", wantEngine: EngineLlamaCPP, wantFallback: true},
-		{name: "splash preset falls back on windows", configEngine: EngineSplash, goos: "windows", goarch: "amd64", wantEngine: EngineLlamaCPP, wantFallback: true},
-		{name: "splash preset falls back on intel mac", configEngine: EngineSplash, goos: "darwin", goarch: "amd64", wantEngine: EngineLlamaCPP, wantFallback: true},
-		{name: "explicit llama.cpp override on apple silicon", configEngine: EngineSplash, override: EngineLlamaCPP, goos: "darwin", goarch: "arm64", wantEngine: EngineLlamaCPP},
-		{name: "explicit splash override rejected on linux", configEngine: EngineLlamaCPP, override: EngineSplash, goos: "linux", goarch: "amd64", wantErr: true},
-		{name: "invalid override rejected", configEngine: EngineLlamaCPP, override: "vllm", goos: "darwin", goarch: "arm64", wantErr: true},
+		{name: "splash preset on apple silicon", preferSplash: true, goos: "darwin", goarch: "arm64", wantEngine: EngineSplash},
+		{name: "splash preset defaults to llama.cpp on linux", preferSplash: true, goos: "linux", goarch: "amd64", wantEngine: EngineLlamaCPP},
+		{name: "splash preset defaults to llama.cpp on windows", preferSplash: true, goos: "windows", goarch: "amd64", wantEngine: EngineLlamaCPP},
+		{name: "splash preset defaults to llama.cpp on intel mac", preferSplash: true, goos: "darwin", goarch: "amd64", wantEngine: EngineLlamaCPP},
+		{name: "default preset on apple silicon uses llama.cpp", preferSplash: false, goos: "darwin", goarch: "arm64", wantEngine: EngineLlamaCPP},
+		{name: "explicit llama.cpp override on apple silicon", preferSplash: true, override: EngineLlamaCPP, goos: "darwin", goarch: "arm64", wantEngine: EngineLlamaCPP},
+		{name: "explicit splash override on apple silicon", preferSplash: false, override: EngineSplash, goos: "darwin", goarch: "arm64", wantEngine: EngineSplash},
+		{name: "explicit splash override rejected on linux", preferSplash: false, override: EngineSplash, goos: "linux", goarch: "amd64", wantErr: true},
+		{name: "invalid override rejected", preferSplash: false, override: "vllm", goos: "darwin", goarch: "arm64", wantErr: true},
 	}
 
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
-			got, fellBack, err := resolveEngine(test.configEngine, test.override, test.goos, test.goarch)
+			got, err := resolveEngine(test.preferSplash, test.override, test.goos, test.goarch)
 			if test.wantErr {
 				if err == nil {
 					t.Fatalf("expected error, got engine=%q", got)
@@ -379,8 +387,8 @@ func TestResolveEngineFallbacksAndOverrides(t *testing.T) {
 			if err != nil {
 				t.Fatalf("unexpected error: %v", err)
 			}
-			if got != test.wantEngine || fellBack != test.wantFallback {
-				t.Fatalf("got (%q, %t), want (%q, %t)", got, fellBack, test.wantEngine, test.wantFallback)
+			if got != test.wantEngine {
+				t.Fatalf("got %q, want %q", got, test.wantEngine)
 			}
 		})
 	}

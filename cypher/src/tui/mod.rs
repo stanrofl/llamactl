@@ -40,7 +40,7 @@ use crate::agent::compact;
 use crate::agent::events::{AgentError, AgentEvent};
 use crate::agent::runtime::{Agent, ApprovalDecision, ApprovalPrompt, Approver, TurnOutcome};
 use crate::agent::session::{list_sessions, resolve_session_path, Session};
-use crate::cli::registered_tools;
+use crate::cli::{build_tool_registry, new_shell};
 use crate::config::{AgentMode, PresetConfig, SandboxMode, WorkspaceConfig};
 use crate::llm::Message;
 use crate::tools::shell::Shell;
@@ -707,18 +707,21 @@ async fn submit(
                                 app.push(EntryKind::Error, format!("Resume failed: {err:#}"));
                                 return SubmitOutcome::None;
                             }
-                            if let Ok((tools, sh)) = registered_tools(&state.workspace) {
-                                // Reuse existing shell if already initialized.
-                                if let Some(existing) = state.shell.as_ref() {
-                                    drop(sh);
-                                    let _ = existing;
+                            let active_shell = state.shell.as_ref().unwrap().clone();
+                            match build_tool_registry(&state.workspace, active_shell.clone()) {
+                                Ok(tools) => loaded.tools = tools,
+                                Err(err) => {
+                                    app.push(EntryKind::Error, format!("Resume failed: {err:#}"));
+                                    return SubmitOutcome::None;
                                 }
-                                loaded.tools = tools;
                             }
+                            let active_sandbox = active_shell.sandbox_mode();
+                            state.workspace.sandbox_mode = active_sandbox;
+                            app.sandbox_mode = active_sandbox;
                             loaded.set_extra_system_context(Some(
                                 crate::context::build_agent_context(
                                     &state.workspace.root,
-                                    state.workspace.sandbox_mode,
+                                    active_sandbox,
                                 ),
                             ));
                         }
@@ -820,33 +823,57 @@ async fn submit(
             "/compact" => {
                 let context_window = agent.context_window().unwrap_or(128_000);
                 let model = agent.model();
-                let mut locked = session.lock().await;
-                let cancel = CancellationToken::new();
-                match compact::compact_session(
-                    agent.provider().as_ref(),
-                    &model,
-                    &mut locked,
-                    context_window,
-                    &cancel,
-                )
-                .await
-                {
-                    Ok(Some(stats)) => {
-                        app.current_tokens = locked.current_tokens();
-                        app.push(
-                            EntryKind::Status,
-                            format!(
-                                "Compacted context: {} -> {} tokens ({} messages summarized)",
-                                stats.before_tokens, stats.after_tokens, stats.compacted_messages
-                            ),
-                        );
+                app.begin_background_task("Compacting context…");
+                let token = CancellationToken::new();
+                let handle = tokio::spawn({
+                    let agent = agent.clone();
+                    let session = session.clone();
+                    let sender = sender.clone();
+                    let cancellation = token.clone();
+                    async move {
+                        let mut locked = session.lock().await;
+                        match compact::compact_session(
+                            agent.provider().as_ref(),
+                            &model,
+                            &mut locked,
+                            context_window,
+                            &cancellation,
+                        )
+                        .await
+                        {
+                            Ok(Some(stats)) => {
+                                let _ = sender
+                                    .send(AgentEvent::Status(format!(
+                                        "Compacted context: {} -> {} tokens ({} messages summarized)",
+                                        stats.before_tokens,
+                                        stats.after_tokens,
+                                        stats.compacted_messages
+                                    )))
+                                    .await;
+                                let _ = sender.send(AgentEvent::Completed).await;
+                                Ok(TurnOutcome::Completed)
+                            }
+                            Ok(None) => {
+                                let _ = sender
+                                    .send(AgentEvent::Status("Nothing to compact".to_owned()))
+                                    .await;
+                                let _ = sender.send(AgentEvent::Completed).await;
+                                Ok(TurnOutcome::Completed)
+                            }
+                            Err(_) if cancellation.is_cancelled() => {
+                                let _ = sender.send(AgentEvent::Cancelled).await;
+                                Ok(TurnOutcome::Cancelled)
+                            }
+                            Err(error) => {
+                                let err =
+                                    AgentError::Runtime(format!("Compaction failed: {error:#}"));
+                                let _ = sender.send(AgentEvent::Error(err.clone())).await;
+                                Err(err)
+                            }
+                        }
                     }
-                    Ok(None) => app.push(EntryKind::Status, "Nothing to compact".to_owned()),
-                    Err(error) => {
-                        app.push(EntryKind::Error, format!("Compaction failed: {error:#}"))
-                    }
-                }
-                return SubmitOutcome::None;
+                });
+                return SubmitOutcome::Turn((token, handle));
             }
             "/model" => {
                 if arg.is_empty() {
@@ -950,7 +977,7 @@ fn start_turn(
 
 async fn ensure_agent_shell(state: &mut TuiState) -> Result<()> {
     if state.shell.is_none() {
-        let (_tools, sh) = registered_tools(&state.workspace)?;
+        let sh = new_shell(&state.workspace)?;
         sh.prewarm().await;
         state.shell = Some(sh);
     }
@@ -965,41 +992,17 @@ async fn switch_mode(
 ) -> Result<bool> {
     let prompt_updated = match mode {
         AgentMode::Agent => {
-            let (tools, sh) = registered_tools(&state.workspace)?;
-            if state.shell.is_none() {
-                sh.prewarm().await;
-                state.shell = Some(sh);
-            } else {
-                sh.shutdown().await;
-            }
+            ensure_agent_shell(state).await?;
+            let active_shell = state.shell.as_ref().unwrap().clone();
+            let active_sandbox = active_shell.sandbox_mode();
+            let tools = build_tool_registry(&state.workspace, active_shell)?;
             let mut locked = session.lock().await;
             locked.set_mode(AgentMode::Agent);
             let updated = locked.sync_default_system_prompt(mode);
-            if state.shell.as_ref().is_some() {
-                // Re-register with the active shell so all tools share the same instance.
-                let ws = Workspace::new(&state.workspace.root)?;
-                let mut rebuilt = ToolRegistry::default();
-                let active_sh = state.shell.as_ref().unwrap().clone();
-                rebuilt.register(active_sh)?;
-                rebuilt.register(Arc::new(crate::tools::editor::Editor::new(
-                    ws.clone(),
-                    state.workspace.max_tool_output_bytes,
-                )))?;
-                rebuilt.register(Arc::new(crate::tools::search::GlobTool::new(
-                    ws.clone(),
-                    state.workspace.max_tool_output_bytes,
-                )))?;
-                rebuilt.register(Arc::new(crate::tools::search::GrepTool::new(
-                    ws,
-                    state.workspace.max_tool_output_bytes,
-                )))?;
-                locked.tools = rebuilt;
-            } else {
-                locked.tools = tools;
-            }
+            locked.tools = tools;
             locked.set_extra_system_context(Some(crate::context::build_agent_context(
                 &state.workspace.root,
-                state.workspace.sandbox_mode,
+                active_sandbox,
             )));
             app.current_tokens = locked.current_tokens();
             if state.workspace.root.is_dir() {
@@ -1830,5 +1833,128 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(app.mode, AgentMode::Chat);
+    }
+
+    #[tokio::test]
+    async fn resume_reuses_active_shell_so_sandbox_changes_apply_to_resumed_tools() {
+        let temp = crate::test_support::TempWorkspace::new();
+        let sessions_dir = temp.0.join("sessions");
+
+        let mut saved = Session::new("sys", ToolRegistry::default())
+            .with_mode(AgentMode::Agent)
+            .with_persistence(
+                sessions_dir.clone(),
+                Some(temp.0.clone()),
+                Some("local".into()),
+            );
+        saved.push_message(Message::User {
+            content: "saved prompt".into(),
+        });
+        saved.push_message(Message::Assistant {
+            content: Some("saved reply".into()),
+            reasoning_content: None,
+            tool_calls: vec![],
+        });
+
+        let (agent, _) = idle_agent();
+        let ws_cfg = WorkspaceConfig {
+            root: temp.0.clone(),
+            ..WorkspaceConfig::default()
+        };
+        let (initial_tools, initial_shell) = crate::cli::registered_tools(&ws_cfg).unwrap();
+        let session = Arc::new(Mutex::new(Session::new("sys", initial_tools)));
+        let state = TuiState {
+            workspace: ws_cfg,
+            presets: crate::config::builtin_presets(),
+            sessions_dir: Some(sessions_dir),
+            shell: Some(initial_shell.clone()),
+            pending_attachments: Vec::new(),
+        };
+
+        let (sender, driver) =
+            spawn_driver_with_state(agent, session.clone(), no_approvals(), state);
+        submit(&sender, "/resume");
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        submit(&sender, "/sandbox read-only");
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        send_key(&sender, KeyCode::Esc);
+
+        let app = tokio::time::timeout(Duration::from_secs(3), driver)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_eq!(app.sandbox_mode, SandboxMode::ReadOnly);
+        assert_eq!(initial_shell.sandbox_mode(), SandboxMode::ReadOnly);
+
+        let editor = session
+            .lock()
+            .await
+            .tools
+            .get("str_replace_editor")
+            .unwrap()
+            .clone();
+        let (out_tx, _) = mpsc::channel(1);
+        let res = editor
+            .execute(
+                json!({"command":"create","path":"blocked.txt","file_text":"hi"}),
+                ToolContext::new(CancellationToken::new(), out_tx),
+            )
+            .await;
+        assert!(matches!(res, Err(ToolError::ApprovalRequired { .. })));
+        assert!(!temp.0.join("blocked.txt").exists());
+    }
+
+    #[tokio::test]
+    async fn compact_command_runs_asynchronously_and_can_be_cancelled_with_ctrl_c() {
+        let (started_tx, mut started_rx) = mpsc::unbounded_channel();
+        let provider = Arc::new(PendingTurn {
+            started: started_tx,
+        });
+        let agent = Arc::new(Agent::new(provider, "local", 4).with_context_window(16_000));
+        let mut session_val = Session::new("sys", ToolRegistry::default());
+        session_val.push_message(Message::User {
+            content: "first".into(),
+        });
+        session_val.push_message(Message::Assistant {
+            content: Some("a".repeat(2000)),
+            reasoning_content: None,
+            tool_calls: vec![],
+        });
+        session_val.push_message(Message::User {
+            content: "second".into(),
+        });
+        session_val.push_message(Message::Assistant {
+            content: Some("ok".into()),
+            reasoning_content: None,
+            tool_calls: vec![],
+        });
+        let session = Arc::new(Mutex::new(session_val));
+        let (sender, driver) = spawn_driver(agent, session, no_approvals());
+
+        submit(&sender, "/compact");
+        tokio::time::timeout(Duration::from_secs(2), started_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        sender
+            .send(Ok(Event::Key(KeyEvent::new(
+                KeyCode::Char('c'),
+                KeyModifiers::CONTROL,
+            ))))
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        send_key(&sender, KeyCode::Esc);
+
+        let app = tokio::time::timeout(Duration::from_secs(3), driver)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert!(!app.active);
+        assert!(app
+            .entries
+            .iter()
+            .any(|e| e.text.contains("Turn cancelled")));
     }
 }

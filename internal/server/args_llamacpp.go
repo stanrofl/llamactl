@@ -84,24 +84,24 @@ func buildArgsForCustomModel(model string, ctxSize *int, temp *float64, port int
 }
 
 func buildArgsForConfig(config ModelConfig, ctxSize int, temp float64, port int, template string, disableReasoning, multimodal bool) []string {
-	args := buildArgsForModelWithCache(config.Model, template, disableReasoning, config.LlamaCPP.CacheTypeK, config.LlamaCPP.CacheTypeV)
-	if config.LlamaCPP.LoadMode != "" {
-		args = append(args, "--load-mode", config.LlamaCPP.LoadMode)
+	args := buildArgsForModelWithCache(config.Model, template, disableReasoning, config.CacheTypeK, config.CacheTypeV)
+	if config.LoadMode != "" {
+		args = append(args, "--load-mode", config.LoadMode)
 	}
-	if config.LlamaCPP.LazyMode != "" {
-		args = append(args, "--lazy-mode", config.LlamaCPP.LazyMode)
+	if config.LazyMode != "" {
+		args = append(args, "--lazy-mode", config.LazyMode)
 	}
 	if !multimodal {
 		args = append(args, "--no-mmproj")
 	}
-	switch config.LlamaCPP.SpecDecode {
+	switch config.SpecDecode {
 	case "MTP":
 		args = append(args, "--spec-type", "draft-mtp", "--spec-draft-n-max", "2")
 	case "DFlash":
 		args = append(args, "--spec-type", "draft-dflash", "--spec-draft-n-max", "15")
 	}
-	if config.LlamaCPP.SDModel != "" {
-		args = append(args, "--spec-draft-hf", config.LlamaCPP.SDModel)
+	if config.SDModel != "" {
+		args = append(args, "--spec-draft-hf", config.SDModel)
 	}
 	args = append(args,
 		"--ctx-size", strconv.Itoa(ctxSize),
@@ -121,8 +121,8 @@ func buildArgsForConfig(config ModelConfig, ctxSize int, temp float64, port int,
 		args = append(args, "--repeat-penalty", formatFloat(*config.RepeatPen))
 	}
 
-	args = appendOptionalFloatArg(args, "--dry-base", config.LlamaCPP.DryBase)
-	args = appendOptionalFloatArg(args, "--dry-multiplier", config.LlamaCPP.DryMulti)
+	args = appendOptionalFloatArg(args, "--dry-base", config.DryBase)
+	args = appendOptionalFloatArg(args, "--dry-multiplier", config.DryMulti)
 	return args
 }
 

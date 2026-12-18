@@ -12,6 +12,7 @@ import (
 	"os/exec"
 	"os/signal"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"syscall"
@@ -540,6 +541,9 @@ func TestStopForcesTerminationWhenGracefulSignalIsIgnored(t *testing.T) {
 }
 
 func TestStopAfterSymlinkedExecutableUpdate(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("symlinked running-binary replacement test is Unix-only")
+	}
 	useTempHome(t)
 	root := t.TempDir()
 	v1Dir := filepath.Join(root, "v1")

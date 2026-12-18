@@ -87,8 +87,7 @@ pub async fn compact_session(
         });
     }
 
-    session.history.splice(system_end..split_idx, replacement);
-    session.reset_usage();
+    session.apply_compaction(system_end, split_idx, replacement);
     let after_tokens = session.current_tokens();
 
     Ok(Some(CompactionStats {
@@ -353,5 +352,72 @@ mod tests {
         });
         let raw_log_grown = fs::read_to_string(&log_path).unwrap();
         assert!(raw_log_grown.contains("after compact"));
+    }
+
+    #[tokio::test]
+    async fn rewind_after_compaction_preserves_earlier_turns_on_disk() {
+        let temp = TempWorkspace::new();
+        let sessions_dir = temp.0.join("sessions");
+        let mut session = Session::new("sys", ToolRegistry::default()).with_persistence(
+            sessions_dir,
+            Some(temp.0.clone()),
+            Some("local".into()),
+        );
+        for msg in turn_with_tool("goal", "c1", &"a".repeat(2000), "done1") {
+            session.push_message(msg);
+        }
+        for msg in turn_with_tool("second", "c2", &"b".repeat(2000), "done2") {
+            session.push_message(msg);
+        }
+        for msg in turn_with_tool("latest", "c3", "ok", "done3") {
+            session.push_message(msg);
+        }
+        let log_path = session.log_path().unwrap().to_path_buf();
+
+        let summary = "1. Primary Goal\nFix bug";
+        let provider = Arc::new(ScriptedProvider::new(vec![response(vec![
+            CompletionDelta::AssistantText(summary.into()),
+            CompletionDelta::Finished(FinishReason::Stop),
+        ])]));
+        compact_session(
+            provider.as_ref(),
+            "local",
+            &mut session,
+            1000,
+            &CancellationToken::new(),
+        )
+        .await
+        .unwrap()
+        .expect("compaction should run");
+
+        // Add a 4th turn, then rewind it (and verify rewinding stops before <compacted_history>).
+        session.push_message(Message::User {
+            content: "fourth".into(),
+        });
+        session.push_message(Message::Assistant {
+            content: Some("done4".into()),
+            reasoning_content: None,
+            tool_calls: vec![],
+        });
+
+        assert_eq!(session.prepare_retry().as_deref(), Some("fourth"));
+        assert_eq!(session.rewind_last_user_turn().as_deref(), Some("fourth"));
+        assert_eq!(session.rewind_last_user_turn().as_deref(), Some("latest"));
+        assert_eq!(session.rewind_last_user_turn(), None);
+
+        let reloaded = Session::load(&log_path, ToolRegistry::default(), None).unwrap();
+        let user_prompts: Vec<&str> = reloaded
+            .history
+            .iter()
+            .filter_map(|m| match m {
+                Message::User { content } => Some(content.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(user_prompts, vec!["goal", "second"]);
+        assert!(matches!(
+            reloaded.history.last(),
+            Some(Message::Assistant { content: Some(reply), .. }) if reply == "done2"
+        ));
     }
 }

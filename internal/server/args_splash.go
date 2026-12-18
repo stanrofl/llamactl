@@ -57,17 +57,19 @@ func buildSplashArgsForConfig(config ModelConfig, ctxSize int, temp float64, por
 	if config.RepeatPen != nil {
 		args = append(args, "--sampling-default", "repetition_penalty="+formatFloat(*config.RepeatPen))
 	}
-	if config.Splash.KVFormat != "" {
-		args = append(args, "--kv-format", config.Splash.KVFormat)
-	}
-	if config.Splash.CachedStates != "" {
-		args = append(args, "--cached-states", config.Splash.CachedStates)
-	}
-	if config.Splash.Activations != "" {
-		args = append(args, "--activations", config.Splash.Activations)
-	}
-	if config.Splash.DisableANE {
-		args = append(args, "--disable-ane")
+	if config.Splash != nil {
+		if config.Splash.KVFormat != "" {
+			args = append(args, "--kv-format", config.Splash.KVFormat)
+		}
+		if config.Splash.CachedStates != "" {
+			args = append(args, "--cached-states", config.Splash.CachedStates)
+		}
+		if config.Splash.Activations != "" {
+			args = append(args, "--activations", config.Splash.Activations)
+		}
+		if config.Splash.DisableANE {
+			args = append(args, "--disable-ane")
+		}
 	}
 	return args
 }

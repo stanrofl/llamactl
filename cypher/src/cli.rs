@@ -408,24 +408,30 @@ async fn run_with(args: Args) -> Result<u8> {
     result
 }
 
-pub(crate) fn registered_tools(
-    workspace_cfg: &WorkspaceConfig,
-) -> Result<(ToolRegistry, Arc<Shell>)> {
+pub(crate) fn new_shell(workspace_cfg: &WorkspaceConfig) -> Result<Arc<Shell>> {
     let workspace = Workspace::new(&workspace_cfg.root)?;
-    let mut tools = ToolRegistry::default();
-    let shell = Arc::new(
+    Ok(Arc::new(
         Shell::new(
-            workspace.clone(),
+            workspace,
             Duration::from_secs(workspace_cfg.command_timeout),
             workspace_cfg.max_tool_output_bytes,
         )
         .with_max_timeout(Duration::from_secs(workspace_cfg.max_command_timeout))
         .with_sandbox_mode(workspace_cfg.sandbox_mode),
-    );
-    tools.register(shell.clone())?;
+    ))
+}
+
+pub(crate) fn build_tool_registry(
+    workspace_cfg: &WorkspaceConfig,
+    shell: Arc<Shell>,
+) -> Result<ToolRegistry> {
+    let workspace = Workspace::new(&workspace_cfg.root)?;
+    let mut tools = ToolRegistry::default();
+    let sandbox_mode = shell.sandbox_mode_handle();
+    tools.register(shell)?;
     tools.register(Arc::new(
         Editor::new(workspace.clone(), workspace_cfg.max_tool_output_bytes)
-            .with_sandbox_mode(shell.sandbox_mode_handle()),
+            .with_sandbox_mode(sandbox_mode),
     ))?;
     tools.register(Arc::new(GlobTool::new(
         workspace.clone(),
@@ -435,6 +441,14 @@ pub(crate) fn registered_tools(
         workspace,
         workspace_cfg.max_tool_output_bytes,
     )))?;
+    Ok(tools)
+}
+
+pub(crate) fn registered_tools(
+    workspace_cfg: &WorkspaceConfig,
+) -> Result<(ToolRegistry, Arc<Shell>)> {
+    let shell = new_shell(workspace_cfg)?;
+    let tools = build_tool_registry(workspace_cfg, shell.clone())?;
     Ok((tools, shell))
 }
 

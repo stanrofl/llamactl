@@ -101,11 +101,41 @@ impl Workspace {
     }
 
     fn within_root(&self, path: PathBuf) -> Result<PathBuf> {
-        if !path.starts_with(&self.root) {
+        if !path_within_root(&self.root, &path) {
             bail!("path escapes workspace root");
         }
         Ok(path)
     }
+}
+
+#[cfg(windows)]
+fn path_within_root(root: &Path, candidate: &Path) -> bool {
+    strip_verbatim_disk(candidate).starts_with(strip_verbatim_disk(root))
+}
+
+#[cfg(not(windows))]
+fn path_within_root(root: &Path, candidate: &Path) -> bool {
+    candidate.starts_with(root)
+}
+
+#[cfg(windows)]
+fn strip_verbatim_disk(path: &Path) -> PathBuf {
+    use std::path::Prefix;
+
+    let mut components = path.components();
+    let Some(Component::Prefix(prefix)) = components.next() else {
+        return path.to_path_buf();
+    };
+    let Prefix::VerbatimDisk(drive) = prefix.kind() else {
+        return path.to_path_buf();
+    };
+    let mut plain = PathBuf::from(format!("{}:\\", char::from(drive)));
+    for component in components {
+        if !matches!(component, Component::RootDir) {
+            plain.push(component);
+        }
+    }
+    plain
 }
 
 fn canonical(path: &Path) -> std::io::Result<PathBuf> {
@@ -292,5 +322,34 @@ mod tests {
             .resolve_new_file(Path::new("linked/new.txt"))
             .is_err());
         fs::remove_dir(&junction).unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn allows_long_verbatim_paths_within_simplified_workspace_root() {
+        let temp = TempWorkspace::new();
+        let workspace = Workspace::new(&temp.0).unwrap();
+        assert!(!workspace.root().to_string_lossy().starts_with(r"\\?\"));
+
+        let deep_dir = temp
+            .0
+            .join("a".repeat(80))
+            .join("b".repeat(80))
+            .join("c".repeat(80));
+        fs::create_dir_all(&deep_dir).unwrap();
+        let rel_new = PathBuf::from("a".repeat(80))
+            .join("b".repeat(80))
+            .join("c".repeat(80))
+            .join("deep.txt");
+        let resolved_new = workspace.resolve_new_file(&rel_new).unwrap();
+        assert!(resolved_new.to_string_lossy().starts_with(r"\\?\"));
+
+        fs::write(&resolved_new, "deep").unwrap();
+        let resolved_existing = workspace.resolve_existing(&rel_new).unwrap();
+        assert_eq!(resolved_existing, resolved_new);
+
+        let outside = TempWorkspace::new();
+        let outside_deep = outside.0.join("x".repeat(250));
+        assert!(workspace.resolve_existing(&outside_deep).is_err());
     }
 }

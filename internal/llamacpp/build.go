@@ -56,7 +56,7 @@ func sourceBuildPlanForOS(goos string, paths llamaPaths) (sourceBuildPlan, error
 }
 
 const opensslCheckCMakeLists = `cmake_minimum_required(VERSION 3.14)
-project(llamactl_openssl_check NONE)
+project(llamactl_openssl_check LANGUAGES C)
 find_package(OpenSSL 3.0 QUIET COMPONENTS SSL)
 if(NOT OpenSSL_FOUND)
     message(FATAL_ERROR "OpenSSL 3.0+ development files not found")

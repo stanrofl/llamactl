@@ -51,33 +51,26 @@ func floatPtr(value float64) *float64 {
 
 var modelConfigs = map[string]ModelConfig{
 	"agentic": {
-		Model:       "unsloth/Qwen4-35B-A3B-GGUF:UD-Q8_K_XL",
-		ContextSize: defaultContextSize,
-		Temperature: defaultTemperature,
-		TopK:        intPtr(20),
-		TopP:        floatPtr(0.95),
-		MinP:        floatPtr(0.0),
-		SpecDecode:  "MTP",
-		LoadMode:    "mmap",
-		LazyMode:    "on",
-		Splash: &SplashConfig{
-			KVFormat:     "bf16",
-			CachedStates: "exact",
-			Activations:  "bf16",
-			DisableANE:   true,
-		},
-	},
-	"thinking": {
-		Model:       "huihui-ai/Huihui-Qwen3.8-27B-abliterated-GGUF:UD-Q8_K_XL",
+		Model:       "unsloth/NemoChonk-Nano-95B-A7B-Preview-GGUF:UD-Q4_K_XL",
 		ContextSize: defaultContextSize,
 		Temperature: defaultTemperature,
 		TopK:        intPtr(0),
 		TopP:        floatPtr(1.0),
-		MinP:        floatPtr(0.06),
+		MinP:        floatPtr(0.005),
 		SpecDecode:  "MTP",
 		LoadMode:    "mlock",
 		LazyMode:    "off",
-		Splash:      &SplashConfig{}, // use Splash defaults on Apple Silicon
+	},
+	"thinking": {
+		Model:       "unsloth/Muse-Glimmer-1.5-30B-GGUF:UD-Q4_K_XL",
+		ContextSize: defaultContextSize,
+		Temperature: defaultTemperature,
+		TopK:        intPtr(64),
+		TopP:        floatPtr(0.95),
+		MinP:        floatPtr(0.0),
+		SpecDecode:  "DFlash2",
+		LoadMode:    "mlock",
+		LazyMode:    "off",
 	},
 	"writing": {
 		Model:          "llmfan46/gemma-4-Ortenzya-The-Creative-Wordsmith-31B-it-uncensored-heretic-GGUF:Q4_K_M",

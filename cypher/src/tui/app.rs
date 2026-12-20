@@ -132,6 +132,16 @@ fn new_textarea() -> TextArea<'static> {
     textarea
 }
 
+#[derive(Clone, Copy)]
+pub(super) struct ScrollAnchor {
+    pub entry: usize,
+    pub row: usize,
+    pub scroll: usize,
+    pub height: usize,
+    pub width: u16,
+    pub new_lines: usize,
+}
+
 pub struct App {
     pub mode: AgentMode,
     pub model: String,
@@ -149,6 +159,7 @@ pub struct App {
     pub active: bool,
     pub approval: Option<ApprovalPrompt>,
     pub scroll: usize,
+    pub(super) anchor: Option<ScrollAnchor>,
     pub workspace_files: Vec<String>,
     pub completion_index: usize,
     pub spinner_frame: usize,
@@ -190,6 +201,7 @@ impl App {
             active: false,
             approval: None,
             scroll: 0,
+            anchor: None,
             workspace_files: Vec::new(),
             completion_index: 0,
             spinner_frame: 0,
@@ -231,7 +243,7 @@ impl App {
     pub fn reload_from_history(&mut self, history: &[Message]) {
         self.entries.clear();
         self.bytes = 0;
-        self.scroll = 0;
+        self.follow();
         self.load_history(history);
     }
 
@@ -402,9 +414,24 @@ impl App {
         self.scroll = self.scroll.saturating_sub(lines);
     }
 
+    fn follow(&mut self) {
+        self.scroll = 0;
+        self.anchor = None;
+    }
+
+    fn removed_entry(&mut self, index: usize) {
+        if let Some(anchor) = &mut self.anchor {
+            if index < anchor.entry {
+                anchor.entry -= 1;
+            } else if index == anchor.entry {
+                anchor.row = 0;
+            }
+        }
+    }
+
     pub fn begin_turn(&mut self, prompt: String) {
         self.active = true;
-        self.scroll = 0;
+        self.follow();
         self.completion_index = 0;
         self.spinner_frame = 0;
         self.turn_started = Some(Instant::now());
@@ -419,7 +446,7 @@ impl App {
 
     pub fn begin_background_task(&mut self, label: impl Into<String>) {
         self.active = true;
-        self.scroll = 0;
+        self.follow();
         self.completion_index = 0;
         self.spinner_frame = 0;
         self.turn_started = Some(Instant::now());
@@ -438,7 +465,7 @@ impl App {
         prompt.session_pattern = display_inline_text(&prompt.session_pattern);
         prompt.detail = prompt.detail.map(display_text);
         self.approval = Some(prompt);
-        self.scroll = 0;
+        self.follow();
     }
 
     pub fn key(&mut self, key: KeyEvent) -> Action {
@@ -503,7 +530,7 @@ impl App {
                 Action::None
             }
             KeyCode::End if self.active || (self.scroll > 0 && self.input_text().is_empty()) => {
-                self.scroll = 0;
+                self.follow();
                 Action::None
             }
             _ if self.active => Action::None,
@@ -749,7 +776,7 @@ impl App {
     pub fn clear(&mut self) {
         self.entries.clear();
         self.bytes = 0;
-        self.scroll = 0;
+        self.follow();
         self.push(EntryKind::Status, "Conversation cleared".to_owned());
     }
 
@@ -997,6 +1024,7 @@ impl App {
                 excess -= entry.text.len();
                 self.bytes -= entry.text.len();
                 self.entries.remove(index);
+                self.removed_entry(index);
                 count -= 1;
             } else {
                 let mut cut = excess;
@@ -1016,6 +1044,7 @@ impl App {
         while self.entries.len() > MAX_ENTRIES || self.bytes > MAX_TRANSCRIPT_BYTES {
             if let Some(entry) = self.entries.pop_front() {
                 self.bytes -= entry.text.len();
+                self.removed_entry(0);
             }
         }
     }

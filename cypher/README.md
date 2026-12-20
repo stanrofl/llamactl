@@ -28,6 +28,8 @@ Requires stable Rust (`edition = "2021"`), `bash` (Unix) or PowerShell 7 `pwsh` 
 
 In the TUI, drag to copy transcript text, click `[Copy]` on a code block, or press `F2` to use native terminal selection. `/copy` copies the full last reply and `/copy code` copies its last fenced code block.
 
+Scroll up to read earlier output without following incoming text. The footer shows new lines; `End` returns to live output.
+
 ## Documentation
 
 - [Building & Compiling](./docs/build.md) — Requirements, Cargo builds, test/lint checks, and cross-compilation aliases

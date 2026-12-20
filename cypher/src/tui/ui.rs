@@ -5,7 +5,7 @@ use ratatui::text::{Line, Span, Text};
 use ratatui::widgets::{Block, Borders, Clear, Paragraph, Wrap};
 use ratatui::Frame;
 
-use super::app::{App, CompletionItem, Entry, EntryKind, ToolState};
+use super::app::{App, CompletionItem, Entry, EntryKind, ScrollAnchor, ToolState};
 use super::selection::COPY_BUTTON;
 use crate::agent::runtime::{ApprovalKind, ApprovalPrompt};
 use crate::config::AgentMode;
@@ -69,12 +69,32 @@ pub fn draw(frame: &mut Frame<'_>, app: &mut App) {
     let last_idx = app.entries.len().saturating_sub(1);
     let mut prev_kind = None;
     let mut total = 0usize;
+    let mut anchored_top = None;
     for (idx, entry) in app.entries.iter_mut().enumerate() {
         let kind = entry.kind;
-        total += wrapped_height(entry, width, opts, prev_kind, idx == last_idx);
+        let rows = wrapped_height(entry, width, opts, prev_kind, idx == last_idx);
+        if let Some(anchor) = app.anchor.filter(|anchor| anchor.entry == idx) {
+            anchored_top = Some(total + anchor.row.min(rows.saturating_sub(1)));
+        }
+        total += rows;
         prev_kind = Some(kind);
     }
-    app.scroll = app.scroll.min(total.saturating_sub(height));
+    let max_scroll = total.saturating_sub(height);
+    let mut new_lines = 0;
+    if app.scroll > 0 {
+        if let (Some(anchor), Some(top)) = (app.anchor, anchored_top) {
+            // Apply wheel/key movement relative to the last visible row, not the growing tail.
+            let moved = top.saturating_add(anchor.scroll).saturating_sub(app.scroll);
+            app.scroll = max_scroll.saturating_sub(moved);
+            new_lines = anchor.new_lines;
+            if anchor.width == width {
+                let previously_seen = anchor.height + anchor.scroll - anchor.new_lines;
+                new_lines = (total - top).saturating_sub(previously_seen);
+            }
+            new_lines = new_lines.min(app.scroll);
+        }
+        app.scroll = app.scroll.min(max_scroll);
+    }
     // Only entries overlapping the visible rows are laid out again.
     let bottom = total - app.scroll;
     let top = bottom.saturating_sub(height);
@@ -83,11 +103,22 @@ pub fn draw(frame: &mut Frame<'_>, app: &mut App) {
     let mut skip = 0;
     let mut position = 0;
     let mut prev_kind = None;
+    app.anchor = None;
     for (idx, entry) in app.entries.iter().enumerate() {
         let rows = entry.height.map_or(0, |(_, _, rows)| rows);
         if position + rows > top {
             if lines.is_empty() {
                 skip = top - position;
+                if total >= height {
+                    app.anchor = Some(ScrollAnchor {
+                        entry: idx,
+                        row: skip,
+                        scroll: app.scroll,
+                        width,
+                        height,
+                        new_lines,
+                    });
+                }
             }
             let mut entry_blocks = Vec::new();
             let rendered = entry_lines(
@@ -165,9 +196,14 @@ pub fn draw(frame: &mut Frame<'_>, app: &mut App) {
     } else if let Some((notice, _)) = &app.notice {
         (format!(" {notice}"), ACCENT)
     } else if app.scroll > 0 {
+        let indicator = match new_lines {
+            0 => String::new(),
+            1 => "↓ 1 new line   ".to_owned(),
+            n => format!("↓ {n} new lines   "),
+        };
         (
             format!(
-                " ↑ Scrolled up ({} lines, auto-follow paused)   End/PgDn Follow   Ctrl-C {} ",
+                " {indicator}↑ Scrolled up {} lines   End Follow   Ctrl-C {} ",
                 app.scroll,
                 if app.active { "Cancel" } else { "Quit" }
             ),
@@ -1496,6 +1532,68 @@ mod tests {
                 && content.contains("third")
         );
         assert!(!content.contains("line 98 "));
+    }
+
+    #[test]
+    fn scrollback_stays_on_the_same_row_while_a_reply_grows() {
+        let mut app = App::new("local".into(), "bash".into());
+        app.begin_turn("stream".into());
+        for index in 0..50 {
+            app.push(EntryKind::Status, format!("line {index}"));
+        }
+        let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
+        terminal.draw(|frame| draw(frame, &mut app)).unwrap();
+        app.scroll_up(10);
+        terminal.draw(|frame| draw(frame, &mut app)).unwrap();
+        let before = screen(&terminal);
+        assert!(before.contains("line 22 "));
+        for index in 50..55 {
+            app.apply(AgentEvent::Status(format!("line {index}")));
+        }
+        terminal.draw(|frame| draw(frame, &mut app)).unwrap();
+        let after = screen(&terminal);
+        assert!(after.contains("line 22 ") && after.contains("↓ 5 new lines"));
+        assert_eq!(app.scroll, 15);
+
+        app.key(KeyEvent::new(KeyCode::End, KeyModifiers::NONE));
+        app.apply(AgentEvent::AssistantDelta(
+            (0..30).map(|i| format!("row {i}\n")).collect(),
+        ));
+        terminal.draw(|frame| draw(frame, &mut app)).unwrap();
+        assert!(!screen(&terminal).contains("new lines"));
+        app.scroll_up(5);
+        terminal.draw(|frame| draw(frame, &mut app)).unwrap();
+        assert!(screen(&terminal).contains("row 7 "));
+        app.apply(AgentEvent::AssistantDelta("x".repeat(100)));
+        terminal.draw(|frame| draw(frame, &mut app)).unwrap();
+        let content = screen(&terminal);
+        assert!(content.contains("row 7 ") && content.contains("↓ 2 new lines"));
+        app.scroll_down(6);
+        terminal.draw(|frame| draw(frame, &mut app)).unwrap();
+        assert!(screen(&terminal).contains("↓ 1 new line "));
+        app.scroll_down(3);
+        app.apply(AgentEvent::AssistantDelta("\nlatest".into()));
+        terminal.draw(|frame| draw(frame, &mut app)).unwrap();
+        assert!(screen(&terminal).contains("latest"));
+        assert_eq!(app.scroll, 0);
+    }
+
+    #[test]
+    fn scrollback_survives_transcript_eviction_and_reflow() {
+        let mut app = App::new("local".into(), "bash".into());
+        for n in 0..512 {
+            app.push(EntryKind::Status, format!("old {n}"));
+        }
+        let mut terminal = Terminal::new(TestBackend::new(50, 12)).unwrap();
+        app.scroll_up(6);
+        terminal.draw(|frame| draw(frame, &mut app)).unwrap();
+        app.push(EntryKind::Status, "a new line".into());
+        terminal.draw(|frame| draw(frame, &mut app)).unwrap();
+        let content = screen(&terminal);
+        assert!(content.contains("old 500 ") && content.contains("↓ 1 new line "));
+        terminal.backend_mut().resize(30, 14);
+        terminal.draw(|frame| draw(frame, &mut app)).unwrap();
+        assert!(screen(&terminal).contains("old 500 "));
     }
 
     #[test]

@@ -175,9 +175,11 @@ pub struct App {
     pub approval: Option<ApprovalPrompt>,
     pub(super) approval_view: ApprovalView,
     pub scroll: usize,
+    pub(super) transcript_height: usize,
     pub(super) anchor: Option<ScrollAnchor>,
     pub workspace_files: Vec<String>,
     pub completion_index: usize,
+    completions_dismissed: bool,
     pub spinner_frame: usize,
     pub last_tok_per_sec: Option<f64>,
     pub last_ttft_ms: Option<u64>,
@@ -218,9 +220,11 @@ impl App {
             approval: None,
             approval_view: ApprovalView::default(),
             scroll: 0,
+            transcript_height: 1,
             anchor: None,
             workspace_files: Vec::new(),
             completion_index: 0,
+            completions_dismissed: false,
             spinner_frame: 0,
             last_tok_per_sec: None,
             last_ttft_ms: None,
@@ -297,14 +301,20 @@ impl App {
     pub fn set_textarea_text(&mut self, text: &str) {
         self.textarea = new_textarea();
         self.textarea.insert_str(text);
+        self.reset_completions();
     }
 
     pub fn refresh_workspace_files(&mut self, root: &Path) {
         self.workspace_files = crate::tools::search::collect_workspace_files(root, 2000);
     }
 
+    fn reset_completions(&mut self) {
+        self.completion_index = 0;
+        self.completions_dismissed = false;
+    }
+
     pub fn completions(&self) -> Vec<CompletionItem> {
-        if self.active || self.approval.is_some() {
+        if self.completions_dismissed || self.approval.is_some() {
             return Vec::new();
         }
         let text = self.input_text();
@@ -312,7 +322,6 @@ impl App {
             return SLASH_COMMANDS
                 .iter()
                 .filter(|(cmd, _)| cmd.starts_with(&text))
-                .take(6)
                 .map(|(cmd, desc)| CompletionItem {
                     replace_prefix: text.clone(),
                     insertion: (*cmd).to_owned(),
@@ -322,17 +331,11 @@ impl App {
         }
         if self.mode == AgentMode::Agent {
             if let Some(token) = at_token_at_cursor(&self.textarea) {
-                let query = &token[1..];
+                let query = token[1..].to_ascii_lowercase();
                 return self
                     .workspace_files
                     .iter()
-                    .filter(|path| {
-                        query.is_empty()
-                            || path
-                                .to_ascii_lowercase()
-                                .contains(&query.to_ascii_lowercase())
-                    })
-                    .take(6)
+                    .filter(|path| query.is_empty() || path.to_ascii_lowercase().contains(&query))
                     .map(|path| CompletionItem {
                         replace_prefix: token.clone(),
                         insertion: format!("@{path}"),
@@ -507,6 +510,9 @@ impl App {
         {
             return if self.active {
                 Action::Cancel
+            } else if !self.textarea.is_empty() {
+                self.clear_input();
+                Action::None
             } else {
                 Action::Quit
             };
@@ -540,26 +546,38 @@ impl App {
             self.toggle_tools_collapsed();
             return Action::None;
         }
-        let completion_count = if !self.active && self.approval.is_none() {
+        let completion_count = if matches!(key.code, KeyCode::Up | KeyCode::Down | KeyCode::Esc) {
             self.completions().len()
         } else {
             0
         };
         match key.code {
-            KeyCode::Esc if !self.active => Action::Quit,
+            KeyCode::Esc if completion_count > 0 => {
+                self.completions_dismissed = true;
+                Action::None
+            }
+            KeyCode::Esc if !self.textarea.is_empty() => {
+                self.clear_input();
+                Action::None
+            }
+            KeyCode::Esc if self.active => Action::None,
+            KeyCode::Esc => Action::Quit,
             KeyCode::PageUp => {
-                self.scroll_up(10);
+                self.scroll_up(self.transcript_height);
                 Action::None
             }
             KeyCode::PageDown => {
-                self.scroll_down(10);
+                self.scroll_down(self.transcript_height);
                 Action::None
             }
-            KeyCode::End if self.active || (self.scroll > 0 && self.input_text().is_empty()) => {
+            KeyCode::End if self.scroll > 0 => {
                 self.follow();
                 Action::None
             }
-            _ if self.active => Action::None,
+            KeyCode::Tab if self.completions_dismissed => {
+                self.reset_completions();
+                Action::None
+            }
             KeyCode::Tab => {
                 self.apply_selected_completion();
                 Action::None
@@ -579,7 +597,6 @@ impl App {
                 Action::None
             }
             KeyCode::Up if self.textarea.cursor().0 == 0 => {
-                self.completion_index = 0;
                 self.history_prev();
                 Action::None
             }
@@ -587,7 +604,6 @@ impl App {
                 if self.history_cursor.is_some()
                     && self.textarea.cursor().0 + 1 >= self.textarea.lines().len() =>
             {
-                self.completion_index = 0;
                 self.history_next();
                 Action::None
             }
@@ -616,6 +632,9 @@ impl App {
                     Action::None
                 } else if self.input_text().trim().is_empty() {
                     Action::None
+                } else if self.active {
+                    self.notify("Draft kept · Press Enter after this turn to send".into());
+                    Action::None
                 } else {
                     self.completion_index = 0;
                     Action::Submit
@@ -628,14 +647,12 @@ impl App {
             {
                 if self.input_text().len() + character.len_utf8() <= MAX_INPUT_BYTES {
                     self.textarea.insert_char(character);
-                    self.completion_index = 0;
+                    self.reset_completions();
                 }
                 Action::None
             }
             KeyCode::Char('u' | 'U') if key.modifiers.contains(KeyModifiers::CONTROL) => {
-                self.textarea = new_textarea();
-                self.history_cursor = None;
-                self.completion_index = 0;
+                self.clear_input();
                 Action::None
             }
             KeyCode::Char(character)
@@ -644,13 +661,13 @@ impl App {
             {
                 if self.input_text().len() + character.len_utf8() <= MAX_INPUT_BYTES {
                     self.textarea.insert_char(character);
-                    self.completion_index = 0;
+                    self.reset_completions();
                 }
                 Action::None
             }
             _ => {
                 self.textarea.input(key);
-                self.completion_index = 0;
+                self.reset_completions();
                 Action::None
             }
         }
@@ -665,7 +682,7 @@ impl App {
     fn insert_newline(&mut self) {
         if self.input_text().len() < MAX_INPUT_BYTES {
             self.textarea.insert_newline();
-            self.completion_index = 0;
+            self.reset_completions();
         }
     }
 
@@ -712,6 +729,7 @@ impl App {
                 ""
             };
             self.set_textarea_text(&format!("{}{suffix}", item.insertion));
+            self.completions_dismissed = true;
             return;
         }
         // Replace the `@...` token immediately before the cursor.
@@ -777,18 +795,22 @@ impl App {
                 self.input_history.remove(0);
             }
         }
-        self.history_cursor = None;
-        self.history_draft.clear();
-        self.completion_index = 0;
-        self.textarea = new_textarea();
+        self.clear_input();
         text
     }
 
+    fn clear_input(&mut self) {
+        self.history_cursor = None;
+        self.history_draft.clear();
+        self.reset_completions();
+        self.textarea = new_textarea();
+    }
+
     pub fn paste(&mut self, text: &str) {
-        if self.active {
+        if self.approval.is_some() {
             return;
         }
-        self.completion_index = 0;
+        self.reset_completions();
         let current_len = self.input_text().len();
         let mut accepted = String::new();
         for character in text.replace("\r\n", "\n").chars() {
@@ -1430,7 +1452,7 @@ mod tests {
     }
 
     #[test]
-    fn edits_utf8_input_and_submits_only_when_idle() {
+    fn edits_utf8_input_and_keeps_drafts_until_submitted_while_idle() {
         let mut app = App::new("local".into(), "pwsh".into());
         app.key(key(KeyCode::Char('a')));
         app.key(key(KeyCode::Char('é')));
@@ -1443,13 +1465,47 @@ mod tests {
         assert_eq!(app.take_input(), "ab");
         app.begin_turn("ab".into());
         assert_eq!(app.key(key(KeyCode::Char('x'))), Action::None);
-        assert!(app.input_text().is_empty());
+        app.paste("y\nz");
+        assert_eq!(app.key(key(KeyCode::Enter)), Action::None);
+        assert_eq!(app.input_text(), "xy\nz");
+        app.request_approval(approval_prompt());
+        app.paste("ignored");
+        assert_eq!(
+            app.key(key(KeyCode::Esc)),
+            Action::Answer(ApprovalDecision::Deny)
+        );
         assert_eq!(
             app.key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL)),
             Action::Cancel
         );
         app.apply(AgentEvent::Cancelled);
+        assert_eq!(app.key(key(KeyCode::Enter)), Action::Submit);
+        assert_eq!(app.take_input(), "xy\nz");
+        app.begin_turn("xy\nz".into());
+        app.paste("/mo");
+        app.key(key(KeyCode::Tab));
+        app.apply(AgentEvent::Completed);
+        assert_eq!(app.input_text(), "/mode ");
+    }
+
+    #[test]
+    fn escape_dismisses_then_clears_and_idle_ctrl_c_clears_before_quitting() {
+        let mut app = App::new("local".into(), "bash".into());
+        app.paste("/m");
+        assert_eq!(app.key(key(KeyCode::Esc)), Action::None);
+        assert!(app.completions().is_empty());
+        assert_eq!(app.input_text(), "/m");
+        app.key(key(KeyCode::Char('o')));
+        assert!(!app.completions().is_empty());
+        app.key(key(KeyCode::Esc));
+        assert_eq!(app.key(key(KeyCode::Esc)), Action::None);
+        assert!(app.input_text().is_empty());
         assert_eq!(app.key(key(KeyCode::Esc)), Action::Quit);
+        let ctrl_c = KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL);
+        app.paste("unfinished");
+        assert_eq!(app.key(ctrl_c), Action::None);
+        assert!(app.input_text().is_empty());
+        assert_eq!(app.key(ctrl_c), Action::Quit);
     }
 
     #[test]
@@ -1482,16 +1538,17 @@ mod tests {
         );
         app.apply(AgentEvent::Cancelled);
         assert!(app.approval.is_none());
-        assert!(app.input_text().is_empty());
+        assert_eq!(app.input_text(), "y");
     }
 
     #[test]
     fn scrolls_independently_of_input_and_respects_empty_prompt() {
         let mut app = App::new("local".into(), "bash".into());
+        app.transcript_height = 17;
         app.key(key(KeyCode::Char(' ')));
         assert_eq!(app.key(key(KeyCode::Enter)), Action::None);
         app.key(key(KeyCode::PageUp));
-        assert_eq!(app.scroll, 10);
+        assert_eq!(app.scroll, 17);
         app.key(key(KeyCode::PageDown));
         assert_eq!(app.scroll, 0);
     }

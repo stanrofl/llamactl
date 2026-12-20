@@ -481,7 +481,7 @@ async fn submit(
                 for (name, desc) in SLASH_COMMANDS {
                     text.push_str(&format!("  {name:<11} {desc}\n"));
                 }
-                text.push_str("Shortcuts:\n  Ctrl+T      Toggle thinking blocks\n  Ctrl+O      Toggle tool stdout/stderr\n  Tab         Complete /command or @file\n  Up/Down     Input history");
+                text.push_str("Shortcuts:\n  Ctrl+T      Toggle thinking blocks\n  Ctrl+O      Toggle tool stdout/stderr\n  Tab         Complete /command or @file\n  Up/Down     Browse matches or input history\n  Esc         Dismiss completions, clear input, then quit if idle\n  Ctrl+C      Cancel turn, clear idle input, or quit if empty\n  PgUp/PgDn   Scroll one transcript page\n  Draft during a turn; press Enter when idle to send.");
                 app.push(EntryKind::Status, text);
                 return SubmitOutcome::None;
             }
@@ -1626,7 +1626,13 @@ mod tests {
 
     #[tokio::test]
     async fn keys_right_behind_enter_are_pasted_instead_of_submitted() {
-        let (agent, session) = idle_agent();
+        let (started, mut notified) = mpsc::unbounded_channel();
+        let provider = TwoTurns {
+            calls: AtomicUsize::new(0),
+            started,
+        };
+        let agent = Arc::new(Agent::new(Arc::new(provider), "local", 4));
+        let session = Arc::new(Mutex::new(Session::new("", ToolRegistry::default())));
         let (sender, driver) = spawn_driver(agent, session.clone(), no_approvals());
         submit(&sender, "line1");
         for character in "line2".chars() {
@@ -1634,6 +1640,10 @@ mod tests {
         }
         sender.send(Ok(Event::Paste("\r\nthird".into()))).unwrap();
         tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(session.lock().await.history.is_empty());
+        send_key(&sender, KeyCode::Enter);
+        assert_eq!(notified.recv().await, Some(1));
+        drop(session.lock().await);
         send_key(&sender, KeyCode::Esc);
 
         let app = tokio::time::timeout(Duration::from_secs(3), driver)
@@ -1641,12 +1651,7 @@ mod tests {
             .unwrap()
             .unwrap()
             .unwrap();
-        assert_eq!(app.input_text(), "line1\nline2\nthird");
-        assert!(!app
-            .entries
-            .iter()
-            .any(|entry| entry.kind == EntryKind::User));
-        assert!(session.lock().await.history.is_empty());
+        assert_eq!(app.entries[0].text, "line1\nline2\nthird");
     }
 
     #[tokio::test]
@@ -1805,6 +1810,10 @@ mod tests {
                 CompletionDelta::AssistantText("draft 2".into()),
                 CompletionDelta::Finished(FinishReason::Stop),
             ]),
+            crate::test_support::response(vec![
+                CompletionDelta::AssistantText("draft 3".into()),
+                CompletionDelta::Finished(FinishReason::Stop),
+            ]),
         ]));
         let agent = Arc::new(Agent::new(provider.clone(), "local", 4));
         let session = Arc::new(Mutex::new(Session::new("initial", ToolRegistry::default())));
@@ -1826,6 +1835,9 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(80)).await;
         submit(&sender, "/edit");
         tokio::time::sleep(Duration::from_millis(80)).await;
+        assert_eq!(session.lock().await.history.len(), 1);
+        submit(&sender, " again");
+        tokio::time::sleep(Duration::from_millis(120)).await;
         send_key(&sender, KeyCode::Esc);
 
         let app = tokio::time::timeout(Duration::from_secs(3), driver)
@@ -1834,13 +1846,15 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(app.mode, AgentMode::Chat);
-        assert_eq!(app.input_text(), "write intro");
-        assert!(session.lock().await.history.len() == 1);
         let exported = fs::read_to_string(temp.0.join("out.md")).unwrap();
         assert!(exported.contains("draft 2"));
 
         let requests = provider.requests.lock().unwrap();
-        assert_eq!(requests.len(), 2);
+        assert_eq!(requests.len(), 3);
+        assert!(matches!(
+            &requests[2].messages[1],
+            Message::User { content } if content.ends_with("write intro again")
+        ));
         assert!(matches!(
             &requests[0].messages[1],
             Message::User { content } if content.contains("reference text") && content.contains("write intro")

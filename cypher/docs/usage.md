@@ -6,19 +6,21 @@
 
 | Key | Action |
 | --- | --- |
-| `Enter` | Submit prompt or slash command |
+| `Enter` | Submit a prompt or slash command when idle |
 | `Shift+Enter` / `Alt+Enter` / `Ctrl+Enter` / `Ctrl+J` / `\`+`Enter` | Insert newline in prompt (`Ctrl+J` and `\`+`Enter` work in terminals without `Shift+Enter` disambiguation) |
 | `Tab` | Accept selected `/command` or `@file` completion |
-| `Up` / `Down` | Select completion item (when popup open) or navigate input history |
+| `Up` / `Down` | Scroll through all matching completions (when popup open) or navigate input history |
 | `Ctrl+T` | Toggle collapsed thinking blocks |
 | `Ctrl+O` | Toggle compact/expanded tool output and results |
 | `Ctrl+U` | Clear the input box |
-| `PgUp` / `PgDn` / Mouse Wheel | Scroll transcript |
+| `PgUp` / `PgDn` / Mouse Wheel | Scroll by one visible transcript page / three lines with the wheel |
 | Left drag / `[Copy]` | Copy visible transcript text on release / copy a code block without its borders |
 | `F2` | Toggle between Cypher mouse controls and native terminal selection, even while generating |
 | `End` | Jump back to bottom and resume auto-follow |
-| `Ctrl+C` | Cancel active turn, or quit when idle |
-| `Esc` | Quit when idle (or deny when an approval modal is open) |
+| `Ctrl+C` | Cancel the active turn, keeping the draft. When idle, clear input first; quit if empty |
+| `Esc` | Deny a pending approval, dismiss completions, or clear the draft, in that order. Quit only when idle with empty input |
+
+You can type, paste, edit, and complete a draft while Cypher works. `Enter` during a turn keeps the draft without queuing it. Press `Enter` when idle to send. After dismissing completions, edit the prompt or press `Tab` to reopen them.
 
 Drag across the transcript to copy what you see. The view stays still until you release the mouse. To use your terminal's own selection and copy shortcut instead, press `F2` (or run `/mouse` when idle). Use `PgUp` and `PgDn` while mouse capture is off; press `F2` again to restore wheel scrolling.
 

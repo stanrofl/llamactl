@@ -30,6 +30,8 @@ In the TUI, drag to copy transcript text, click `[Copy]` on a code block, or pre
 
 Scroll up to read earlier output without following incoming text. The footer shows new lines; `End` returns to live output.
 
+Draft the next prompt while Cypher works and press `Enter` once it's idle. `Esc` dismisses completions before clearing the prompt; `Ctrl+C` cancels an active turn without discarding your draft.
+
 In approval dialogs, use the arrow keys, mouse wheel, or `PgUp` / `PgDn` to review long commands and diffs before deciding.
 
 ## Documentation

@@ -66,6 +66,7 @@ pub fn draw(frame: &mut Frame<'_>, app: &mut App) {
     };
     let width = transcript_area.width;
     let height = usize::from(transcript_area.height);
+    app.transcript_height = height;
     let last_idx = app.entries.len().saturating_sub(1);
     let mut prev_kind = None;
     let mut total = 0usize;
@@ -180,7 +181,7 @@ pub fn draw(frame: &mut Frame<'_>, app: &mut App) {
         width: areas[2].width.saturating_sub(2),
         height: input_rows,
     };
-    if app.active {
+    if app.approval.is_some() {
         app.textarea.set_cursor_style(Style::default().fg(MUTED));
     } else {
         app.textarea
@@ -205,7 +206,13 @@ pub fn draw(frame: &mut Frame<'_>, app: &mut App) {
             format!(
                 " {indicator}↑ Scrolled up {} lines   End Follow   Ctrl-C {} ",
                 app.scroll,
-                if app.active { "Cancel" } else { "Quit" }
+                if app.active {
+                    "Cancel"
+                } else if app.textarea.is_empty() {
+                    "Quit"
+                } else {
+                    "Clear"
+                }
             ),
             ACCENT,
         )
@@ -337,9 +344,12 @@ fn draw_completions(
         return;
     }
     let selected = selected.min(items.len().saturating_sub(1));
-    let height = u16::try_from(items.len() + 2)
-        .unwrap_or(8)
-        .min(transcript_area.height);
+    let visible = items
+        .len()
+        .min(6)
+        .min(usize::from(transcript_area.height - 2));
+    let start = (selected + 1).saturating_sub(visible);
+    let height = visible as u16 + 2;
     let width = transcript_area.width.min(72);
     let popup = Rect {
         x: transcript_area.x + 1,
@@ -350,6 +360,8 @@ fn draw_completions(
     let lines: Vec<Line<'static>> = items
         .iter()
         .enumerate()
+        .skip(start)
+        .take(visible)
         .map(|(idx, item)| {
             let is_selected = idx == selected;
             let marker = if is_selected { "› " } else { "  " };
@@ -365,15 +377,14 @@ fn draw_completions(
         })
         .collect();
     frame.render_widget(Clear, popup);
-    frame.render_widget(
-        Paragraph::new(Text::from(lines)).block(
-            Block::default()
-                .borders(Borders::ALL)
-                .border_style(Style::default().fg(MUTED))
-                .title(" ↑↓ select · Tab complete "),
-        ),
-        popup,
-    );
+    let mut block = Block::default()
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(MUTED))
+        .title(" ↑↓ select · Tab complete ");
+    if items.len() > visible {
+        block = block.title_bottom(format!(" {}/{} ", selected + 1, items.len()));
+    }
+    frame.render_widget(Paragraph::new(Text::from(lines)).block(block), popup);
 }
 
 fn approval_rows(prompt: &ApprovalPrompt, width: u16) -> Vec<Line<'static>> {
@@ -1587,6 +1598,51 @@ mod tests {
                 && content.contains("third")
         );
         assert!(!content.contains("line 98 "));
+    }
+
+    #[test]
+    fn completion_window_scrolls_to_selected_commands_and_files() {
+        let mut app = App::new("local".into(), "bash".into());
+        let mut terminal = Terminal::new(TestBackend::new(55, 11)).unwrap();
+        app.paste("/");
+        app.key(KeyEvent::new(KeyCode::Up, KeyModifiers::NONE));
+        terminal.draw(|frame| draw(frame, &mut app)).unwrap();
+        assert!(screen(&terminal).contains("› /quit"));
+        app.key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE));
+        assert_eq!(app.take_input(), "/quit");
+
+        app.workspace_files = (0..10).map(|i| format!("file{i}.rs")).collect();
+        app.paste("@file");
+        for _ in 0..7 {
+            app.key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
+        }
+        terminal.draw(|frame| draw(frame, &mut app)).unwrap();
+        let popup = screen(&terminal);
+        assert!(popup.contains("› @file7.rs") && popup.contains("8/10"));
+        assert!(!popup.contains("file0.rs"));
+        app.key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE));
+        assert_eq!(app.input_text(), "@file7.rs ");
+    }
+
+    #[test]
+    fn pages_follow_the_transcript_height_after_resizing_and_drafting() {
+        let mut app = App::new("local".into(), "bash".into());
+        app.begin_turn("task".into());
+        for i in 0..50 {
+            app.push(EntryKind::Status, format!("row {i}"));
+        }
+        let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
+        terminal.draw(|frame| draw(frame, &mut app)).unwrap();
+        app.key(KeyEvent::new(KeyCode::PageUp, KeyModifiers::NONE));
+        terminal.draw(|frame| draw(frame, &mut app)).unwrap();
+        assert_eq!(app.scroll, 18);
+        app.paste("two\nlines");
+        terminal.backend_mut().resize(60, 13);
+        terminal.draw(|frame| draw(frame, &mut app)).unwrap();
+        let before = app.scroll;
+        app.key(KeyEvent::new(KeyCode::PageDown, KeyModifiers::NONE));
+        assert_eq!(app.scroll, before - 6);
+        assert_eq!(app.input_text(), "two\nlines");
     }
 
     #[test]

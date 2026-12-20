@@ -62,16 +62,21 @@ var modelConfigs = map[string]ModelConfig{
 		LazyMode:    "off",
 	},
 	"thinking": {
-		Model:       "huihui-ai/Huihui-Qwen3.8-27B-abliterated-GGUF:UD-Q8_K_XL",
+		Model:       "AtomicChat/Qwen4-35B-A3B-Uncensored-GGUF:Q8_0",
 		ContextSize: defaultContextSize,
 		Temperature: defaultTemperature,
-		TopK:        intPtr(0),
-		TopP:        floatPtr(1.0),
-		MinP:        floatPtr(0.06),
+		TopK:        intPtr(20),
+		TopP:        floatPtr(0.95),
+		MinP:        floatPtr(0.0),
 		SpecDecode:  "MTP",
-		LoadMode:    "mlock",
-		LazyMode:    "off",
-		Splash:      &SplashConfig{}, // use Splash defaults on Apple Silicon
+		LoadMode:    "mmap",
+		LazyMode:    "on",
+		Splash: &SplashConfig{
+			KVFormat:     "bf16",
+			CachedStates: "exact",
+			Activations:  "bf16",
+			DisableANE:   true,
+		},
 	},
 	"writing": {
 		Model:          "llmfan46/gemma-4-Ortenzya-The-Creative-Wordsmith-31B-it-uncensored-heretic-GGUF:Q4_K_M",

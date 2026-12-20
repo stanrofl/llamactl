@@ -95,7 +95,7 @@ func TestBuildArgsUsesConfiguredLoadMode(t *testing.T) {
 	for modelType, want := range map[string]string{
 		"voice":    "mlock",
 		"agentic":  "mlock",
-		"thinking": "mlock",
+		"thinking": "mmap",
 		"writing":  "mlock",
 	} {
 		args := buildArgsForConfig(modelConfigs[modelType], 4096, 0.7, 9000, "", false, false)
@@ -109,7 +109,7 @@ func TestBuildArgsUsesConfiguredLazyMode(t *testing.T) {
 	for modelType, want := range map[string]string{
 		"voice":    "off",
 		"agentic":  "off",
-		"thinking": "off",
+		"thinking": "on",
 		"writing":  "off",
 	} {
 		args := buildArgsForConfig(modelConfigs[modelType], 4096, 0.7, 9000, "", false, false)
@@ -402,18 +402,7 @@ func TestResolveEngineFallbacksAndOverrides(t *testing.T) {
 }
 
 func TestBuildSplashArgsForConfig(t *testing.T) {
-	config := ModelConfig{
-		Model: "org/splash-model",
-		TopK:  intPtr(20),
-		TopP:  floatPtr(0.95),
-		MinP:  floatPtr(0.0),
-		Splash: &SplashConfig{
-			KVFormat:     "bf16",
-			CachedStates: "exact",
-			Activations:  "bf16",
-			DisableANE:   true,
-		},
-	}
+	config := modelConfigs["thinking"]
 	args := buildSplashArgsForConfig(config, 262144, 1.0, 8888, "chat.jinja", true, false)
 
 	if len(args) == 0 || args[0] != "serve" {
@@ -436,7 +425,7 @@ func TestBuildSplashArgsForConfig(t *testing.T) {
 		}
 	}
 	if !hasArg(args, "--disable-ane") {
-		t.Errorf("expected --disable-ane in splash args: %v", args)
+		t.Errorf("expected --disable-ane in splash args for thinking: %v", args)
 	}
 	if !hasArg(args, "--language-only") {
 		t.Errorf("expected --language-only when multimodal is false: %v", args)
@@ -460,10 +449,10 @@ func TestBuildSplashArgsForConfig(t *testing.T) {
 		t.Errorf("did not expect --reasoning-effort when disableReasoning is false: %v", multimodalArgs)
 	}
 
-	thinkingArgs := buildSplashArgsForConfig(modelConfigs["thinking"], 262144, 1.0, 8888, "", false, false)
+	defaultSplashArgs := buildSplashArgsForConfig(ModelConfig{Model: "org/model", Splash: &SplashConfig{}}, 262144, 1.0, 8888, "", false, false)
 	for _, splashFlag := range []string{"--kv-format", "--cached-states", "--activations", "--disable-ane"} {
-		if hasArg(thinkingArgs, splashFlag) {
-			t.Errorf("did not expect %s when Splash overrides are unset: %v", splashFlag, thinkingArgs)
+		if hasArg(defaultSplashArgs, splashFlag) {
+			t.Errorf("did not expect %s when Splash overrides are unset: %v", splashFlag, defaultSplashArgs)
 		}
 	}
 

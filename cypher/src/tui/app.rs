@@ -3,8 +3,11 @@ use std::path::Path;
 use std::time::Instant;
 
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+use ratatui::text::Line;
 use tui_textarea::TextArea;
 
+use super::search::Search;
+use super::selection::Selection;
 use crate::agent::events::{describe_call, AgentEvent};
 use crate::agent::runtime::{ApprovalDecision, ApprovalPrompt};
 use crate::config::{AgentMode, SandboxMode};
@@ -42,7 +45,7 @@ pub const SLASH_COMMANDS: &[(&str, &str)] = &[
     ("/export", "Export conversation as Markdown: /export <path>"),
     ("/copy", "Copy last reply (or '/copy code') to clipboard"),
     ("/thinking", "Toggle collapsed thinking blocks (Ctrl+T)"),
-    ("/mouse", "Toggle terminal mouse capture for text selection"),
+    ("/mouse", "Toggle native terminal selection (F2)"),
     ("/sessions", "List recent saved sessions"),
     ("/resume", "Resume a saved session: /resume [id|latest]"),
     ("/compact", "Summarize older turns in memory"),
@@ -62,6 +65,7 @@ pub enum Action {
     Submit,
     /// Answers the pending approval request.
     Answer(ApprovalDecision),
+    ToggleMouse,
     Cancel,
     Quit,
 }
@@ -77,6 +81,7 @@ pub enum EntryKind {
     Stdout,
     Stderr,
     Status,
+    Warning,
     TurnFooter,
     Error,
 }
@@ -88,13 +93,28 @@ pub enum ToolState {
     Failed,
 }
 
+#[derive(Clone, Copy)]
+pub(super) struct ToolSection {
+    pub id: usize,
+    pub collapsed: bool,
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct EntryHeight {
+    pub width: u16,
+    pub prev_kind: Option<EntryKind>,
+    pub compact: bool,
+    pub live: bool,
+    pub rows: usize,
+}
+
 pub struct Entry {
     pub kind: EntryKind,
     pub text: String,
     pub tool_state: Option<ToolState>,
     pub duration_ms: Option<u64>,
-    /// Wrapped line count at `(width, prev_kind)`, cleared when `text` or layout state changes.
-    pub(super) height: Option<(u16, Option<EntryKind>, usize)>,
+    pub(super) section: Option<ToolSection>,
+    pub(super) height: Option<EntryHeight>,
 }
 
 impl Entry {
@@ -104,17 +124,15 @@ impl Entry {
             text,
             tool_state: None,
             duration_ms: None,
+            section: None,
             height: None,
         }
     }
 
     fn tool(text: String, state: ToolState) -> Self {
         Self {
-            kind: EntryKind::Tool,
-            text,
             tool_state: Some(state),
-            duration_ms: None,
-            height: None,
+            ..Self::new(EntryKind::Tool, text)
         }
     }
 
@@ -124,10 +142,34 @@ impl Entry {
     }
 }
 
-fn new_textarea() -> TextArea<'static> {
+pub(super) fn new_textarea() -> TextArea<'static> {
     let mut textarea = TextArea::default();
     textarea.set_cursor_line_style(ratatui::style::Style::default());
     textarea
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct ScrollAnchor {
+    pub entry: usize,
+    pub row: usize,
+    pub scroll: usize,
+    pub height: usize,
+    pub width: u16,
+    pub new_lines: usize,
+}
+
+#[derive(Default)]
+pub(super) struct ApprovalView {
+    pub rows: Vec<Line<'static>>,
+    pub width: u16,
+    pub offset: usize,
+    pub page: usize,
+}
+
+impl ApprovalView {
+    pub fn max_offset(&self) -> usize {
+        self.rows.len().saturating_sub(self.page)
+    }
 }
 
 pub struct App {
@@ -135,18 +177,30 @@ pub struct App {
     pub model: String,
     pub shell: String,
     pub sandbox_mode: SandboxMode,
+    pub persistence_failed: bool,
     pub context_window: usize,
     pub current_tokens: usize,
     pub thinking_collapsed: bool,
     pub tools_collapsed: bool,
+    pub(super) focused_tool: Option<usize>,
+    pub(super) reveal_tool: Option<usize>,
+    next_tool_id: usize,
     pub mouse_capture: bool,
+    pub(super) selection: Selection,
+    pub(super) search: Option<Search>,
+    pub(super) notice: Option<(String, Instant)>,
     pub entries: VecDeque<Entry>,
     pub textarea: TextArea<'static>,
+    pub(super) pending_attachments: Vec<(String, String)>,
     pub active: bool,
     pub approval: Option<ApprovalPrompt>,
+    pub(super) approval_view: ApprovalView,
     pub scroll: usize,
+    pub(super) transcript_height: usize,
+    pub(super) anchor: Option<ScrollAnchor>,
     pub workspace_files: Vec<String>,
     pub completion_index: usize,
+    completions_dismissed: bool,
     pub spinner_frame: usize,
     pub last_tok_per_sec: Option<f64>,
     pub last_ttft_ms: Option<u64>,
@@ -174,18 +228,30 @@ impl App {
             model,
             shell,
             sandbox_mode: SandboxMode::WorkspaceWrite,
+            persistence_failed: false,
             context_window: 0,
             current_tokens: 0,
             thinking_collapsed: true,
             tools_collapsed: true,
+            focused_tool: None,
+            reveal_tool: None,
+            next_tool_id: 0,
             mouse_capture: true,
+            selection: Selection::default(),
+            search: None,
+            notice: None,
             entries: VecDeque::new(),
             textarea: new_textarea(),
+            pending_attachments: Vec::new(),
             active: false,
             approval: None,
+            approval_view: ApprovalView::default(),
             scroll: 0,
+            transcript_height: 1,
+            anchor: None,
             workspace_files: Vec::new(),
             completion_index: 0,
+            completions_dismissed: false,
             spinner_frame: 0,
             last_tok_per_sec: None,
             last_ttft_ms: None,
@@ -223,17 +289,20 @@ impl App {
     }
 
     pub fn reload_from_history(&mut self, history: &[Message]) {
+        self.leave_tools();
+        self.search = None;
         self.entries.clear();
         self.bytes = 0;
-        self.scroll = 0;
+        self.follow();
         self.load_history(history);
     }
 
     pub fn load_history(&mut self, history: &[Message]) {
-        for message in history {
+        let mut messages = history.iter().peekable();
+        while let Some(message) = messages.next() {
             match message {
                 Message::System { .. } => {}
-                Message::User { content } => self.push(EntryKind::User, content.clone()),
+                Message::User(prompt) => self.push(EntryKind::User, prompt.content.clone()),
                 Message::Assistant {
                     content,
                     tool_calls,
@@ -243,33 +312,57 @@ impl App {
                         self.push(EntryKind::Assistant, text.to_owned());
                     }
                     for call in tool_calls {
-                        self.push_entry(Entry::tool(describe_call(call), ToolState::Succeeded));
+                        // A single assistant message can contain several sequential calls.
+                        let result = messages.next_if(|next| {
+                            matches!(next, Message::Tool { tool_call_id, .. } if tool_call_id == &call.id)
+                        });
+                        let failed = matches!(result, Some(Message::Tool { content, .. }) if content.starts_with("Error:"));
+                        let state = if failed {
+                            ToolState::Failed
+                        } else {
+                            ToolState::Succeeded
+                        };
+                        self.push_entry(Entry::tool(describe_call(call), state));
+                        if let Some(Message::Tool { content, .. }) = result {
+                            self.load_tool_result(content);
+                        }
                     }
                 }
-                Message::Tool { content, .. } => {
-                    let line = content.lines().next().unwrap_or_default().to_owned();
-                    let kind = if content.starts_with("Error:") {
-                        EntryKind::Error
-                    } else {
-                        EntryKind::ToolResult
-                    };
-                    self.push(kind, line);
-                }
+                Message::Tool { content, .. } => self.load_tool_result(content),
             }
         }
+    }
+
+    fn load_tool_result(&mut self, content: &str) {
+        let kind = if content.starts_with("Error:") {
+            EntryKind::Error
+        } else {
+            EntryKind::ToolResult
+        };
+        self.push(kind, content.to_owned());
     }
 
     pub fn set_textarea_text(&mut self, text: &str) {
         self.textarea = new_textarea();
         self.textarea.insert_str(text);
+        self.reset_completions();
     }
 
     pub fn refresh_workspace_files(&mut self, root: &Path) {
         self.workspace_files = crate::tools::search::collect_workspace_files(root, 2000);
     }
 
+    fn reset_completions(&mut self) {
+        self.completion_index = 0;
+        self.completions_dismissed = false;
+    }
+
     pub fn completions(&self) -> Vec<CompletionItem> {
-        if self.active || self.approval.is_some() {
+        if self.completions_dismissed
+            || self.approval.is_some()
+            || self.focused_tool.is_some()
+            || self.search.is_some()
+        {
             return Vec::new();
         }
         let text = self.input_text();
@@ -277,7 +370,6 @@ impl App {
             return SLASH_COMMANDS
                 .iter()
                 .filter(|(cmd, _)| cmd.starts_with(&text))
-                .take(6)
                 .map(|(cmd, desc)| CompletionItem {
                     replace_prefix: text.clone(),
                     insertion: (*cmd).to_owned(),
@@ -287,17 +379,11 @@ impl App {
         }
         if self.mode == AgentMode::Agent {
             if let Some(token) = at_token_at_cursor(&self.textarea) {
-                let query = &token[1..];
+                let query = token[1..].to_ascii_lowercase();
                 return self
                     .workspace_files
                     .iter()
-                    .filter(|path| {
-                        query.is_empty()
-                            || path
-                                .to_ascii_lowercase()
-                                .contains(&query.to_ascii_lowercase())
-                    })
-                    .take(6)
+                    .filter(|path| query.is_empty() || path.to_ascii_lowercase().contains(&query))
                     .map(|path| CompletionItem {
                         replace_prefix: token.clone(),
                         insertion: format!("@{path}"),
@@ -321,13 +407,57 @@ impl App {
     pub fn toggle_tools_collapsed(&mut self) {
         self.tools_collapsed = !self.tools_collapsed;
         for entry in &mut self.entries {
-            if matches!(
-                entry.kind,
-                EntryKind::Stdout | EntryKind::Stderr | EntryKind::ToolResult
-            ) {
-                entry.height = None;
+            if let Some(section) = &mut entry.section {
+                section.collapsed = self.tools_collapsed;
             }
         }
+        self.reveal_tool = self.focused_tool;
+    }
+
+    pub(super) fn toggle_tool(&mut self, id: usize) {
+        let Some(section) = self
+            .entries
+            .iter_mut()
+            .filter_map(|entry| entry.section.as_mut())
+            .find(|section| section.id == id)
+        else {
+            self.notify("Tool no longer in transcript".into());
+            return;
+        };
+        section.collapsed = !section.collapsed;
+        if self.focused_tool.is_some() {
+            self.focused_tool = Some(id);
+        }
+        self.reveal_tool = Some(id);
+    }
+
+    fn leave_tools(&mut self) {
+        self.focused_tool = None;
+        self.reveal_tool = None;
+    }
+
+    fn focus_tool(&mut self, next: bool) {
+        let mut ids = self
+            .entries
+            .iter()
+            .filter_map(|entry| entry.section.map(|s| s.id));
+        let target = match self.focused_tool {
+            None => self
+                .selection
+                .last_visible_tool()
+                .filter(|id| ids.clone().any(|current| current == *id))
+                .or_else(|| ids.next_back()),
+            Some(current) if next => ids.clone().find(|&id| id > current).or_else(|| ids.next()),
+            Some(current) => ids
+                .clone()
+                .rfind(|&id| id < current)
+                .or_else(|| ids.next_back()),
+        };
+        if target.is_none() {
+            self.notify("No tools in transcript".into());
+        }
+        self.focused_tool = target;
+        self.reveal_tool = target;
     }
 
     pub fn advance_spinner(&mut self) {
@@ -367,33 +497,8 @@ impl App {
         }
     }
 
-    pub fn last_assistant_text(&self) -> Option<&str> {
-        self.entries
-            .iter()
-            .rev()
-            .find(|entry| entry.kind == EntryKind::Assistant)
-            .map(|entry| entry.text.as_str())
-    }
-
-    pub fn last_assistant_code_block(&self) -> Option<String> {
-        let text = self.last_assistant_text()?;
-        let mut last_block = None;
-        let mut current: Option<String> = None;
-        for line in text.lines() {
-            if line.trim_start().starts_with("```") {
-                if let Some(buf) = current.take() {
-                    last_block = Some(buf);
-                } else {
-                    current = Some(String::new());
-                }
-            } else if let Some(buf) = current.as_mut() {
-                if !buf.is_empty() {
-                    buf.push('\n');
-                }
-                buf.push_str(line);
-            }
-        }
-        last_block
+    pub(super) fn notify(&mut self, text: String) {
+        self.notice = Some((text, Instant::now()));
     }
 
     pub fn live_tok_per_sec(&self) -> Option<f64> {
@@ -412,16 +517,45 @@ impl App {
     }
 
     pub fn scroll_up(&mut self, lines: usize) {
+        self.selection.cancel();
+        if self.approval.is_some() {
+            self.approval_view.offset = self.approval_view.offset.saturating_sub(lines);
+            return;
+        }
         self.scroll = self.scroll.saturating_add(lines);
     }
 
     pub fn scroll_down(&mut self, lines: usize) {
+        self.selection.cancel();
+        if self.approval.is_some() {
+            let view = &mut self.approval_view;
+            view.offset = view.offset.saturating_add(lines).min(view.max_offset());
+            return;
+        }
         self.scroll = self.scroll.saturating_sub(lines);
+    }
+
+    fn follow(&mut self) {
+        self.scroll = 0;
+        self.anchor = None;
+    }
+
+    fn removed_entry(&mut self, index: usize) {
+        if let Some(search) = &mut self.search {
+            search.invalidated = true;
+        }
+        if let Some(anchor) = &mut self.anchor {
+            if index < anchor.entry {
+                anchor.entry -= 1;
+            } else if index == anchor.entry {
+                anchor.row = 0;
+            }
+        }
     }
 
     pub fn begin_turn(&mut self, prompt: String) {
         self.active = true;
-        self.scroll = 0;
+        self.follow();
         self.completion_index = 0;
         self.spinner_frame = 0;
         self.turn_started = Some(Instant::now());
@@ -436,7 +570,7 @@ impl App {
 
     pub fn begin_background_task(&mut self, label: impl Into<String>) {
         self.active = true;
-        self.scroll = 0;
+        self.follow();
         self.completion_index = 0;
         self.spinner_frame = 0;
         self.turn_started = Some(Instant::now());
@@ -450,42 +584,68 @@ impl App {
 
     /// Shows the approval modal for `prompt`.
     pub fn request_approval(&mut self, mut prompt: ApprovalPrompt) {
+        self.selection.cancel();
         prompt.summary = display_inline_text(&prompt.summary);
         prompt.session_pattern = display_inline_text(&prompt.session_pattern);
         prompt.detail = prompt.detail.map(display_text);
         self.approval = Some(prompt);
-        self.scroll = 0;
+        self.approval_view = ApprovalView::default();
     }
 
     pub fn key(&mut self, key: KeyEvent) -> Action {
         if key.kind == KeyEventKind::Release {
             return Action::None;
         }
+        self.selection.cancel();
+        if key.code == KeyCode::F(2) {
+            return Action::ToggleMouse;
+        }
         if key.modifiers.contains(KeyModifiers::CONTROL)
             && matches!(key.code, KeyCode::Char('c' | 'C'))
         {
             return if self.active {
                 Action::Cancel
+            } else if self.search.take().is_some() {
+                Action::None
+            } else if !self.textarea.is_empty() {
+                self.clear_input();
+                Action::None
             } else {
                 Action::Quit
             };
         }
         if self.approval.is_some() {
-            return match key.code {
-                KeyCode::Char('y' | 'Y') => {
-                    self.approval = None;
-                    Action::Answer(ApprovalDecision::AllowOnce)
-                }
-                KeyCode::Char('a' | 'A') => {
-                    self.approval = None;
-                    Action::Answer(ApprovalDecision::AllowForSession)
-                }
+            match key.code {
+                KeyCode::Up => self.scroll_up(1),
+                KeyCode::Down => self.scroll_down(1),
+                KeyCode::PageUp => self.scroll_up(self.approval_view.page),
+                KeyCode::PageDown => self.scroll_down(self.approval_view.page),
+                KeyCode::Home => self.approval_view.offset = 0,
+                KeyCode::End => self.approval_view.offset = self.approval_view.max_offset(),
+                KeyCode::Char('y' | 'Y') => return self.answer(ApprovalDecision::AllowOnce),
+                KeyCode::Char('a' | 'A') => return self.answer(ApprovalDecision::AllowForSession),
                 KeyCode::Char('n' | 'N') | KeyCode::Esc => {
-                    self.approval = None;
-                    Action::Answer(ApprovalDecision::Deny)
+                    return self.answer(ApprovalDecision::Deny)
                 }
-                _ => Action::None,
-            };
+                _ => {}
+            }
+            return Action::None;
+        }
+        if key.modifiers == KeyModifiers::CONTROL && matches!(key.code, KeyCode::Char('f' | 'F')) {
+            if self.search.take().is_none() {
+                self.leave_tools();
+                self.search = Some(Search::new());
+            }
+            return Action::None;
+        }
+        if let Some(search) = &mut self.search {
+            match key.code {
+                KeyCode::Esc => self.search = None,
+                KeyCode::PageUp => self.scroll_up(self.transcript_height),
+                KeyCode::PageDown => self.scroll_down(self.transcript_height),
+                _ => search.key(key),
+            }
+            return Action::None;
         }
         if key.modifiers.contains(KeyModifiers::CONTROL)
             && matches!(key.code, KeyCode::Char('t' | 'T'))
@@ -499,26 +659,59 @@ impl App {
             self.toggle_tools_collapsed();
             return Action::None;
         }
-        let completion_count = if !self.active && self.approval.is_none() {
+        if key.code == KeyCode::F(3) {
+            if self.focused_tool.is_some() {
+                self.leave_tools();
+            } else {
+                self.focus_tool(false);
+            }
+            return Action::None;
+        }
+        if let Some(id) = self.focused_tool {
+            match key.code {
+                KeyCode::Esc => self.leave_tools(),
+                KeyCode::Up => self.focus_tool(false),
+                KeyCode::Down => self.focus_tool(true),
+                KeyCode::Enter | KeyCode::Char(' ') => self.toggle_tool(id),
+                KeyCode::PageUp => self.scroll_up(self.transcript_height),
+                KeyCode::PageDown => self.scroll_down(self.transcript_height),
+                KeyCode::End => self.follow(),
+                _ => {}
+            }
+            return Action::None;
+        }
+        let completion_count = if matches!(key.code, KeyCode::Up | KeyCode::Down | KeyCode::Esc) {
             self.completions().len()
         } else {
             0
         };
         match key.code {
-            KeyCode::Esc if !self.active => Action::Quit,
+            KeyCode::Esc if completion_count > 0 => {
+                self.completions_dismissed = true;
+                Action::None
+            }
+            KeyCode::Esc if !self.textarea.is_empty() => {
+                self.clear_input();
+                Action::None
+            }
+            KeyCode::Esc if self.active => Action::None,
+            KeyCode::Esc => Action::Quit,
             KeyCode::PageUp => {
-                self.scroll_up(10);
+                self.scroll_up(self.transcript_height);
                 Action::None
             }
             KeyCode::PageDown => {
-                self.scroll_down(10);
+                self.scroll_down(self.transcript_height);
                 Action::None
             }
-            KeyCode::End if self.active || (self.scroll > 0 && self.input_text().is_empty()) => {
-                self.scroll = 0;
+            KeyCode::End if self.scroll > 0 => {
+                self.follow();
                 Action::None
             }
-            _ if self.active => Action::None,
+            KeyCode::Tab if self.completions_dismissed => {
+                self.reset_completions();
+                Action::None
+            }
             KeyCode::Tab => {
                 self.apply_selected_completion();
                 Action::None
@@ -538,7 +731,6 @@ impl App {
                 Action::None
             }
             KeyCode::Up if self.textarea.cursor().0 == 0 => {
-                self.completion_index = 0;
                 self.history_prev();
                 Action::None
             }
@@ -546,7 +738,6 @@ impl App {
                 if self.history_cursor.is_some()
                     && self.textarea.cursor().0 + 1 >= self.textarea.lines().len() =>
             {
-                self.completion_index = 0;
                 self.history_next();
                 Action::None
             }
@@ -575,6 +766,9 @@ impl App {
                     Action::None
                 } else if self.input_text().trim().is_empty() {
                     Action::None
+                } else if self.active {
+                    self.notify("Draft kept · Press Enter after this turn to send".into());
+                    Action::None
                 } else {
                     self.completion_index = 0;
                     Action::Submit
@@ -587,14 +781,12 @@ impl App {
             {
                 if self.input_text().len() + character.len_utf8() <= MAX_INPUT_BYTES {
                     self.textarea.insert_char(character);
-                    self.completion_index = 0;
+                    self.reset_completions();
                 }
                 Action::None
             }
             KeyCode::Char('u' | 'U') if key.modifiers.contains(KeyModifiers::CONTROL) => {
-                self.textarea = new_textarea();
-                self.history_cursor = None;
-                self.completion_index = 0;
+                self.clear_input();
                 Action::None
             }
             KeyCode::Char(character)
@@ -603,22 +795,28 @@ impl App {
             {
                 if self.input_text().len() + character.len_utf8() <= MAX_INPUT_BYTES {
                     self.textarea.insert_char(character);
-                    self.completion_index = 0;
+                    self.reset_completions();
                 }
                 Action::None
             }
             _ => {
                 self.textarea.input(key);
-                self.completion_index = 0;
+                self.reset_completions();
                 Action::None
             }
         }
     }
 
+    fn answer(&mut self, decision: ApprovalDecision) -> Action {
+        self.approval = None;
+        self.approval_view = ApprovalView::default();
+        Action::Answer(decision)
+    }
+
     fn insert_newline(&mut self) {
         if self.input_text().len() < MAX_INPUT_BYTES {
             self.textarea.insert_newline();
-            self.completion_index = 0;
+            self.reset_completions();
         }
     }
 
@@ -665,6 +863,7 @@ impl App {
                 ""
             };
             self.set_textarea_text(&format!("{}{suffix}", item.insertion));
+            self.completions_dismissed = true;
             return;
         }
         // Replace the `@...` token immediately before the cursor.
@@ -730,18 +929,26 @@ impl App {
                 self.input_history.remove(0);
             }
         }
-        self.history_cursor = None;
-        self.history_draft.clear();
-        self.completion_index = 0;
-        self.textarea = new_textarea();
+        self.clear_input();
         text
     }
 
+    fn clear_input(&mut self) {
+        self.history_cursor = None;
+        self.history_draft.clear();
+        self.reset_completions();
+        self.textarea = new_textarea();
+    }
+
     pub fn paste(&mut self, text: &str) {
-        if self.active {
+        if self.approval.is_some() || self.focused_tool.is_some() {
             return;
         }
-        self.completion_index = 0;
+        if let Some(search) = &mut self.search {
+            search.paste(text);
+            return;
+        }
+        self.reset_completions();
         let current_len = self.input_text().len();
         let mut accepted = String::new();
         for character in text.replace("\r\n", "\n").chars() {
@@ -759,13 +966,23 @@ impl App {
     }
 
     pub fn clear(&mut self) {
+        self.leave_tools();
+        self.search = None;
+        self.pending_attachments.clear();
         self.entries.clear();
         self.bytes = 0;
-        self.scroll = 0;
+        self.follow();
         self.push(EntryKind::Status, "Conversation cleared".to_owned());
     }
 
     pub fn apply(&mut self, event: AgentEvent) {
+        if matches!(
+            event,
+            AgentEvent::Error(_) | AgentEvent::Cancelled | AgentEvent::Completed
+        ) {
+            self.approval = None;
+            self.approval_view = ApprovalView::default();
+        }
         match event {
             AgentEvent::AssistantDelta(text) => {
                 let text = display_text(text);
@@ -836,6 +1053,9 @@ impl App {
             AgentEvent::Status(text) => {
                 self.push(EntryKind::Status, text);
             }
+            AgentEvent::Warning(text) => {
+                self.push(EntryKind::Warning, text);
+            }
             AgentEvent::Error(error) => {
                 self.finish_telemetry();
                 self.active_tool_started = None;
@@ -844,7 +1064,6 @@ impl App {
                 self.settle_running_tool(ToolState::Failed, None);
                 self.invalidate_last_height();
                 self.active = false;
-                self.approval = None;
                 self.push(EntryKind::Error, error.to_string());
             }
             AgentEvent::Cancelled => {
@@ -855,7 +1074,6 @@ impl App {
                 self.settle_running_tool(ToolState::Failed, None);
                 self.invalidate_last_height();
                 self.active = false;
-                self.approval = None;
                 let message = if self.shell_active {
                     "Turn cancelled; shell resetting to workspace root"
                 } else {
@@ -873,7 +1091,6 @@ impl App {
                 self.settle_running_tool(ToolState::Succeeded, None);
                 self.invalidate_last_height();
                 self.active = false;
-                self.approval = None;
                 if background {
                     return;
                 }
@@ -933,6 +1150,14 @@ impl App {
     }
 
     fn push_entry(&mut self, mut entry: Entry) {
+        if entry.kind == EntryKind::Tool {
+            // Transcript indices shift during eviction and model call IDs can repeat across turns.
+            entry.section = Some(ToolSection {
+                id: self.next_tool_id,
+                collapsed: self.tools_collapsed,
+            });
+            self.next_tool_id += 1;
+        }
         entry.text = display_text(entry.text);
         self.bytes += entry.text.len();
         self.entries.push_back(entry);
@@ -1009,6 +1234,7 @@ impl App {
                 excess -= entry.text.len();
                 self.bytes -= entry.text.len();
                 self.entries.remove(index);
+                self.removed_entry(index);
                 count -= 1;
             } else {
                 let mut cut = excess;
@@ -1027,7 +1253,14 @@ impl App {
     fn trim(&mut self) {
         while self.entries.len() > MAX_ENTRIES || self.bytes > MAX_TRANSCRIPT_BYTES {
             if let Some(entry) = self.entries.pop_front() {
+                if entry
+                    .section
+                    .is_some_and(|s| self.focused_tool == Some(s.id))
+                {
+                    self.leave_tools();
+                }
                 self.bytes -= entry.text.len();
+                self.removed_entry(0);
             }
         }
     }
@@ -1377,7 +1610,7 @@ mod tests {
     }
 
     #[test]
-    fn edits_utf8_input_and_submits_only_when_idle() {
+    fn edits_utf8_input_and_keeps_drafts_until_submitted_while_idle() {
         let mut app = App::new("local".into(), "pwsh".into());
         app.key(key(KeyCode::Char('a')));
         app.key(key(KeyCode::Char('é')));
@@ -1390,13 +1623,47 @@ mod tests {
         assert_eq!(app.take_input(), "ab");
         app.begin_turn("ab".into());
         assert_eq!(app.key(key(KeyCode::Char('x'))), Action::None);
-        assert!(app.input_text().is_empty());
+        app.paste("y\nz");
+        assert_eq!(app.key(key(KeyCode::Enter)), Action::None);
+        assert_eq!(app.input_text(), "xy\nz");
+        app.request_approval(approval_prompt());
+        app.paste("ignored");
+        assert_eq!(
+            app.key(key(KeyCode::Esc)),
+            Action::Answer(ApprovalDecision::Deny)
+        );
         assert_eq!(
             app.key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL)),
             Action::Cancel
         );
         app.apply(AgentEvent::Cancelled);
+        assert_eq!(app.key(key(KeyCode::Enter)), Action::Submit);
+        assert_eq!(app.take_input(), "xy\nz");
+        app.begin_turn("xy\nz".into());
+        app.paste("/mo");
+        app.key(key(KeyCode::Tab));
+        app.apply(AgentEvent::Completed);
+        assert_eq!(app.input_text(), "/mode ");
+    }
+
+    #[test]
+    fn escape_dismisses_then_clears_and_idle_ctrl_c_clears_before_quitting() {
+        let mut app = App::new("local".into(), "bash".into());
+        app.paste("/m");
+        assert_eq!(app.key(key(KeyCode::Esc)), Action::None);
+        assert!(app.completions().is_empty());
+        assert_eq!(app.input_text(), "/m");
+        app.key(key(KeyCode::Char('o')));
+        assert!(!app.completions().is_empty());
+        app.key(key(KeyCode::Esc));
+        assert_eq!(app.key(key(KeyCode::Esc)), Action::None);
+        assert!(app.input_text().is_empty());
         assert_eq!(app.key(key(KeyCode::Esc)), Action::Quit);
+        let ctrl_c = KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL);
+        app.paste("unfinished");
+        assert_eq!(app.key(ctrl_c), Action::None);
+        assert!(app.input_text().is_empty());
+        assert_eq!(app.key(ctrl_c), Action::Quit);
     }
 
     #[test]
@@ -1429,16 +1696,17 @@ mod tests {
         );
         app.apply(AgentEvent::Cancelled);
         assert!(app.approval.is_none());
-        assert!(app.input_text().is_empty());
+        assert_eq!(app.input_text(), "y");
     }
 
     #[test]
     fn scrolls_independently_of_input_and_respects_empty_prompt() {
         let mut app = App::new("local".into(), "bash".into());
+        app.transcript_height = 17;
         app.key(key(KeyCode::Char(' ')));
         assert_eq!(app.key(key(KeyCode::Enter)), Action::None);
         app.key(key(KeyCode::PageUp));
-        assert_eq!(app.scroll, 10);
+        assert_eq!(app.scroll, 17);
         app.key(key(KeyCode::PageDown));
         assert_eq!(app.scroll, 0);
     }

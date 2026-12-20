@@ -2,14 +2,20 @@ use pulldown_cmark::{Event as MdEvent, HeadingLevel, Options, Parser, Tag, TagEn
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span, Text};
-use ratatui::widgets::{Block, Borders, Clear, Paragraph, Wrap};
+use ratatui::widgets::{
+    Block, Borders, Clear, Paragraph, Scrollbar, ScrollbarOrientation, ScrollbarState, Wrap,
+};
 use ratatui::Frame;
 
-use super::app::{App, CompletionItem, Entry, EntryKind, ToolState};
+use super::app::{
+    App, ApprovalView, CompletionItem, Entry, EntryKind, ScrollAnchor, ToolSection, ToolState,
+};
+use super::prompt::Prompt;
+use super::selection::{CopyRow, TranscriptAction, COPY_BUTTON};
 use crate::agent::runtime::{ApprovalKind, ApprovalPrompt};
 use crate::config::AgentMode;
 
-const ACCENT: Color = Color::Cyan;
+pub(super) const ACCENT: Color = Color::Cyan;
 const MUTED: Color = Color::DarkGray;
 const SPINNER: &[&str] = &["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
 
@@ -21,13 +27,68 @@ fn spinner_glyph(frame: usize) -> &'static str {
 struct RenderOptions {
     thinking_collapsed: bool,
     tools_collapsed: bool,
+    reveal_output: bool,
+    section: Option<ToolSection>,
+    focused_tool: Option<usize>,
+    mouse_capture: bool,
     active: bool,
     spinner_frame: usize,
+}
+
+impl RenderOptions {
+    fn visit(&mut self, entry: &Entry) {
+        match entry.kind {
+            EntryKind::Tool => self.section = entry.section,
+            EntryKind::Stdout
+            | EntryKind::Stderr
+            | EntryKind::ToolResult
+            | EntryKind::Diff
+            | EntryKind::Status
+            | EntryKind::Warning
+            | EntryKind::Error => {}
+            _ => self.section = None,
+        }
+    }
+
+    fn collapsed(self) -> bool {
+        !self.reveal_output && self.section.map_or(self.tools_collapsed, |s| s.collapsed)
+    }
+}
+
+fn update_search(app: &mut App, width: u16, mut opts: RenderOptions) {
+    let Some(search) = &mut app.search else {
+        return;
+    };
+    let changed = app
+        .entries
+        .iter()
+        .position(|entry| entry.height.is_none_or(|cached| cached.width != width))
+        .unwrap_or(app.entries.len());
+    let Some(from) = search.start_scan(changed) else {
+        return;
+    };
+    opts.reveal_output = true;
+    for (idx, entry) in app.entries.iter().enumerate().skip(from) {
+        if entry.kind == EntryKind::Thinking && opts.thinking_collapsed {
+            continue;
+        }
+        let prev = idx.checked_sub(1).map(|i| app.entries[i].kind);
+        let lines = entry_lines(
+            entry,
+            opts,
+            prev,
+            idx + 1 == app.entries.len(),
+            &mut Vec::new(),
+        );
+        search.scan(idx, &lines);
+    }
+    search.finish_scan();
 }
 
 pub fn draw(frame: &mut Frame<'_>, app: &mut App) {
     let area = frame.area();
     if area.width < 20 || area.height < 7 {
+        app.selection = Default::default();
         frame.render_widget(
             Paragraph::new("Cypher: enlarge terminal").style(Style::default().fg(ACCENT)),
             area,
@@ -35,7 +96,7 @@ pub fn draw(frame: &mut Frame<'_>, app: &mut App) {
         return;
     }
 
-    let max_input_rows = usize::from((area.height / 3).clamp(5, 14));
+    let max_input_rows = usize::from((area.height / 3).clamp(5, 14).min(area.height - 6));
     let input_rows =
         u16::try_from(app.textarea.lines().len().clamp(1, max_input_rows)).unwrap_or(5);
     let areas = Layout::vertical([
@@ -52,39 +113,164 @@ pub fn draw(frame: &mut Frame<'_>, app: &mut App) {
         areas[0],
     );
 
-    let transcript_area = areas[1];
+    // Keep wrapping and mouse coordinates stable as streaming output starts to overflow.
+    let transcript_area = Rect {
+        width: areas[1].width - 1,
+        ..areas[1]
+    };
 
-    let opts = RenderOptions {
+    let mut opts = RenderOptions {
         thinking_collapsed: app.thinking_collapsed,
         tools_collapsed: app.tools_collapsed,
+        reveal_output: false,
+        section: None,
+        focused_tool: app.focused_tool,
+        mouse_capture: app.mouse_capture,
         active: app.active,
         spinner_frame: app.spinner_frame,
     };
     let width = transcript_area.width;
     let height = usize::from(transcript_area.height);
+    update_search(app, width, opts);
+    let hit = app.search.as_ref().and_then(|search| search.selected());
+    let jump = app.search.as_ref().is_some_and(|search| search.jump)
+        || app
+            .anchor
+            .is_none_or(|a| a.width != width || a.height != height);
+    app.transcript_height = height;
     let last_idx = app.entries.len().saturating_sub(1);
     let mut prev_kind = None;
     let mut total = 0usize;
+    let mut anchored_top = None;
+    let reveal = app.reveal_tool.take();
+    let mut tool_row = None;
+    let mut match_row = None;
     for (idx, entry) in app.entries.iter_mut().enumerate() {
         let kind = entry.kind;
-        total += wrapped_height(entry, width, opts, prev_kind, idx == last_idx);
+        opts.visit(entry);
+        let target = hit.filter(|hit| hit.entry == idx);
+        opts.reveal_output = target.is_some();
+        if let Some(hit) = target.filter(|_| jump) {
+            let row = if kind == EntryKind::User {
+                Prompt::new(&entry.text, width, prev_kind.is_some()).hit_row(hit)
+            } else {
+                let lines = entry_lines(entry, opts, prev_kind, idx == last_idx, &mut Vec::new());
+                hit.row(&lines, width)
+            };
+            match_row = Some(total + row);
+        }
+        if entry.section.is_some_and(|s| Some(s.id) == reveal) {
+            tool_row = Some(total + usize::from(tool_separator(prev_kind)));
+        }
+        let rows = wrapped_height(entry, width, opts, prev_kind, idx == last_idx);
+        if let Some(anchor) = app.anchor.filter(|anchor| anchor.entry == idx) {
+            anchored_top = Some(total + anchor.row.min(rows.saturating_sub(1)));
+        }
+        total += rows;
         prev_kind = Some(kind);
     }
-    app.scroll = app.scroll.min(total.saturating_sub(height));
+    let max_scroll = total.saturating_sub(height);
+    let mut new_lines = 0;
+    if app.scroll > 0 {
+        if let (Some(anchor), Some(top)) = (app.anchor, anchored_top) {
+            // Apply wheel/key movement relative to the last visible row, not the growing tail.
+            let moved = top.saturating_add(anchor.scroll).saturating_sub(app.scroll);
+            app.scroll = max_scroll.saturating_sub(moved);
+            new_lines = anchor.new_lines;
+            if anchor.width == width && reveal.is_none() {
+                let previously_seen = anchor.height + anchor.scroll - anchor.new_lines;
+                new_lines = (total - top).saturating_sub(previously_seen);
+            }
+            new_lines = new_lines.min(app.scroll);
+        }
+        app.scroll = app.scroll.min(max_scroll);
+    }
+    if let Some(row) = tool_row {
+        let top = max_scroll - app.scroll;
+        if row < top || row >= top + height.saturating_sub(1) {
+            app.scroll = max_scroll.saturating_sub(row.saturating_sub(height / 4));
+            new_lines = new_lines.min(app.scroll);
+        }
+    }
+    if let Some(row) = match_row {
+        app.scroll = max_scroll.saturating_sub(row.saturating_sub(height / 2));
+        new_lines = new_lines.min(app.scroll);
+    }
     // Only entries overlapping the visible rows are laid out again.
     let bottom = total - app.scroll;
     let top = bottom.saturating_sub(height);
     let mut lines = Vec::new();
+    let mut actions = Vec::new();
+    let mut copy_rows = vec![CopyRow::Plain; height];
     let mut skip = 0;
     let mut position = 0;
     let mut prev_kind = None;
+    app.anchor = None;
+    opts.section = None;
     for (idx, entry) in app.entries.iter().enumerate() {
-        let rows = entry.height.map_or(0, |(_, _, rows)| rows);
+        opts.visit(entry);
+        let rows = entry.height.map_or(0, |height| height.rows);
         if position + rows > top {
             if lines.is_empty() {
                 skip = top - position;
+                if total >= height {
+                    app.anchor = Some(ScrollAnchor {
+                        entry: idx,
+                        row: skip,
+                        scroll: app.scroll,
+                        width,
+                        height,
+                        new_lines,
+                    });
+                }
             }
-            lines.extend(entry_lines(entry, opts, prev_kind, idx == last_idx, width));
+            let mut entry_blocks = Vec::new();
+            let target = hit.filter(|hit| hit.entry == idx);
+            opts.reveal_output = target.is_some();
+            let rendered = if entry.kind == EntryKind::User {
+                let prompt = Prompt::new(&entry.text, width, prev_kind.is_some());
+                // Prompt rows are already wrapped, so only materialize the visible slice.
+                if position < top {
+                    skip = 0;
+                }
+                (position.max(top)..(position + rows).min(bottom))
+                    .map(|row| {
+                        let (line, copy) = prompt.render_row(row - position, target);
+                        copy_rows[row - top] = copy;
+                        line
+                    })
+                    .collect()
+            } else {
+                let mut rendered =
+                    entry_lines(entry, opts, prev_kind, idx == last_idx, &mut entry_blocks);
+                if let Some(hit) = target {
+                    hit.highlight(&mut rendered);
+                }
+                rendered
+            };
+            if let Some(section) = opts.section {
+                let button = match entry.kind {
+                    EntryKind::Tool => Some(usize::from(tool_separator(prev_kind))),
+                    EntryKind::ToolResult
+                    | EntryKind::Stdout
+                    | EntryKind::Stderr
+                    | EntryKind::Diff
+                        if section.collapsed =>
+                    {
+                        Some(0)
+                    }
+                    _ => None,
+                };
+                if let Some(line) = button {
+                    actions.push((lines.len() + line, TranscriptAction::ToggleTool(section.id)));
+                }
+            }
+            actions.extend(
+                entry_blocks
+                    .into_iter()
+                    .map(|(line, code)| (lines.len() + line, TranscriptAction::Copy(code))),
+            );
+            lines.extend(rendered);
         }
         position += rows;
         prev_kind = Some(entry.kind);
@@ -93,12 +279,28 @@ pub fn draw(frame: &mut Frame<'_>, app: &mut App) {
         }
     }
     let skip = u16::try_from(skip).unwrap_or(u16::MAX);
-    let transcript = Paragraph::new(Text::from(lines))
-        .wrap(Wrap { trim: false })
-        .scroll((skip, 0));
-    frame.render_widget(transcript, transcript_area);
+    app.selection
+        .render(frame, transcript_area, lines, skip, actions, copy_rows);
+    if max_scroll > 0 {
+        let scrollbar = Scrollbar::new(ScrollbarOrientation::VerticalRight)
+            .begin_symbol(None)
+            .end_symbol(None)
+            .track_symbol(Some("│"))
+            .track_style(Style::new().fg(MUTED))
+            .thumb_symbol("┃")
+            .thumb_style(Style::new().fg(ACCENT));
+        let mut state = ScrollbarState::new(max_scroll + 1)
+            .viewport_content_length(height)
+            .position(top);
+        frame.render_stateful_widget(scrollbar, areas[1], &mut state);
+    }
 
-    let input_title = if let Some(activity) = app.active_activity_label() {
+    let input_title = if app.focused_tool.is_some() {
+        Line::styled(
+            " Tools · ↑↓ select · Enter toggle · Esc done ",
+            Style::new().fg(ACCENT),
+        )
+    } else if let Some(activity) = app.active_activity_label() {
         let spinner = spinner_glyph(app.spinner_frame);
         Line::from(Span::styled(
             format!(" {spinner} {activity} "),
@@ -107,26 +309,40 @@ pub fn draw(frame: &mut Frame<'_>, app: &mut App) {
                 .add_modifier(Modifier::BOLD),
         ))
     } else {
-        let mut title = match app.mode {
-            AgentMode::Agent => " Task ".to_owned(),
-            AgentMode::Chat => " Message ".to_owned(),
+        let title = match app.mode {
+            AgentMode::Agent => " Task ",
+            AgentMode::Chat => " Message ",
         };
-        if !app.mouse_capture {
-            title.push_str("[mouse off] ");
-        }
         Line::from(title)
     };
-    frame.render_widget(
-        Block::new().borders(Borders::TOP).title(input_title),
-        areas[2],
-    );
+    let mouse_hint = if app.mouse_capture {
+        " Drag to copy · F2 native "
+    } else {
+        " Native selection · F2 wheel "
+    };
+    let mut input_block = Block::new().borders(Borders::TOP);
+    if input_title.width() + mouse_hint.chars().count() < usize::from(area.width)
+        || !app.mouse_capture
+    {
+        input_block =
+            input_block.title(Line::styled(mouse_hint, Style::new().fg(ACCENT)).right_aligned());
+    }
+    frame.render_widget(input_block.title(input_title), areas[2]);
+    let attached = !app.pending_attachments.is_empty();
+    if attached {
+        draw_attachments(
+            frame,
+            Rect::new(areas[2].x, areas[2].y + 1, areas[2].width, 1),
+            app,
+        );
+    }
     let input_area = Rect {
         x: areas[2].x.saturating_add(1),
-        y: areas[2].y.saturating_add(1),
+        y: areas[2].y + 1 + u16::from(attached),
         width: areas[2].width.saturating_sub(2),
         height: input_rows,
     };
-    if app.active {
+    if app.approval.is_some() || app.focused_tool.is_some() || app.search.is_some() {
         app.textarea.set_cursor_style(Style::default().fg(MUTED));
     } else {
         app.textarea
@@ -136,21 +352,34 @@ pub fn draw(frame: &mut Frame<'_>, app: &mut App) {
 
     let (footer, color) = if app.approval.is_some() {
         (
-            " Approval required:  [y] Allow once   [a] Allow for session   [n] Deny   [Ctrl-C] Cancel ".to_owned(),
+            " ↑↓ PgUp/PgDn Scroll   Home/End Jump   Esc Deny   Ctrl-C Cancel ".to_owned(),
             Color::Yellow,
         )
+    } else if let Some((notice, _)) = &app.notice {
+        (format!(" {notice}"), ACCENT)
     } else if app.scroll > 0 {
+        let indicator = match new_lines {
+            0 => String::new(),
+            1 => "↓ 1 new line   ".to_owned(),
+            n => format!("↓ {n} new lines   "),
+        };
         (
             format!(
-                " ↑ Scrolled up ({} lines, auto-follow paused)   End/PgDn Follow   Ctrl-C {} ",
+                " {indicator}↑ Scrolled up {} lines   End Follow   Ctrl-C {} ",
                 app.scroll,
-                if app.active { "Cancel" } else { "Quit" }
+                if app.active {
+                    "Cancel"
+                } else if app.textarea.is_empty() {
+                    "Quit"
+                } else {
+                    "Clear"
+                }
             ),
             ACCENT,
         )
     } else if app.active {
         (
-            " Working   Ctrl-C Cancel   Ctrl-T Thinking   Ctrl-O Tool output   PgUp/PgDn/Wheel Scroll "
+            " Working   Ctrl-C Cancel   Ctrl-T Thinking   Ctrl-O Tool output   PgUp/PgDn Scroll "
                 .to_owned(),
             MUTED,
         )
@@ -168,19 +397,48 @@ pub fn draw(frame: &mut Frame<'_>, app: &mut App) {
             ),
         }
     };
-    frame.render_widget(
-        Paragraph::new(footer).style(Style::default().fg(color)),
-        areas[3],
-    );
+    if let Some(search) = app.search.as_ref().filter(|_| app.approval.is_none()) {
+        search.draw(frame, areas[3]);
+    } else {
+        frame.render_widget(
+            Paragraph::new(footer).style(Style::default().fg(color)),
+            areas[3],
+        );
+    }
 
     let completions = app.completions();
     if !completions.is_empty() && app.approval.is_none() {
-        draw_completions(frame, areas[1], &completions, app.completion_index);
+        draw_completions(frame, transcript_area, &completions, app.completion_index);
     }
 
     if let Some(prompt) = app.approval.as_ref() {
-        draw_approval_modal(frame, area, prompt);
+        draw_approval_modal(frame, area, prompt, &mut app.approval_view);
     }
+}
+
+fn draw_attachments(frame: &mut Frame<'_>, area: Rect, app: &App) {
+    let mut line = Line::from(Span::styled(
+        format!(" {} attached: ", app.pending_attachments.len()),
+        Style::new().fg(ACCENT),
+    ));
+    for (index, (path, _)) in app.pending_attachments.iter().enumerate() {
+        if index > 0 {
+            line.push_span(Span::styled(" · ", Style::new().fg(MUTED)));
+        }
+        line.push_span(super::app::display_inline_text(path));
+        if line.width() > usize::from(area.width) {
+            frame.render_widget(
+                line,
+                Rect {
+                    width: area.width - 1,
+                    ..area
+                },
+            );
+            frame.render_widget(Line::raw("…").right_aligned(), area);
+            return;
+        }
+    }
+    frame.render_widget(line, area);
 }
 
 fn build_header(app: &App) -> Line<'static> {
@@ -242,6 +500,14 @@ fn build_header(app: &App) -> Line<'static> {
             Style::default().fg(MUTED),
         ));
     }
+    if app.persistence_failed {
+        spans.push(Span::styled(
+            "   [not saved]",
+            Style::default()
+                .fg(Color::Yellow)
+                .add_modifier(Modifier::BOLD),
+        ));
+    }
     if app.active {
         spans.push(Span::styled(
             "   ●",
@@ -276,9 +542,12 @@ fn draw_completions(
         return;
     }
     let selected = selected.min(items.len().saturating_sub(1));
-    let height = u16::try_from(items.len() + 2)
-        .unwrap_or(8)
-        .min(transcript_area.height);
+    let visible = items
+        .len()
+        .min(6)
+        .min(usize::from(transcript_area.height - 2));
+    let start = (selected + 1).saturating_sub(visible);
+    let height = visible as u16 + 2;
     let width = transcript_area.width.min(72);
     let popup = Rect {
         x: transcript_area.x + 1,
@@ -289,6 +558,8 @@ fn draw_completions(
     let lines: Vec<Line<'static>> = items
         .iter()
         .enumerate()
+        .skip(start)
+        .take(visible)
         .map(|(idx, item)| {
             let is_selected = idx == selected;
             let marker = if is_selected { "› " } else { "  " };
@@ -304,20 +575,17 @@ fn draw_completions(
         })
         .collect();
     frame.render_widget(Clear, popup);
-    frame.render_widget(
-        Paragraph::new(Text::from(lines)).block(
-            Block::default()
-                .borders(Borders::ALL)
-                .border_style(Style::default().fg(MUTED))
-                .title(" ↑↓ select · Tab complete "),
-        ),
-        popup,
-    );
+    let mut block = Block::default()
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(MUTED))
+        .title(" ↑↓ select · Tab complete ");
+    if items.len() > visible {
+        block = block.title_bottom(format!(" {}/{} ", selected + 1, items.len()));
+    }
+    frame.render_widget(Paragraph::new(Text::from(lines)).block(block), popup);
 }
 
-fn draw_approval_modal(frame: &mut Frame<'_>, area: Rect, prompt: &ApprovalPrompt) {
-    let modal_width = area.width.saturating_sub(4).clamp(20, 96);
-    let max_modal_height = area.height.saturating_sub(4).max(7);
+fn approval_rows(prompt: &ApprovalPrompt, width: u16) -> Vec<Line<'static>> {
     let mut body: Vec<Line<'static>> = Vec::new();
     let heading = match prompt.kind {
         ApprovalKind::PreCall => "Confirm tool call",
@@ -344,11 +612,9 @@ fn draw_approval_modal(frame: &mut Frame<'_>, area: Rect, prompt: &ApprovalPromp
         let detail = super::app::display_text(detail.to_owned());
         body.push(Line::raw(""));
         if detail.contains("@@ ") || detail.starts_with("--- ") {
-            for line in diff_lines(&detail).into_iter().take(16) {
-                body.push(line);
-            }
+            body.extend(diff_lines(&detail));
         } else {
-            for line in detail.lines().take(10) {
+            for line in detail.lines() {
                 body.push(Line::styled(
                     line.to_owned(),
                     Style::default().fg(Color::Gray),
@@ -356,28 +622,67 @@ fn draw_approval_modal(frame: &mut Frame<'_>, area: Rect, prompt: &ApprovalPromp
             }
         }
     }
-    body.push(Line::raw(""));
-    body.push(Line::from(vec![
-        Span::styled(
-            "[y] ",
-            Style::default()
-                .fg(Color::Green)
-                .add_modifier(Modifier::BOLD),
-        ),
-        Span::raw("Allow once   "),
-        Span::styled(
-            "[a] ",
-            Style::default().fg(ACCENT).add_modifier(Modifier::BOLD),
-        ),
-        Span::raw("Allow for session   "),
-        Span::styled(
-            "[n] ",
-            Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
-        ),
-        Span::raw("Deny"),
-    ]));
 
-    let desired_height = u16::try_from(body.len() + 2)
+    // Hard wrap commands and diffs without losing whitespace or splitting graphemes.
+    let mut rows = Vec::with_capacity(body.len());
+    for line in body {
+        if line.width() <= usize::from(width) {
+            rows.push(line);
+            continue;
+        }
+        let mut row = Line::default();
+        let mut columns = 0;
+        for glyph in line.styled_graphemes(Style::default()) {
+            let size = Span::raw(glyph.symbol).width();
+            if columns + size > usize::from(width) {
+                rows.push(std::mem::take(&mut row));
+                columns = 0;
+            }
+            match row.spans.last_mut() {
+                Some(span) if span.style == glyph.style => {
+                    span.content.to_mut().push_str(glyph.symbol)
+                }
+                _ => row.push_span(Span::styled(glyph.symbol.to_owned(), glyph.style)),
+            }
+            columns += size;
+        }
+        rows.push(row);
+    }
+    rows
+}
+
+fn draw_approval_modal(
+    frame: &mut Frame<'_>,
+    area: Rect,
+    prompt: &ApprovalPrompt,
+    view: &mut ApprovalView,
+) {
+    let modal_width = area.width.saturating_sub(4).clamp(20, 96);
+    let inner_width = modal_width - 2;
+    let max_modal_height = area.height.saturating_sub(4).max(7);
+    if view.width != inner_width {
+        view.rows = approval_rows(prompt, inner_width);
+        view.width = inner_width;
+    }
+    let key = |text, color| Span::styled(text, Style::new().fg(color).add_modifier(Modifier::BOLD));
+    let actions = Line::from(vec![
+        key("[y] ", Color::Green),
+        Span::raw("Allow once   "),
+        key("[a] ", ACCENT),
+        Span::raw("Allow for session   "),
+        key("[n] ", Color::Red),
+        Span::raw("Deny"),
+    ]);
+    let actions = if actions.width() <= usize::from(inner_width) {
+        vec![actions]
+    } else {
+        vec![
+            Line::from(vec![key("[y] ", Color::Green), Span::raw("Allow once")]),
+            Line::from(vec![key("[a] ", ACCENT), Span::raw("Allow session")]),
+            Line::from(vec![key("[n] ", Color::Red), Span::raw("Deny")]),
+        ]
+    };
+    let desired_height = u16::try_from(view.rows.len() + actions.len() + 2)
         .unwrap_or(max_modal_height)
         .min(max_modal_height);
     let modal_area = Rect {
@@ -388,16 +693,36 @@ fn draw_approval_modal(frame: &mut Frame<'_>, area: Rect, prompt: &ApprovalPromp
     };
 
     frame.render_widget(Clear, modal_area);
-    let block = Block::default()
+    let mut block = Block::default()
         .borders(Borders::ALL)
         .border_style(Style::default().fg(Color::Yellow))
         .title(" Approval ");
-    frame.render_widget(
-        Paragraph::new(Text::from(body))
-            .block(block)
-            .wrap(Wrap { trim: false }),
-        modal_area,
-    );
+    let inner = block.inner(modal_area);
+    view.page = usize::from(inner.height) - actions.len();
+    view.offset = view.offset.min(view.max_offset());
+    let end = view.offset + view.page;
+    if view.max_offset() > 0 {
+        let range = format!(" {}-{end}/{} ", view.offset + 1, view.rows.len());
+        let title = if range.len() + 10 <= usize::from(inner_width) {
+            format!("{range}↑↓ Scroll ")
+        } else if range.len() <= usize::from(inner_width) {
+            range
+        } else {
+            format!(" ↑↓ {}% ", end * 100 / view.rows.len())
+        };
+        block = block.title_bottom(title);
+    }
+    frame.render_widget(block, modal_area);
+    for (index, row) in view.rows[view.offset..end]
+        .iter()
+        .chain(&actions)
+        .enumerate()
+    {
+        frame.render_widget(
+            row,
+            Rect::new(inner.x, inner.y + index as u16, inner.width, 1),
+        );
+    }
 }
 
 fn entry_lines(
@@ -405,15 +730,36 @@ fn entry_lines(
     opts: RenderOptions,
     prev_kind: Option<EntryKind>,
     is_last: bool,
-    width: u16,
+    blocks: &mut Vec<(usize, String)>,
 ) -> Vec<Line<'static>> {
     match entry.kind {
-        EntryKind::User => render_user_entry(&entry.text, prev_kind, width),
+        // Search the logical prompt, without its frame or visual line breaks.
+        EntryKind::User => entry
+            .text
+            .split('\n')
+            .map(|line| Line::raw(line.to_owned()))
+            .collect(),
         EntryKind::Thinking => render_thinking_entry(&entry.text, opts, is_last),
         EntryKind::Tool => render_tool_entry(entry, opts, prev_kind),
         EntryKind::ToolResult => render_tool_result_entry(&entry.text, opts),
         EntryKind::Stdout | EntryKind::Stderr => {
             render_stream_entry(entry.kind, &entry.text, opts, is_last)
+        }
+        EntryKind::Diff if opts.section.is_some() && opts.collapsed() => {
+            let additions = entry
+                .text
+                .lines()
+                .filter(|line| line.starts_with('+') && !line.starts_with("+++ "))
+                .count();
+            let removals = entry
+                .text
+                .lines()
+                .filter(|line| line.starts_with('-') && !line.starts_with("--- "))
+                .count();
+            vec![Line::styled(
+                format!("  ▸ Changes +{additions} -{removals} · F3 tools"),
+                Style::new().fg(MUTED),
+            )]
         }
         EntryKind::Diff => diff_lines(&entry.text)
             .into_iter()
@@ -424,12 +770,17 @@ fn entry_lines(
                 Line::from(spans)
             })
             .collect(),
-        EntryKind::Assistant => render_assistant_entry(&entry.text, prev_kind),
+        EntryKind::Assistant => {
+            render_assistant_entry(&entry.text, prev_kind, opts.mouse_capture, blocks)
+        }
         EntryKind::TurnFooter => vec![Line::from(Span::styled(
             format!("  ✓ {}", entry.text),
             Style::default().fg(MUTED).add_modifier(Modifier::ITALIC),
         ))],
         EntryKind::Status => render_prefixed_lines("• ", ACCENT, "  ", Color::Gray, &entry.text),
+        EntryKind::Warning => {
+            render_prefixed_lines("! ", Color::Yellow, "  ", Color::Yellow, &entry.text)
+        }
         EntryKind::Error => {
             let indented = matches!(
                 prev_kind,
@@ -449,61 +800,6 @@ fn entry_lines(
             render_prefixed_lines(first, Color::Red, cont, Color::Red, &entry.text)
         }
     }
-}
-
-fn render_user_entry(text: &str, prev_kind: Option<EntryKind>, width: u16) -> Vec<Line<'static>> {
-    let mut lines = Vec::new();
-    if prev_kind.is_some() {
-        lines.push(Line::raw(""));
-        lines.push(Line::from(Span::styled(
-            "─".repeat(usize::from(width.max(1))),
-            Style::default().fg(MUTED),
-        )));
-    }
-    let raw_lines: Vec<&str> = if text.is_empty() {
-        vec![""]
-    } else {
-        text.lines().collect()
-    };
-    for (idx, line) in raw_lines.into_iter().enumerate() {
-        if idx == 0 {
-            lines.push(Line::from(vec![
-                Span::styled(
-                    "┃ ",
-                    Style::default().fg(ACCENT).add_modifier(Modifier::BOLD),
-                ),
-                Span::styled(
-                    "YOU",
-                    Style::default()
-                        .fg(Color::Black)
-                        .bg(ACCENT)
-                        .add_modifier(Modifier::BOLD),
-                ),
-                Span::raw(" "),
-                Span::styled(
-                    line.to_owned(),
-                    Style::default()
-                        .fg(Color::Reset)
-                        .add_modifier(Modifier::BOLD),
-                ),
-            ]));
-        } else {
-            lines.push(Line::from(vec![
-                Span::styled(
-                    "┃ ",
-                    Style::default().fg(ACCENT).add_modifier(Modifier::BOLD),
-                ),
-                Span::raw("    "),
-                Span::styled(
-                    line.to_owned(),
-                    Style::default()
-                        .fg(Color::Reset)
-                        .add_modifier(Modifier::BOLD),
-                ),
-            ]));
-        }
-    }
-    lines
 }
 
 fn render_thinking_entry(text: &str, opts: RenderOptions, is_last: bool) -> Vec<Line<'static>> {
@@ -537,16 +833,20 @@ fn render_thinking_entry(text: &str, opts: RenderOptions, is_last: bool) -> Vec<
     lines
 }
 
+fn tool_separator(prev_kind: Option<EntryKind>) -> bool {
+    matches!(
+        prev_kind,
+        Some(EntryKind::User | EntryKind::Assistant | EntryKind::TurnFooter)
+    )
+}
+
 fn render_tool_entry(
     entry: &Entry,
     opts: RenderOptions,
     prev_kind: Option<EntryKind>,
 ) -> Vec<Line<'static>> {
     let mut lines = Vec::new();
-    if matches!(
-        prev_kind,
-        Some(EntryKind::User | EntryKind::Assistant | EntryKind::TurnFooter)
-    ) {
+    if tool_separator(prev_kind) {
         lines.push(Line::raw(""));
     }
     let (icon, icon_color) = match entry.tool_state {
@@ -556,8 +856,13 @@ fn render_tool_entry(
         None => ("●", Color::Yellow),
     };
     let (verb, target) = format_tool_call(&entry.text);
+    let selected = entry
+        .section
+        .is_some_and(|s| opts.focused_tool == Some(s.id));
+    let marker = if opts.collapsed() { "▸ " } else { "▾ " };
     let mut spans = vec![
-        Span::raw("  "),
+        Span::styled(if selected { "› " } else { "  " }, Style::new().fg(ACCENT)),
+        Span::styled(marker, Style::new().fg(ACCENT)),
         Span::styled(
             format!("{icon} "),
             Style::default().fg(icon_color).add_modifier(Modifier::BOLD),
@@ -579,7 +884,11 @@ fn render_tool_entry(
             Style::default().fg(MUTED),
         ));
     }
-    lines.push(Line::from(spans));
+    let mut line = Line::from(spans);
+    if selected {
+        line = line.style(Style::new().bg(Color::DarkGray));
+    }
+    lines.push(line);
     lines
 }
 
@@ -636,7 +945,7 @@ fn render_tool_result_entry(text: &str, opts: RenderOptions) -> Vec<Line<'static
             Style::default().fg(MUTED),
         ))];
     }
-    if opts.tools_collapsed {
+    if opts.collapsed() {
         if raw_lines.len() == 1 {
             return vec![Line::from(vec![
                 Span::styled("  └ ", Style::default().fg(MUTED)),
@@ -650,7 +959,7 @@ fn render_tool_result_entry(text: &str, opts: RenderOptions) -> Vec<Line<'static
             format!("{first} (+{} lines)", raw_lines.len() - 1)
         };
         return vec![Line::from(Span::styled(
-            format!("  └ {summary} · Ctrl+O to expand"),
+            format!("  └ {summary} · F3 tools"),
             Style::default().fg(MUTED),
         ))];
     }
@@ -700,7 +1009,7 @@ fn render_stream_entry(
     if raw_lines.is_empty() {
         return vec![Line::raw("")];
     }
-    if opts.tools_collapsed {
+    if opts.collapsed() {
         if opts.active && is_last {
             let mut out = Vec::new();
             let hidden = raw_lines.len().saturating_sub(6);
@@ -725,10 +1034,7 @@ fn render_stream_entry(
                 "stdout"
             };
             return vec![Line::from(Span::styled(
-                format!(
-                    "  │ ({} {stream} lines · Ctrl+O to expand)",
-                    raw_lines.len()
-                ),
+                format!("  │ ({} {stream} lines · F3 tools)", raw_lines.len()),
                 Style::default().fg(MUTED),
             ))];
         }
@@ -744,34 +1050,30 @@ fn render_stream_entry(
         .collect()
 }
 
-fn render_assistant_entry(text: &str, prev_kind: Option<EntryKind>) -> Vec<Line<'static>> {
+fn render_assistant_entry(
+    text: &str,
+    prev_kind: Option<EntryKind>,
+    mouse_capture: bool,
+    blocks: &mut Vec<(usize, String)>,
+) -> Vec<Line<'static>> {
     let mut lines = Vec::new();
     let continuing = prev_kind == Some(EntryKind::Assistant);
     if prev_kind.is_some() && !continuing {
         lines.push(Line::raw(""));
     }
-    if !continuing {
-        lines.push(Line::from(vec![
-            Span::styled(
-                "◆ ",
-                Style::default()
-                    .fg(Color::Green)
-                    .add_modifier(Modifier::BOLD),
-            ),
-            Span::styled(
-                "Cypher",
-                Style::default()
-                    .fg(Color::Green)
-                    .add_modifier(Modifier::BOLD),
-            ),
-        ]));
+    let mut body = markdown_lines(text, blocks);
+    if mouse_capture {
+        for (line, _) in blocks {
+            body[*line].spans.insert(
+                0,
+                Span::styled(format!("{COPY_BUTTON} "), Style::new().fg(ACCENT)),
+            );
+            *line += lines.len();
+        }
+    } else {
+        blocks.clear();
     }
-    for mut line in markdown_lines(text) {
-        let mut spans = Vec::with_capacity(line.spans.len() + 1);
-        spans.push(Span::raw("  "));
-        spans.append(&mut line.spans);
-        lines.push(Line::from(spans));
-    }
+    lines.extend(body);
     lines
 }
 
@@ -878,14 +1180,46 @@ fn parse_hunk_header(line: &str) -> Option<(usize, usize)> {
     Some((old_start, new_start))
 }
 
-fn markdown_lines(markdown: &str) -> Vec<Line<'static>> {
+fn markdown_events(markdown: &str) -> impl Iterator<Item = MdEvent<'_>> {
     let options =
         Options::ENABLE_TABLES | Options::ENABLE_STRIKETHROUGH | Options::ENABLE_TASKLISTS;
-    let parser = Parser::new_ext(markdown, options);
+    Parser::new_ext(markdown, options)
+}
+
+fn read_code_block<'a>(events: &mut impl Iterator<Item = MdEvent<'a>>) -> String {
+    let mut code = String::new();
+    for event in events {
+        match event {
+            MdEvent::Text(text) => code.push_str(&text),
+            MdEvent::End(TagEnd::CodeBlock) => break,
+            _ => {}
+        }
+    }
+    if code.ends_with('\n') {
+        code.pop();
+    }
+    code
+}
+
+pub(super) fn last_code_block(markdown: &str) -> Option<String> {
+    let mut events = markdown_events(markdown);
+    let mut last = None;
+    while let Some(event) = events.next() {
+        if matches!(
+            event,
+            MdEvent::Start(Tag::CodeBlock(pulldown_cmark::CodeBlockKind::Fenced(_)))
+        ) {
+            last = Some(read_code_block(&mut events));
+        }
+    }
+    last
+}
+
+fn markdown_lines(markdown: &str, blocks: &mut Vec<(usize, String)>) -> Vec<Line<'static>> {
+    let mut parser = markdown_events(markdown);
     let mut lines: Vec<Line<'static>> = Vec::new();
     let mut current: Vec<Span<'static>> = Vec::new();
     let mut style_stack: Vec<Style> = vec![Style::default().fg(Color::Reset)];
-    let mut in_code_block = false;
     let mut in_table = false;
     let mut in_table_head = false;
     let mut table_row: Vec<String> = Vec::new();
@@ -897,7 +1231,7 @@ fn markdown_lines(markdown: &str) -> Vec<Line<'static>> {
         lines.push(Line::from(std::mem::take(current)));
     };
 
-    for event in parser {
+    while let Some(event) = parser.next() {
         let base_style = *style_stack.last().unwrap_or(&Style::default());
         match event {
             MdEvent::Start(tag) => match tag {
@@ -946,7 +1280,7 @@ fn markdown_lines(markdown: &str) -> Vec<Line<'static>> {
                     if !current.is_empty() {
                         flush(&mut lines, &mut current);
                     }
-                    in_code_block = true;
+                    let header = lines.len();
                     let lang = match kind {
                         pulldown_cmark::CodeBlockKind::Fenced(lang) if !lang.is_empty() => {
                             format!("┌─ {lang} ──")
@@ -954,7 +1288,14 @@ fn markdown_lines(markdown: &str) -> Vec<Line<'static>> {
                         _ => "┌────".to_owned(),
                     };
                     lines.push(Line::from(Span::styled(lang, Style::default().fg(MUTED))));
-                    style_stack.push(Style::default().fg(Color::Gray));
+                    let code = read_code_block(&mut parser);
+                    for part in code.split('\n') {
+                        current.push(Span::styled("│ ", Style::default().fg(MUTED)));
+                        current.extend(highlight_code_line(part));
+                        flush(&mut lines, &mut current);
+                    }
+                    blocks.push((header, code));
+                    lines.push(Line::from(Span::styled("└──────", Style::new().fg(MUTED))));
                 }
                 Tag::Table(_) => {
                     if !current.is_empty() {
@@ -1011,19 +1352,6 @@ fn markdown_lines(markdown: &str) -> Vec<Line<'static>> {
                         flush(&mut lines, &mut current);
                     }
                 }
-                TagEnd::CodeBlock => {
-                    if style_stack.len() > 1 {
-                        style_stack.pop();
-                    }
-                    if !current.is_empty() {
-                        flush(&mut lines, &mut current);
-                    }
-                    lines.push(Line::from(Span::styled(
-                        "└──────",
-                        Style::default().fg(MUTED),
-                    )));
-                    in_code_block = false;
-                }
                 TagEnd::Table => {
                     in_table = false;
                 }
@@ -1071,16 +1399,6 @@ fn markdown_lines(markdown: &str) -> Vec<Line<'static>> {
             MdEvent::Text(text) => {
                 if in_table {
                     table_cell.push_str(&text);
-                } else if in_code_block {
-                    for (idx, part) in text.split('\n').enumerate() {
-                        if idx > 0 {
-                            flush(&mut lines, &mut current);
-                        }
-                        if !part.is_empty() {
-                            current.push(Span::styled("│ ", Style::default().fg(MUTED)));
-                            current.extend(highlight_code_line(part));
-                        }
-                    }
                 } else {
                     for (idx, part) in text.split('\n').enumerate() {
                         if idx > 0 {
@@ -1279,23 +1597,49 @@ fn wrapped_height(
     prev_kind: Option<EntryKind>,
     is_last: bool,
 ) -> usize {
-    let dynamic = is_last && opts.active;
-    if !dynamic {
-        if let Some((cached_w, cached_prev, rows)) = entry.height {
-            if cached_w == width && cached_prev == prev_kind {
-                return rows;
-            }
+    let live = is_last && opts.active;
+    let compact = match entry.kind {
+        EntryKind::Diff => opts.section.is_some() && opts.collapsed(),
+        EntryKind::ToolResult | EntryKind::Stdout | EntryKind::Stderr => opts.collapsed(),
+        _ => false,
+    };
+    if let Some(cached) = entry.height {
+        if cached.width == width
+            && cached.prev_kind == prev_kind
+            && cached.compact == compact
+            && cached.live == live
+        {
+            return cached.rows;
         }
     }
-    let rows = Paragraph::new(entry_lines(entry, opts, prev_kind, is_last, width))
+    let rows = if entry.kind == EntryKind::User {
+        Prompt::new(&entry.text, width, prev_kind.is_some()).height()
+    } else {
+        Paragraph::new(entry_lines(
+            entry,
+            opts,
+            prev_kind,
+            is_last,
+            &mut Vec::new(),
+        ))
         .wrap(Wrap { trim: false })
-        .line_count(width);
-    entry.height = Some((width, prev_kind, rows));
+        .line_count(width)
+    };
+    entry.height = Some(super::app::EntryHeight {
+        width,
+        prev_kind,
+        compact,
+        live,
+        rows,
+    });
     rows
 }
 
 #[cfg(test)]
 mod tests {
+    use crossterm::event::{
+        KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
+    };
     use ratatui::backend::TestBackend;
     use ratatui::Terminal;
 
@@ -1310,6 +1654,61 @@ mod tests {
             .iter()
             .map(|cell| cell.symbol())
             .collect::<String>()
+    }
+
+    fn mouse(kind: MouseEventKind, column: u16, row: u16) -> MouseEvent {
+        MouseEvent {
+            kind,
+            column,
+            row,
+            modifiers: KeyModifiers::NONE,
+        }
+    }
+
+    #[test]
+    fn reverse_drag_copies_frozen_visible_text_during_streaming() {
+        let mut app = App::new("local".into(), "bash".into());
+        app.begin_turn("prompt".into());
+        app.apply(AgentEvent::AssistantDelta("one界!\ntwo".into()));
+        let mut terminal = Terminal::new(TestBackend::new(40, 12)).unwrap();
+        terminal.draw(|frame| draw(frame, &mut app)).unwrap();
+        app.selection
+            .mouse(mouse(MouseEventKind::Down(MouseButton::Left), 2, 7));
+        app.selection
+            .mouse(mouse(MouseEventKind::Drag(MouseButton::Left), 1, 6));
+        app.apply(AgentEvent::AssistantDelta("\nthree\nfour\nfive".into()));
+        terminal.draw(|frame| draw(frame, &mut app)).unwrap();
+        assert!(terminal.backend().buffer()[(1, 6)]
+            .modifier
+            .contains(Modifier::REVERSED));
+        let text = app
+            .selection
+            .mouse(mouse(MouseEventKind::Up(MouseButton::Left), 1, 6));
+        assert_eq!(text, Some(TranscriptAction::Copy("ne界!\ntwo".into())));
+        assert_eq!(
+            app.key(KeyEvent::new(KeyCode::F(2), KeyModifiers::NONE)),
+            super::super::app::Action::ToggleMouse
+        );
+    }
+
+    #[test]
+    fn copy_button_targets_the_clicked_block_after_wrapping_and_scrolling() {
+        let mut app = App::new("local".into(), "bash".into());
+        app.push(EntryKind::Assistant, "A long line of text that wraps before the first code block.\n```rust\nfn one() {\n    test();\n}\n```\n```txt\nsecond\n```".into());
+        let mut terminal = Terminal::new(TestBackend::new(30, 14)).unwrap();
+        app.scroll_up(1);
+        terminal.draw(|frame| draw(frame, &mut app)).unwrap();
+        let buffer = terminal.backend().buffer();
+        let row = (2..10).find(|&y| buffer[(0, y)].symbol() == "[").unwrap();
+        app.selection
+            .mouse(mouse(MouseEventKind::Down(MouseButton::Left), 0, row));
+        let code = app
+            .selection
+            .mouse(mouse(MouseEventKind::Up(MouseButton::Left), 0, row));
+        assert_eq!(
+            code,
+            Some(TranscriptAction::Copy("fn one() {\n    test();\n}".into()))
+        );
     }
 
     #[test]
@@ -1341,6 +1740,44 @@ mod tests {
     }
 
     #[test]
+    fn scrollbar_tracks_wrapped_rows_and_stays_out_of_copied_text() {
+        let mut app = App::new("local".into(), "bash".into());
+        let mut terminal = Terminal::new(TestBackend::new(30, 12)).unwrap();
+        for n in 0..9 {
+            app.push(EntryKind::Status, format!("row {n} {}", "x".repeat(24)));
+        }
+        let bar = |terminal: &Terminal<TestBackend>| {
+            (2..8)
+                .map(|y| terminal.backend().buffer()[(29, y)].symbol())
+                .collect::<String>()
+        };
+        terminal.draw(|frame| draw(frame, &mut app)).unwrap();
+        assert_eq!(bar(&terminal), "││││┃┃");
+        assert!(screen(&terminal).contains("row 6 ") && !screen(&terminal).contains("row 5 "));
+        app.scroll_up(6);
+        terminal.draw(|frame| draw(frame, &mut app)).unwrap();
+        assert_eq!(bar(&terminal), "││┃┃││");
+        app.scroll_up(6);
+        terminal.draw(|frame| draw(frame, &mut app)).unwrap();
+        assert_eq!(bar(&terminal), "┃┃││││");
+        app.selection
+            .mouse(mouse(MouseEventKind::Down(MouseButton::Left), 0, 2));
+        let Some(TranscriptAction::Copy(text)) =
+            app.selection
+                .mouse(mouse(MouseEventKind::Up(MouseButton::Left), 29, 3))
+        else {
+            panic!("drag should copy the first row");
+        };
+        assert!(
+            text.contains("row 0") && !text.contains(['│', '┃']),
+            "{text}"
+        );
+        terminal.backend_mut().resize(30, 24);
+        terminal.draw(|frame| draw(frame, &mut app)).unwrap();
+        assert_eq!(bar(&terminal), "      ");
+    }
+
+    #[test]
     fn renders_the_visible_window_and_clamps_scrolling() {
         let mut app = App::new("local".into(), "pwsh".into());
         for index in 0..100 {
@@ -1368,11 +1805,222 @@ mod tests {
         terminal.draw(|frame| draw(frame, &mut app)).unwrap();
         let content = screen(&terminal);
         assert!(
-            content.contains("line 99 ")
-                && content.contains("◆ Cypher")
+            content.contains("line 98 ")
+                && content.contains("line 99 ")
                 && content.contains("third")
         );
-        assert!(!content.contains("line 98 "));
+        assert!(!content.contains("line 97 "));
+    }
+
+    #[test]
+    fn pending_attachment_names_fit_above_a_multiline_draft() {
+        let mut app = App::new("local".into(), "bash".into());
+        app.pending_attachments = vec![
+            ("a.txt".into(), "private body".into()),
+            ("資料/long-name.md".into(), "private body".into()),
+        ];
+        app.paste("first\nsecond");
+        let mut terminal = Terminal::new(TestBackend::new(60, 12)).unwrap();
+        terminal.draw(|frame| draw(frame, &mut app)).unwrap();
+        let full = screen(&terminal);
+        assert!(full.contains("2 attached: a.txt · 資") && full.contains("long-name.md"));
+        assert!(
+            full.contains("first") && full.contains("second") && !full.contains("private body")
+        );
+        terminal.backend_mut().resize(20, 7);
+        terminal.draw(|frame| draw(frame, &mut app)).unwrap();
+        let small = screen(&terminal);
+        assert!(
+            small.contains("2 attached: a.txt") && small.contains("…") && small.contains("second"),
+            "{small}"
+        );
+    }
+
+    #[test]
+    fn transcript_find_navigates_wrapped_and_styled_matches_without_editing_the_draft() {
+        let mut app = App::new("local".into(), "bash".into());
+        app.push(
+            EntryKind::Assistant,
+            format!(
+                "{}Need**le**界 {}",
+                "before ".repeat(60),
+                "after ".repeat(60)
+            ),
+        );
+        app.push(EntryKind::Error, "failed: needle界".into());
+        app.paste("/mo");
+        let mut terminal = Terminal::new(TestBackend::new(40, 12)).unwrap();
+        app.key(KeyEvent::new(KeyCode::Char('f'), KeyModifiers::CONTROL));
+        app.paste("NEEDLE界");
+        terminal.draw(|frame| draw(frame, &mut app)).unwrap();
+        let last = screen(&terminal);
+        assert!(
+            last.contains("2/2") && last.contains("failed: needle界"),
+            "{last}"
+        );
+        assert!(app.completions().is_empty());
+        app.key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        terminal.draw(|frame| draw(frame, &mut app)).unwrap();
+        let first = screen(&terminal);
+        assert!(
+            first.contains("1/2") && first.contains("Needle界"),
+            "{first}"
+        );
+        let highlight = terminal
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .filter(|cell| cell.bg == Color::Yellow)
+            .map(|cell| cell.symbol())
+            .collect::<String>();
+        assert_eq!(highlight, "Needle界");
+        app.key(KeyEvent::new(KeyCode::Up, KeyModifiers::NONE));
+        terminal.draw(|frame| draw(frame, &mut app)).unwrap();
+        assert!(screen(&terminal).contains("2/2"));
+        app.key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        assert_eq!(app.input_text(), "/mo");
+        assert!(!app.completions().is_empty());
+    }
+
+    #[test]
+    fn find_updates_during_streaming_and_temporarily_reveals_folded_tool_results() {
+        let mut app = App::new("local".into(), "bash".into());
+        app.begin_turn("inspect".into());
+        app.push(EntryKind::Tool, "bash: cargo test".into());
+        app.push(
+            EntryKind::ToolResult,
+            "first line\nhidden example\nlast line".into(),
+        );
+        let mut terminal = Terminal::new(TestBackend::new(70, 17)).unwrap();
+        app.key(KeyEvent::new(KeyCode::Char('f'), KeyModifiers::CONTROL));
+        app.paste("missing");
+        terminal.draw(|frame| draw(frame, &mut app)).unwrap();
+        assert!(screen(&terminal).contains("No matches"));
+        app.apply(AgentEvent::AssistantDelta("missing twice: missing".into()));
+        terminal.draw(|frame| draw(frame, &mut app)).unwrap();
+        assert!(screen(&terminal).contains("2/2"));
+        app.key(KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL));
+        for ch in "cargo".chars() {
+            app.key(KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE));
+        }
+        terminal.draw(|frame| draw(frame, &mut app)).unwrap();
+        assert!(screen(&terminal).contains("1/1"));
+        app.key(KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL));
+        app.paste("hidden");
+        terminal.draw(|frame| draw(frame, &mut app)).unwrap();
+        assert!(screen(&terminal).contains("hidden example"));
+        app.key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        terminal.draw(|frame| draw(frame, &mut app)).unwrap();
+        assert!(!screen(&terminal).contains("hidden example"));
+        assert!(app.input_text().is_empty());
+    }
+
+    #[test]
+    fn completion_window_scrolls_to_selected_commands_and_files() {
+        let mut app = App::new("local".into(), "bash".into());
+        let mut terminal = Terminal::new(TestBackend::new(55, 11)).unwrap();
+        app.paste("/");
+        app.key(KeyEvent::new(KeyCode::Up, KeyModifiers::NONE));
+        terminal.draw(|frame| draw(frame, &mut app)).unwrap();
+        assert!(screen(&terminal).contains("› /quit"));
+        app.key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE));
+        assert_eq!(app.take_input(), "/quit");
+
+        app.workspace_files = (0..10).map(|i| format!("file{i}.rs")).collect();
+        app.paste("@file");
+        for _ in 0..7 {
+            app.key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
+        }
+        terminal.draw(|frame| draw(frame, &mut app)).unwrap();
+        let popup = screen(&terminal);
+        assert!(popup.contains("› @file7.rs") && popup.contains("8/10"));
+        assert!(!popup.contains("file0.rs"));
+        app.key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE));
+        assert_eq!(app.input_text(), "@file7.rs ");
+    }
+
+    #[test]
+    fn pages_follow_the_transcript_height_after_resizing_and_drafting() {
+        let mut app = App::new("local".into(), "bash".into());
+        app.begin_turn("task".into());
+        for i in 0..50 {
+            app.push(EntryKind::Status, format!("row {i}"));
+        }
+        let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
+        terminal.draw(|frame| draw(frame, &mut app)).unwrap();
+        app.key(KeyEvent::new(KeyCode::PageUp, KeyModifiers::NONE));
+        terminal.draw(|frame| draw(frame, &mut app)).unwrap();
+        assert_eq!(app.scroll, 18);
+        app.paste("two\nlines");
+        terminal.backend_mut().resize(60, 13);
+        terminal.draw(|frame| draw(frame, &mut app)).unwrap();
+        let before = app.scroll;
+        app.key(KeyEvent::new(KeyCode::PageDown, KeyModifiers::NONE));
+        assert_eq!(app.scroll, before - 6);
+        assert_eq!(app.input_text(), "two\nlines");
+    }
+
+    #[test]
+    fn scrollback_stays_on_the_same_row_while_a_reply_grows() {
+        let mut app = App::new("local".into(), "bash".into());
+        app.begin_turn("stream".into());
+        for index in 0..50 {
+            app.push(EntryKind::Status, format!("line {index}"));
+        }
+        let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
+        terminal.draw(|frame| draw(frame, &mut app)).unwrap();
+        app.scroll_up(10);
+        terminal.draw(|frame| draw(frame, &mut app)).unwrap();
+        let before = screen(&terminal);
+        assert!(before.contains("line 22 "));
+        for index in 50..55 {
+            app.apply(AgentEvent::Status(format!("line {index}")));
+        }
+        terminal.draw(|frame| draw(frame, &mut app)).unwrap();
+        let after = screen(&terminal);
+        assert!(after.contains("line 22 ") && after.contains("↓ 5 new lines"));
+        assert_eq!(app.scroll, 15);
+
+        app.key(KeyEvent::new(KeyCode::End, KeyModifiers::NONE));
+        app.apply(AgentEvent::AssistantDelta(
+            (0..30).map(|i| format!("row {i}\n")).collect(),
+        ));
+        terminal.draw(|frame| draw(frame, &mut app)).unwrap();
+        assert!(!screen(&terminal).contains("new lines"));
+        app.scroll_up(5);
+        terminal.draw(|frame| draw(frame, &mut app)).unwrap();
+        assert!(screen(&terminal).contains("row 7 "));
+        app.apply(AgentEvent::AssistantDelta("x".repeat(100)));
+        terminal.draw(|frame| draw(frame, &mut app)).unwrap();
+        let content = screen(&terminal);
+        assert!(content.contains("row 7 ") && content.contains("↓ 2 new lines"));
+        app.scroll_down(6);
+        terminal.draw(|frame| draw(frame, &mut app)).unwrap();
+        assert!(screen(&terminal).contains("↓ 1 new line "));
+        app.scroll_down(3);
+        app.apply(AgentEvent::AssistantDelta("\nlatest".into()));
+        terminal.draw(|frame| draw(frame, &mut app)).unwrap();
+        assert!(screen(&terminal).contains("latest"));
+        assert_eq!(app.scroll, 0);
+    }
+
+    #[test]
+    fn scrollback_survives_transcript_eviction_and_reflow() {
+        let mut app = App::new("local".into(), "bash".into());
+        for n in 0..512 {
+            app.push(EntryKind::Status, format!("old {n}"));
+        }
+        let mut terminal = Terminal::new(TestBackend::new(50, 12)).unwrap();
+        app.scroll_up(6);
+        terminal.draw(|frame| draw(frame, &mut app)).unwrap();
+        app.push(EntryKind::Status, "a new line".into());
+        terminal.draw(|frame| draw(frame, &mut app)).unwrap();
+        let content = screen(&terminal);
+        assert!(content.contains("old 500 ") && content.contains("↓ 1 new line "));
+        terminal.backend_mut().resize(30, 14);
+        terminal.draw(|frame| draw(frame, &mut app)).unwrap();
+        assert!(screen(&terminal).contains("old 500 "));
     }
 
     #[test]
@@ -1438,15 +2086,101 @@ mod tests {
         assert!(!content.contains("internal chain of thought"));
         assert!(content.contains("ColA │ ColB"));
         assert!(content.contains("one │ two"));
+    }
 
-        // On wide terminals, chat mode remains left-aligned rather than centered.
+    #[test]
+    fn prompts_fit_their_contents_on_the_right_and_replies_start_at_the_left() {
         let mut wide = App::new("writer-model".into(), "bash".into()).with_mode(AgentMode::Chat);
-        wide.push(EntryKind::User, "hello left".into());
+        wide.push(EntryKind::User, "hello\n  world".into());
+        wide.push(EntryKind::Assistant, "reply".into());
         let mut wide_term = Terminal::new(TestBackend::new(140, 12)).unwrap();
         wide_term.draw(|frame| draw(frame, &mut wide)).unwrap();
         let buf = wide_term.backend().buffer();
-        let row2: String = (0..18).map(|x| buf[(x, 2)].symbol().to_owned()).collect();
-        assert!(row2.starts_with("┃ YOU hello left"), "row2 was {row2:?}");
+        let row = |y| (0..139).map(|x| buf[(x, y)].symbol()).collect::<String>();
+        assert_eq!(row(2).trim_start(), "╭─────────╮");
+        assert_eq!(row(3).trim_start(), "│ hello   │");
+        assert_eq!(row(4).trim_start(), "│   world │");
+        assert_eq!(row(5).trim_start(), "╰─────────╯");
+        assert_eq!(buf[(128, 3)].fg, Color::Cyan);
+        assert!(row(6).trim().is_empty());
+        assert!(row(7).starts_with("reply"));
+    }
+
+    #[test]
+    fn prompt_wraps_to_the_available_width_and_copies_without_layout_characters() {
+        let mut app = App::new("local".into(), "bash".into());
+        let prompt = format!("{}\n  let 界 = 1;\n\n│ literal │", "x".repeat(80));
+        app.push(EntryKind::User, prompt.clone());
+        let mut terminal = Terminal::new(TestBackend::new(81, 24)).unwrap();
+        terminal.draw(|frame| draw(frame, &mut app)).unwrap();
+        let buf = terminal.backend().buffer();
+        assert_eq!(buf[(16, 2)].symbol(), "╭");
+        assert_eq!(buf[(79, 2)].symbol(), "╮");
+        assert_eq!(buf[(18, 4)].symbol(), "x");
+        assert_eq!(buf[(79, 5)].symbol(), "│");
+        app.selection
+            .mouse(mouse(MouseEventKind::Down(MouseButton::Left), 0, 2));
+        let copied = app
+            .selection
+            .mouse(mouse(MouseEventKind::Up(MouseButton::Left), 79, 8));
+        assert_eq!(copied, Some(TranscriptAction::Copy(prompt.clone())));
+
+        terminal.backend_mut().resize(20, 24);
+        terminal.draw(|frame| draw(frame, &mut app)).unwrap();
+        let buf = terminal.backend().buffer();
+        assert_eq!(buf[(0, 2)].symbol(), "╭");
+        assert_eq!(buf[(18, 2)].symbol(), "╮");
+        app.selection
+            .mouse(mouse(MouseEventKind::Down(MouseButton::Left), 18, 12));
+        let reverse = app
+            .selection
+            .mouse(mouse(MouseEventKind::Up(MouseButton::Left), 0, 2));
+        assert_eq!(reverse, Some(TranscriptAction::Copy(prompt)));
+    }
+
+    #[test]
+    fn search_finds_prompt_text_across_a_wrap_without_matching_the_frame() {
+        let mut app = App::new("local".into(), "bash".into());
+        app.push(EntryKind::Status, "previous turn".into());
+        app.push(
+            EntryKind::User,
+            format!("{}alpha beta gamma\n{}", "a\n".repeat(20), "b\n".repeat(20)),
+        );
+        let mut terminal = Terminal::new(TestBackend::new(20, 12)).unwrap();
+        app.key(KeyEvent::new(KeyCode::Char('f'), KeyModifiers::CONTROL));
+        app.paste("beta gamma");
+        terminal.draw(|frame| draw(frame, &mut app)).unwrap();
+        let highlight = terminal
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .filter(|cell| cell.bg == Color::Yellow)
+            .map(|cell| cell.symbol())
+            .collect::<String>();
+        assert_eq!(highlight, "beta gamma");
+        assert!(screen(&terminal).contains("1/1"));
+        app.key(KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL));
+        app.paste("╭");
+        terminal.draw(|frame| draw(frame, &mut app)).unwrap();
+        assert!(screen(&terminal).contains("No matches"));
+    }
+
+    #[test]
+    fn narrowing_a_short_transcript_keeps_the_selected_prompt_match_in_view() {
+        let mut app = App::new("local".into(), "bash".into());
+        app.push(
+            EntryKind::User,
+            format!("find this {}", "more text ".repeat(40)),
+        );
+        let mut terminal = Terminal::new(TestBackend::new(120, 22)).unwrap();
+        app.key(KeyEvent::new(KeyCode::Char('f'), KeyModifiers::CONTROL));
+        app.paste("find");
+        terminal.draw(|frame| draw(frame, &mut app)).unwrap();
+        assert!(screen(&terminal).contains("find this"));
+        terminal.backend_mut().resize(20, 12);
+        terminal.draw(|frame| draw(frame, &mut app)).unwrap();
+        assert!(screen(&terminal).contains("find this"));
     }
 
     #[test]
@@ -1482,16 +2216,18 @@ mod tests {
         ));
         app.apply(AgentEvent::Completed);
 
-        // Collapsed by default: multi-line ToolResult folds, while diff and Cypher header show.
         terminal.draw(|frame| draw(frame, &mut app)).unwrap();
         let settled = screen(&terminal);
-        assert!(settled.contains("YOU fix add"), "{settled}");
+        assert!(settled.contains("│ fix add │"), "{settled}");
         assert!(settled.contains("✓ Read src/lib.rs"), "{settled}");
         assert!(
-            settled.contains("2 lines read · Ctrl+O to expand"),
+            settled.contains("2 lines read") && settled.contains("Changes +1 -1"),
             "{settled}"
         );
-        assert!(settled.contains("◆ Cypher"), "{settled}");
+        assert!(
+            settled.contains("Fixed it.") && !settled.contains("◆ Cypher"),
+            "{settled}"
+        );
         assert!(settled.contains("└──────"), "{settled}");
         assert!(settled.contains("✓ Turn complete"), "{settled}");
 
@@ -1501,6 +2237,227 @@ mod tests {
         let expanded = screen(&terminal);
         assert!(expanded.contains("1: fn add() {}"), "{expanded}");
         assert!(expanded.contains("2: // line two"), "{expanded}");
+        assert!(expanded.contains("+b") && expanded.contains("-a"));
+    }
+
+    #[test]
+    fn mouse_and_keyboard_fold_individual_resumed_calls_without_touching_the_draft() {
+        use crate::llm::{Message, ToolCall};
+        let mut app = App::new("local".into(), "bash".into());
+        app.load_history(&[
+            Message::Assistant {
+                content: None,
+                reasoning_content: None,
+                tool_calls: vec![
+                    ToolCall::new("a".into(), "bash".into(), r#"{"command":"first"}"#.into()),
+                    ToolCall::new("b".into(), "bash".into(), r#"{"command":"second"}"#.into()),
+                ],
+            },
+            Message::Tool {
+                tool_call_id: "a".into(),
+                content: "first result\nfirst detail".into(),
+            },
+            Message::Tool {
+                tool_call_id: "b".into(),
+                content: "second result\nsecond detail".into(),
+            },
+        ]);
+        app.paste("keep draft");
+        let mut terminal = Terminal::new(TestBackend::new(60, 16)).unwrap();
+        terminal.draw(|frame| draw(frame, &mut app)).unwrap();
+        let initial = screen(&terminal);
+        assert!(initial.contains("▸ ✓ Run first") && !initial.contains("first detail"));
+        app.selection
+            .mouse(mouse(MouseEventKind::Down(MouseButton::Left), 2, 2));
+        let Some(TranscriptAction::ToggleTool(id)) =
+            app.selection
+                .mouse(mouse(MouseEventKind::Up(MouseButton::Left), 2, 2))
+        else {
+            panic!("clicking the first tool should toggle its output");
+        };
+        app.toggle_tool(id);
+        terminal.draw(|frame| draw(frame, &mut app)).unwrap();
+        let opened = screen(&terminal);
+        assert!(opened.contains("first detail") && !opened.contains("second detail"));
+        let press = |app: &mut App, code| app.key(KeyEvent::new(code, KeyModifiers::NONE));
+        press(&mut app, KeyCode::F(3));
+        press(&mut app, KeyCode::Enter);
+        press(&mut app, KeyCode::Up);
+        press(&mut app, KeyCode::Char(' '));
+        terminal.draw(|frame| draw(frame, &mut app)).unwrap();
+        let swapped = screen(&terminal);
+        assert!(swapped.contains("› ▸ ✓ Run first"));
+        assert!(!swapped.contains("first detail") && swapped.contains("second detail"));
+        press(&mut app, KeyCode::Esc);
+        assert_eq!(app.input_text(), "keep draft");
+        for expanded in [true, false] {
+            app.key(KeyEvent::new(KeyCode::Char('o'), KeyModifiers::CONTROL));
+            terminal.draw(|frame| draw(frame, &mut app)).unwrap();
+            let output = screen(&terminal);
+            assert_eq!(output.contains("first detail"), expanded);
+            assert_eq!(output.contains("second detail"), expanded);
+        }
+    }
+
+    #[test]
+    fn switching_streams_remeasures_the_preview_and_honors_the_current_fold() {
+        use crate::llm::ToolCall;
+        use crate::tools::OutputStream;
+        let mut app = App::new("local".into(), "bash".into());
+        app.begin_turn("check".into());
+        app.apply(AgentEvent::ToolStarted(ToolCall::new(
+            "a".into(),
+            "bash".into(),
+            "{}".into(),
+        )));
+        app.apply(AgentEvent::ToolOutput {
+            call_id: "a".into(),
+            stream: OutputStream::Stdout,
+            chunk: "one\ntwo\nthree\nfour\nfive\nsix\n".into(),
+        });
+        let mut terminal = Terminal::new(TestBackend::new(60, 12)).unwrap();
+        terminal.draw(|frame| draw(frame, &mut app)).unwrap();
+        assert!(screen(&terminal).contains("six"));
+        app.apply(AgentEvent::ToolOutput {
+            call_id: "a".into(),
+            stream: OutputStream::Stderr,
+            chunk: "warning\n".into(),
+        });
+        terminal.draw(|frame| draw(frame, &mut app)).unwrap();
+        let folded = screen(&terminal);
+        assert!(
+            folded.contains("6 stdout lines") && folded.contains("warning"),
+            "{folded}"
+        );
+        app.key(KeyEvent::new(KeyCode::F(3), KeyModifiers::NONE));
+        app.key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        app.apply(AgentEvent::ToolOutput {
+            call_id: "a".into(),
+            stream: OutputStream::Stderr,
+            chunk: "more output\n".into(),
+        });
+        terminal.draw(|frame| draw(frame, &mut app)).unwrap();
+        let opened = screen(&terminal);
+        assert!(opened.contains("one") && opened.contains("two"), "{opened}");
+    }
+
+    #[test]
+    fn inspection_reveals_offscreen_calls_and_groups_streams_by_invocation() {
+        use crate::llm::ToolCall;
+        use crate::tools::{OutputStream, ToolResult};
+        let mut app = App::new("local".into(), "bash".into());
+        app.begin_turn("run".into());
+        for cmd in ["first", "second"] {
+            app.apply(AgentEvent::ToolStarted(ToolCall::new(
+                "same".into(),
+                "bash".into(),
+                format!(r#"{{"command":"{cmd}"}}"#),
+            )));
+            for stream in [OutputStream::Stdout, OutputStream::Stderr] {
+                app.apply(AgentEvent::ToolOutput {
+                    call_id: "same".into(),
+                    chunk: format!("{cmd} detail {stream:?}\na\nb\nc\n"),
+                    stream,
+                });
+            }
+            app.apply(AgentEvent::ToolFinished(ToolResult {
+                call_id: "same".into(),
+                content: "exit code: 0".into(),
+                is_error: false,
+                diff: None,
+            }));
+        }
+        let mut terminal = Terminal::new(TestBackend::new(60, 13)).unwrap();
+        terminal.draw(|frame| draw(frame, &mut app)).unwrap();
+        for code in [KeyCode::F(3), KeyCode::Up, KeyCode::Enter] {
+            app.key(KeyEvent::new(code, KeyModifiers::NONE));
+        }
+        terminal.draw(|frame| draw(frame, &mut app)).unwrap();
+        let first = screen(&terminal);
+        assert!(
+            first.contains("› ▾ ✓ Run first") && first.contains("first detail Stdout"),
+            "{first}"
+        );
+        terminal.backend_mut().resize(60, 28);
+        terminal.draw(|frame| draw(frame, &mut app)).unwrap();
+        let both = screen(&terminal);
+        assert!(both.contains("first detail Stderr") && !both.contains("second detail"));
+        app.key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
+        terminal.draw(|frame| draw(frame, &mut app)).unwrap();
+        assert!(screen(&terminal).contains("› ▸ ✓ Run second"));
+    }
+
+    #[test]
+    fn approval_pages_through_the_full_diff_with_fixed_decisions() {
+        let mut app = App::new("local".into(), "bash".into());
+        app.begin_turn("edit".into());
+        for n in 0..40 {
+            app.push(EntryKind::Status, format!("line {n}"));
+        }
+        app.scroll_up(5);
+        let mut diff = String::from("--- a/foo\n+++ b/foo\n@@ -1,1 +1,24 @@\n");
+        for i in 1..=24 {
+            diff.push_str(&format!("+new line {i}\n"));
+        }
+        let prompt = ApprovalPrompt {
+            call: crate::llm::ToolCall::new("1".into(), "str_replace_editor".into(), "{}".into()),
+            kind: ApprovalKind::OutsideWorkspace,
+            summary: "Edit foo".into(),
+            detail: Some(diff),
+            session_pattern: "editor:foo".into(),
+        };
+        app.request_approval(prompt.clone());
+        let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
+        terminal.draw(|frame| draw(frame, &mut app)).unwrap();
+        let first = screen(&terminal);
+        assert!(first.contains("1-17/31") && first.contains("+new line 1 "));
+        assert!(!first.contains("+new line 24"));
+        let keys = "[y] Allow once   [a] Allow for session   [n] Deny";
+        let key_row = first.find(keys).unwrap();
+        app.scroll_down(3);
+        terminal.draw(|frame| draw(frame, &mut app)).unwrap();
+        assert!(screen(&terminal).contains("4-20/31"));
+        app.key(KeyEvent::new(KeyCode::PageDown, KeyModifiers::NONE));
+        terminal.draw(|frame| draw(frame, &mut app)).unwrap();
+        let last = screen(&terminal);
+        assert!(last.contains("15-31/31") && last.contains("+new line 24"));
+        assert_eq!(last.find(keys), Some(key_row));
+        assert_eq!(app.scroll, 5);
+        app.key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        app.request_approval(prompt);
+        terminal.draw(|frame| draw(frame, &mut app)).unwrap();
+        assert!(screen(&terminal).contains("1-17/31"));
+    }
+
+    #[test]
+    fn narrow_approvals_wrap_commands_and_keep_all_choices_visible_after_resize() {
+        let mut app = App::new("local".into(), "bash".into());
+        app.request_approval(ApprovalPrompt {
+            call: crate::llm::ToolCall::new("2".into(), "bash".into(), "{}".into()),
+            kind: ApprovalKind::PreCall,
+            summary: "review command".into(),
+            detail: Some(format!(
+                "{}{}done",
+                "echo line\n".repeat(15),
+                "界".repeat(18)
+            )),
+            session_pattern: "bash:echo".into(),
+        });
+        let mut terminal = Terminal::new(TestBackend::new(20, 7)).unwrap();
+        terminal.draw(|frame| draw(frame, &mut app)).unwrap();
+        app.key(KeyEvent::new(KeyCode::End, KeyModifiers::NONE));
+        terminal.draw(|frame| draw(frame, &mut app)).unwrap();
+        let small = screen(&terminal);
+        for text in ["done", "[y] Allow once", "[a] Allow session", "[n] Deny"] {
+            assert!(small.contains(text), "{small}");
+        }
+        app.key(KeyEvent::new(KeyCode::Up, KeyModifiers::NONE));
+        terminal.draw(|frame| draw(frame, &mut app)).unwrap();
+        assert!(!screen(&terminal).contains("done"));
+        terminal.backend_mut().resize(90, 40);
+        terminal.draw(|frame| draw(frame, &mut app)).unwrap();
+        let large = screen(&terminal);
+        assert!(large.contains("review command") && large.contains("done"));
     }
 
     #[test]
@@ -1535,5 +2492,23 @@ mod tests {
         let rendered = screen(&terminal);
         assert!(!rendered.contains('\x1b') && !rendered.contains('\x07'));
         assert!(rendered.contains("cmd  [31mred"), "{rendered}");
+    }
+
+    #[test]
+    fn warning_entry_and_not_saved_header_badge_render_prominently() {
+        let mut app = App::new("local".into(), "bash".into());
+        app.persistence_failed = true;
+        app.push(
+            EntryKind::Warning,
+            "Session persistence failed (continuing in memory): permission denied".into(),
+        );
+        let mut terminal = Terminal::new(TestBackend::new(90, 24)).unwrap();
+        terminal.draw(|frame| draw(frame, &mut app)).unwrap();
+        let rendered = screen(&terminal);
+        assert!(rendered.contains("[not saved]"), "{rendered}");
+        assert!(
+            rendered.contains("! Session persistence failed"),
+            "{rendered}"
+        );
     }
 }

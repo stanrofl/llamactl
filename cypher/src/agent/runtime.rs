@@ -11,7 +11,7 @@ use super::compact;
 use super::events::{describe_call, AgentError, AgentEvent};
 use super::session::Session;
 use crate::llm::{
-    CompletionDelta, CompletionRequest, FinishReason, LlmProvider, Message, ToolCall,
+    CompletionDelta, CompletionRequest, FinishReason, LlmProvider, Message, ToolCall, UserPrompt,
 };
 use crate::tools::{ToolContext, ToolError, ToolOutput, ToolResponse, ToolResult};
 
@@ -148,14 +148,14 @@ impl Agent {
     pub async fn run_turn(
         &self,
         session: &mut Session,
-        prompt: impl Into<String>,
+        prompt: impl Into<UserPrompt>,
         events: mpsc::Sender<AgentEvent>,
         cancellation: CancellationToken,
     ) -> Result<TurnOutcome, AgentError> {
         let prompt = prompt.into();
         let result = if cancellation.is_cancelled() {
             Err(StepError::Cancelled)
-        } else if prompt.trim().is_empty() {
+        } else if prompt.content.trim().is_empty() {
             Err(StepError::Failed(AgentError::Runtime(
                 "task must not be empty".into(),
             )))
@@ -170,17 +170,19 @@ impl Agent {
                 }
             }
             // An unanswered turn leaves a trailing user message; keep roles alternating.
-            if matches!(session.history.last(), Some(Message::User { .. })) {
+            if matches!(session.history.last(), Some(Message::User(_))) {
                 session.push_message(Message::Assistant {
                     content: Some(NO_REPLY.into()),
                     reasoning_content: None,
                     tool_calls: Vec::new(),
                 });
             }
-            session.push_message(Message::User { content: prompt });
+            session.push_message(Message::User(prompt));
+            flush_persistence_warning(session, &events).await;
             self.run_inner(session, &events, &cancellation).await
         };
 
+        flush_persistence_warning(session, &events).await;
         let terminal = match &result {
             Ok(TurnOutcome::Completed) => AgentEvent::Completed,
             Ok(TurnOutcome::Cancelled) | Err(StepError::Cancelled) => AgentEvent::Cancelled,
@@ -254,6 +256,7 @@ impl Agent {
                 reasoning_content: reply.reasoning,
                 tool_calls: reply.calls.clone(),
             });
+            flush_persistence_warning(session, events).await;
             if let Some((prompt_tokens, completion_tokens)) = reply.usage {
                 session.record_usage(prompt_tokens, completion_tokens);
             }
@@ -276,6 +279,7 @@ impl Agent {
                             content: NOT_RUN.into(),
                         });
                     }
+                    flush_persistence_warning(session, events).await;
                     return Err(error);
                 }
             }
@@ -422,6 +426,7 @@ impl Agent {
             tool_call_id: call.id.clone(),
             content: content.clone(),
         });
+        flush_persistence_warning(session, events).await;
         if let Some(error) = stop {
             return Err(error);
         }
@@ -667,6 +672,12 @@ async fn emit_output(
     .await
 }
 
+async fn flush_persistence_warning(session: &mut Session, events: &mpsc::Sender<AgentEvent>) {
+    if let Some(warning) = session.take_persistence_warning() {
+        let _ = events.send(AgentEvent::Warning(warning)).await;
+    }
+}
+
 async fn send_event(
     events: &mpsc::Sender<AgentEvent>,
     event: AgentEvent,
@@ -891,9 +902,7 @@ mod tests {
         let agent = Agent::new(provider.clone(), "local", 2).with_history_budget(400);
         let mut session = Session::new("system", ToolRegistry::default());
         session.history.extend([
-            Message::User {
-                content: "old".into(),
-            },
+            Message::User("old".into()),
             Message::Assistant {
                 content: None,
                 reasoning_content: None,
@@ -1079,7 +1088,7 @@ mod tests {
             .iter()
             .map(|message| match message {
                 Message::System { .. } => "system",
-                Message::User { .. } => "user",
+                Message::User(_) => "user",
                 Message::Assistant { .. } => "assistant",
                 Message::Tool { .. } => "tool",
             })
@@ -1418,7 +1427,7 @@ mod tests {
             .iter()
             .any(|e| matches!(e, AgentEvent::Status(s) if s.contains("Compacted context"))));
         assert!(session.history.iter().any(
-            |m| matches!(m, Message::User { content } if content.contains("<compacted_history>"))
+            |m| matches!(m, Message::User(prompt) if prompt.content.contains("<compacted_history>"))
         ));
 
         let log_path = session.log_path().unwrap();
@@ -1469,6 +1478,42 @@ mod tests {
             session.history.last(),
             Some(Message::Assistant { content: Some(text), tool_calls, .. })
                 if text == "working" && tool_calls.is_empty()
+        ));
+    }
+
+    #[tokio::test]
+    async fn run_turn_emits_warning_once_when_persistence_fails() {
+        let temp = crate::test_support::TempWorkspace::new();
+        let blocked_dir = temp.0.join("not-a-dir");
+        std::fs::write(&blocked_dir, "blocker").unwrap();
+
+        let provider = Arc::new(ScriptedProvider::new(vec![response(vec![
+            CompletionDelta::AssistantText("still answered".into()),
+            CompletionDelta::Finished(FinishReason::Stop),
+        ])]));
+        let agent = Agent::new(provider, "local", 2);
+        let mut session = Session::new("sys", ToolRegistry::default()).with_persistence(
+            blocked_dir,
+            Some(temp.0.clone()),
+            Some("local".into()),
+        );
+
+        let (outcome, events) = run_turn_collecting(&agent, &mut session, "hello").await;
+        assert_eq!(outcome.unwrap(), TurnOutcome::Completed);
+        let warnings: Vec<_> = events
+            .iter()
+            .filter_map(|event| match event {
+                AgentEvent::Warning(msg) => Some(msg.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(warnings.len(), 1);
+        assert!(warnings[0].contains("Session persistence failed"));
+        assert!(session.log_path().is_none());
+        assert_eq!(session.history.len(), 3);
+        assert!(matches!(
+            session.history.last(),
+            Some(Message::Assistant { content: Some(text), .. }) if text == "still answered"
         ));
     }
 }

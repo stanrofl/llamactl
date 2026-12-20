@@ -99,6 +99,8 @@ func buildArgsForConfig(config ModelConfig, ctxSize int, temp float64, port int,
 		args = append(args, "--spec-type", "draft-mtp", "--spec-draft-n-max", "2")
 	case "DFlash":
 		args = append(args, "--spec-type", "draft-dflash", "--spec-draft-n-max", "15")
+	case "DFlash2":
+		args = append(args, "--spec-type", "draft-dflash2", "--spec-draft-n-max", "15")
 	}
 	if config.SDModel != "" {
 		args = append(args, "--spec-draft-hf", config.SDModel)

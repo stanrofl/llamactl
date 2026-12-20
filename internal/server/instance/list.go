@@ -3,6 +3,7 @@ package instance
 import (
 	"errors"
 	"fmt"
+	"net/http"
 	"os"
 	"path/filepath"
 	"sort"
@@ -13,14 +14,16 @@ import (
 )
 
 type InstanceInfo struct {
-	Port      int
-	Engine    string
-	Model     string
-	PID       int
-	Status    string
-	StatePath string
-	Legacy    bool
-	Problem   string
+	Port        int
+	Engine      string
+	Model       string
+	ContextSize int
+	PID         int
+	Token       string
+	Status      string
+	StatePath   string
+	Legacy      bool
+	Problem     string
 }
 
 // List returns managed background instances in port order without changing state.
@@ -46,6 +49,8 @@ func List() ([]InstanceInfo, error) {
 				info.Engine = normalizedEngine(ref.state.Engine)
 				info.PID = ref.state.PID
 				info.Model = ref.state.Model
+				info.ContextSize = ref.state.ContextSize
+				info.Token = ref.state.Token
 				info.Legacy = ref.state.Legacy
 				_, processErr := matchingProcess(ref.state)
 				switch {
@@ -57,7 +62,7 @@ func List() ([]InstanceInfo, error) {
 				case ref.state.Status == "stopping":
 					info.Status = "stopping"
 				default:
-					info.Status = "running"
+					info.Status = "not ready"
 				}
 			}
 			instances = append(instances, info)
@@ -131,8 +136,17 @@ func List() ([]InstanceInfo, error) {
 	if err != nil {
 		return instances, err
 	}
+	healthClient := &http.Client{Timeout: healthProbeTimeout}
 	for index := range instances {
-		if instances[index].Model != "" || (instances[index].Status != "running" && instances[index].Status != "stopping") {
+		if instances[index].Status != "not ready" {
+			continue
+		}
+		if isHealthyAt(healthClient, clientURL(instances[index].Port), HealthPathForEngine(instances[index].Engine)) {
+			instances[index].Status = "ready"
+		}
+	}
+	for index := range instances {
+		if instances[index].Model != "" || (instances[index].Status != "ready" && instances[index].Status != "stopping") {
 			continue
 		}
 		instances[index].Model = LookupModelName(instances[index].Port)

@@ -26,6 +26,22 @@ Requires stable Rust (`edition = "2021"`), `bash` (Unix) or PowerShell 7 `pwsh` 
 
    If you are using `llamactl`, you can also launch `cypher` directly against a managed server with `llamactl cypher` (see [Usage & Options](../docs/usage.md)).
 
+In the TUI, your prompts appear in right-aligned boxes. Cypher's replies start at the left edge, with tool calls indented underneath.
+
+Drag to copy transcript text, click `[Copy]` on a code block, or press `F2` to use native terminal selection. `/copy` copies the full last reply and `/copy code` copies its last fenced code block.
+
+Scroll up to read earlier output without following incoming text. A scrollbar shows your position in longer transcripts. The footer shows new lines; `End` returns to live output.
+
+Use `Ctrl+F` to search messages, commands, and tool output. `Up` and `Down` navigate matches; `Esc` returns to your draft.
+
+Draft the next prompt while Cypher works and press `Enter` once it's idle. `Esc` dismisses completions before clearing the prompt; `Ctrl+C` cancels an active turn without discarding your draft.
+
+Files added with `/attach` stay listed above the prompt until you send. Use `/attach` without a path to see the full list. `/edit` restores your original text and explicit attachments, refreshing `@file` mentions on send. `/retry` reuses the original file snapshots.
+
+Click a tool heading to toggle its output, or press `F3` and use `Up` / `Down` and `Enter`. `Esc` returns to the prompt. `Ctrl+O` toggles all tools together.
+
+In approval dialogs, use the arrow keys, mouse wheel, or `PgUp` / `PgDn` to review long commands and diffs before deciding.
+
 ## Documentation
 
 - [Building & Compiling](./docs/build.md) — Requirements, Cargo builds, test/lint checks, and cross-compilation aliases

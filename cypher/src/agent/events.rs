@@ -38,6 +38,7 @@ pub enum AgentEvent {
     },
     ToolFinished(ToolResult),
     Status(String),
+    Warning(String),
     Error(AgentError),
     Cancelled,
     Completed,

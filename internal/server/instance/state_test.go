@@ -29,6 +29,7 @@ func testState(t *testing.T, port int) instanceState {
 func TestInstanceStateRoundTripAndValidation(t *testing.T) {
 	state := testState(t, 9000)
 	state.Model = "org/model:Q4_K_M"
+	state.ContextSize = 32768
 	path := instancePath(t.TempDir(), 9000)
 	if filepath.Base(path) != "llama-server-9000.json" {
 		t.Fatalf("unexpected per-port path: %s", path)
@@ -38,8 +39,25 @@ func TestInstanceStateRoundTripAndValidation(t *testing.T) {
 		t.Fatal(err)
 	}
 	loaded, err := readState(path, 9000)
-	if err != nil || loaded == nil || loaded.state.Token != state.Token || loaded.state.Identity != state.Identity || loaded.state.Model != state.Model {
+	if err != nil || loaded == nil || loaded.state.Token != state.Token || loaded.state.Identity != state.Identity || loaded.state.Model != state.Model || loaded.state.ContextSize != state.ContextSize {
 		t.Fatalf("invalid state round trip: %+v, %v", loaded, err)
+	}
+	// Existing v1 state files without context_size still decode with 0.
+	raw, err := json.Marshal(state)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var withoutCtx map[string]any
+	if err := json.Unmarshal(raw, &withoutCtx); err != nil {
+		t.Fatal(err)
+	}
+	delete(withoutCtx, "context_size")
+	legacyV1, err := json.Marshal(withoutCtx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if decoded, err := decodeState(legacyV1, 9000); err != nil || decoded.ContextSize != 0 {
+		t.Fatalf("expected state without context_size to decode as 0, got %+v, %v", decoded, err)
 	}
 	splashState := testState(t, 9002)
 	splashState.Engine = "splash"
@@ -66,6 +84,7 @@ func TestInstanceStateRoundTripAndValidation(t *testing.T) {
 		{"executable", func(s *instanceState) { s.Identity.Executable = "relative" }},
 		{"exec_path", func(s *instanceState) { s.Identity.ExecPath = "relative" }},
 		{"status", func(s *instanceState) { s.Status = "invalid" }},
+		{"context_size", func(s *instanceState) { s.ContextSize = -1 }},
 		{"stop-owner", func(s *instanceState) { s.Status = "stopping" }},
 		{"engine", func(s *instanceState) { s.Engine = "vllm" }},
 	} {
@@ -112,7 +131,7 @@ func TestCorruptAndConflictingStateIsNotDiscarded(t *testing.T) {
 	if err := Stop(port); err == nil {
 		t.Fatal("corrupt state should fail")
 	}
-	if _, err := startBackgroundForEngine(testBinary(t), nil, "", "", port); err == nil {
+	if _, err := startBackgroundForEngine(testBinary(t), nil, LaunchOptions{Port: port}); err == nil {
 		t.Fatal("launch should not overwrite corrupt state")
 	}
 	if got, err := os.ReadFile(path); err != nil || string(got) != string(data) {

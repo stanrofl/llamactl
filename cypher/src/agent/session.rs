@@ -14,7 +14,7 @@ use serde::{Deserialize, Serialize};
 use crate::config::{
     builtin_presets, AgentMode, DEFAULT_AGENT_SYSTEM_PROMPT, DEFAULT_CHAT_SYSTEM_PROMPT,
 };
-use crate::llm::Message;
+use crate::llm::{Message, PromptContext, UserPrompt};
 use crate::tools::ToolRegistry;
 
 const ELIDED: &str = "[output elided to fit the history budget]";
@@ -51,6 +51,73 @@ enum LogRecord {
     },
 }
 
+fn parse_log_record(line: &str) -> serde_json::Result<LogRecord> {
+    let mut record = serde_json::from_str(line)
+        .or_else(|_| serde_json::from_str(line).map(|message| LogRecord::Message { message }))?;
+    if let LogRecord::Message {
+        message: Message::User(prompt),
+    } = &mut record
+    {
+        if prompt.context.is_none() && prompt.content.contains("<attached_file ") {
+            restore_legacy_files(prompt);
+        }
+    }
+    Ok(record)
+}
+
+pub(crate) fn mention_paths(prompt: &str) -> impl Iterator<Item = &str> {
+    prompt.split_whitespace().filter_map(|token| {
+        let path = token
+            .strip_prefix('@')?
+            .trim_end_matches([',', '.', ';', ':', ')', ']']);
+        (!path.is_empty()).then_some(path)
+    })
+}
+
+// Older logs stored /attach blocks before the prompt and @file blocks after it.
+fn restore_legacy_files(prompt: &mut UserPrompt) {
+    fn block(text: &str) -> Option<(&str, &str, &str)> {
+        let (path, rest) = text
+            .strip_prefix("<attached_file path=\"")?
+            .split_once("\">\n")?;
+        let (body, tail) = rest.split_once("\n</attached_file>\n")?;
+        Some((path, body, tail))
+    }
+
+    let mut text = prompt.content.as_str();
+    let mut context = PromptContext::default();
+    while let Some((path, body, tail)) = block(text) {
+        let Some(rest) = tail.strip_prefix('\n') else {
+            break;
+        };
+        context.attachments.push((path.to_owned(), body.to_owned()));
+        text = rest;
+    }
+    if let Some(index) = text.find("\n\n<attached_file path=\"") {
+        let original = &text[..index];
+        let paths: HashSet<_> = mention_paths(original)
+            .map(|path| path.replace('\\', "/").trim_start_matches("./").to_owned())
+            .collect();
+        let mut suffix = &text[index + 2..];
+        while let Some((path, body, rest)) = block(suffix) {
+            if !paths.contains(path) {
+                break;
+            }
+            context.mentions.push((path.to_owned(), body.to_owned()));
+            suffix = rest;
+        }
+        if suffix.is_empty() {
+            text = original;
+        } else {
+            context.mentions.clear();
+        }
+    }
+    if !context.attachments.is_empty() || !context.mentions.is_empty() {
+        prompt.content = text.to_owned();
+        prompt.context = Some(context);
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SessionSummary {
     pub id: String,
@@ -61,6 +128,33 @@ pub struct SessionSummary {
     pub mode: Option<AgentMode>,
     pub message_count: usize,
     pub preview: String,
+}
+
+#[derive(Clone, Debug, Default)]
+struct PersistenceStatus {
+    active_error: Option<String>,
+    pending_warning: Option<String>,
+    last_reported: Option<String>,
+}
+
+impl PersistenceStatus {
+    fn record_failure(&mut self, key: String, message: String) {
+        self.active_error = Some(message.clone());
+        if self.last_reported.as_deref() != Some(key.as_str()) {
+            self.last_reported = Some(key);
+            self.pending_warning = Some(message);
+        }
+    }
+
+    fn take_warning(&mut self) -> Option<String> {
+        self.pending_warning.take()
+    }
+
+    fn clear(&mut self) {
+        self.active_error = None;
+        self.pending_warning = None;
+        self.last_reported = None;
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -82,6 +176,7 @@ pub struct Session {
     last_usage: Option<(usize, usize)>,
     compacted_prefix_end: usize,
     persistence: Option<SessionPersistence>,
+    persistence_status: PersistenceStatus,
 }
 
 impl Session {
@@ -103,6 +198,7 @@ impl Session {
             last_usage: None,
             compacted_prefix_end: 0,
             persistence: None,
+            persistence_status: PersistenceStatus::default(),
         }
     }
 
@@ -116,17 +212,31 @@ impl Session {
         self.last_usage = None;
     }
 
-    /// Returns messages for an LLM request, injecting `extra_system_context` into the system
-    /// message without mutating `self.history` or the persisted JSONL log.
+    /// Inject system context and file snapshots only into the model-facing messages.
     pub fn request_messages(&self) -> Cow<'_, [Message]> {
-        let Some(extra) = self
+        let extra = self
             .extra_system_context
             .as_deref()
-            .filter(|s| !s.is_empty())
-        else {
+            .filter(|s| !s.is_empty());
+        if extra.is_none()
+            && !self
+                .history
+                .iter()
+                .any(|m| matches!(m, Message::User(p) if p.context.is_some()))
+        {
             return Cow::Borrowed(&self.history);
+        }
+        let mut messages: Vec<_> = self
+            .history
+            .iter()
+            .map(|message| match message {
+                Message::User(prompt) => Message::User(prompt.model_content().into_owned().into()),
+                other => other.clone(),
+            })
+            .collect();
+        let Some(extra) = extra else {
+            return Cow::Owned(messages);
         };
-        let mut messages = self.history.clone();
         if let Some(Message::System { content }) = messages.first_mut() {
             if content.is_empty() {
                 *content = extra.to_owned();
@@ -165,8 +275,10 @@ impl Session {
         if let Some(persistence) = &mut self.persistence {
             persistence.mode = mode;
             if let Some(path) = &persistence.path {
-                if let Ok(mut file) = open_append_private(path) {
-                    let _ = write_record(&mut file, &LogRecord::Mode { mode });
+                if let Err(error) = append_record(path, &LogRecord::Mode { mode }) {
+                    let message = format_persistence_warning(&error);
+                    let key = persistence_error_key("append", path, &error);
+                    self.persistence_status.record_failure(key, message);
                 }
             }
         }
@@ -197,29 +309,28 @@ impl Session {
             );
         }
         let has_system = matches!(self.history.first(), Some(Message::System { .. }));
-        if !had_system && has_system {
-            if self.compacted_prefix_end > 0 {
-                self.compacted_prefix_end += 1;
-            }
-            if let Some(persistence) = &mut self.persistence {
-                if persistence.path.is_some() {
-                    persistence.disk_message_count += 1;
-                }
-            }
+        if !had_system && has_system && self.compacted_prefix_end > 0 {
+            self.compacted_prefix_end += 1;
         } else if had_system && !has_system {
             self.compacted_prefix_end = self.compacted_prefix_end.saturating_sub(1);
-            if let Some(persistence) = &mut self.persistence {
-                if persistence.path.is_some() {
-                    persistence.disk_message_count =
-                        persistence.disk_message_count.saturating_sub(1);
-                }
-            }
         }
         self.last_usage = None;
-        if let Some(persistence) = &self.persistence {
+        if let Some(persistence) = &mut self.persistence {
             if let Some(path) = &persistence.path {
-                if let Ok(mut file) = open_append_private(path) {
-                    let _ = write_record(&mut file, &LogRecord::SystemPrompt { content: prompt });
+                match append_record(path, &LogRecord::SystemPrompt { content: prompt }) {
+                    Ok(()) => {
+                        if !had_system && has_system {
+                            persistence.disk_message_count += 1;
+                        } else if had_system && !has_system {
+                            persistence.disk_message_count =
+                                persistence.disk_message_count.saturating_sub(1);
+                        }
+                    }
+                    Err(error) => {
+                        let message = format_persistence_warning(&error);
+                        let key = persistence_error_key("append", path, &error);
+                        self.persistence_status.record_failure(key, message);
+                    }
                 }
             }
         }
@@ -261,13 +372,13 @@ impl Session {
         let search_start = self.compacted_prefix_end.min(self.history.len());
         let rel_idx = self.history[search_start..]
             .iter()
-            .rposition(|m| matches!(m, Message::User { .. }))?;
+            .rposition(|m| matches!(m, Message::User(_)))?;
         let last_user_idx = search_start + rel_idx;
         if last_user_idx + 1 >= self.history.len() {
             return None;
         }
         let prompt = match &self.history[last_user_idx] {
-            Message::User { content } => content.clone(),
+            Message::User(prompt) => prompt.content.clone(),
             _ => return None,
         };
         let dropped = self.history.len() - (last_user_idx + 1);
@@ -278,19 +389,17 @@ impl Session {
     }
 
     /// Removes the most recent user turn (that user message and everything after it)
-    /// and returns its text (useful for `/edit` or `/undo`).
-    pub fn rewind_last_user_turn(&mut self) -> Option<String> {
+    /// and returns the original input and any file snapshots.
+    pub fn rewind_last_user_turn(&mut self) -> Option<UserPrompt> {
         let search_start = self.compacted_prefix_end.min(self.history.len());
         let rel_idx = self.history[search_start..]
             .iter()
-            .rposition(|m| matches!(m, Message::User { .. }))?;
+            .rposition(|m| matches!(m, Message::User(_)))?;
         let last_user_idx = search_start + rel_idx;
-        let prompt = match &self.history[last_user_idx] {
-            Message::User { content } => content.clone(),
-            _ => return None,
-        };
         let dropped = self.history.len() - last_user_idx;
-        self.history.truncate(last_user_idx);
+        let Some(Message::User(prompt)) = self.history.drain(last_user_idx..).next() else {
+            unreachable!("the last user message was located above")
+        };
         self.last_usage = None;
         self.record_rewind_dropped(dropped);
         Some(prompt)
@@ -299,11 +408,14 @@ impl Session {
     fn record_rewind_dropped(&mut self, dropped: usize) {
         if let Some(persistence) = &mut self.persistence {
             if let Some(path) = &persistence.path {
-                persistence.disk_message_count =
-                    persistence.disk_message_count.saturating_sub(dropped);
-                let keep = persistence.disk_message_count;
-                if let Ok(mut file) = open_append_private(path) {
-                    let _ = write_record(&mut file, &LogRecord::Rewind { keep });
+                let keep = persistence.disk_message_count.saturating_sub(dropped);
+                match append_record(path, &LogRecord::Rewind { keep }) {
+                    Ok(()) => persistence.disk_message_count = keep,
+                    Err(error) => {
+                        let message = format_persistence_warning(&error);
+                        let key = persistence_error_key("append", path, &error);
+                        self.persistence_status.record_failure(key, message);
+                    }
                 }
             }
         }
@@ -327,6 +439,25 @@ impl Session {
         self
     }
 
+    /// Records that session persistence could not be initialized while continuing in memory.
+    pub fn with_persistence_unavailable(mut self, reason: impl Into<String>) -> Self {
+        let message = format!(
+            "Session persistence unavailable (continuing in memory): {}",
+            reason.into()
+        );
+        self.persistence_status
+            .record_failure(message.clone(), message);
+        self
+    }
+
+    pub fn persistence_error(&self) -> Option<&str> {
+        self.persistence_status.active_error.as_deref()
+    }
+
+    pub fn take_persistence_warning(&mut self) -> Option<String> {
+        self.persistence_status.take_warning()
+    }
+
     /// Reloads a prior `.jsonl` session and continues appending new messages to it.
     pub fn load(
         path: &Path,
@@ -347,52 +478,47 @@ impl Session {
             if trimmed.is_empty() {
                 continue;
             }
-            if let Ok(record) = serde_json::from_str::<LogRecord>(trimmed) {
-                match record {
-                    LogRecord::Meta {
-                        workspace: ws,
-                        model: m,
-                        mode: md,
-                        ..
-                    } => {
-                        if workspace.is_none() {
-                            workspace = ws.map(PathBuf::from);
-                        }
-                        if model.is_none() {
-                            model = m;
-                        }
-                        if let Some(md) = md {
-                            mode = md;
-                        }
+            let record = parse_log_record(trimmed).with_context(|| {
+                format!(
+                    "invalid JSONL record at {} line {}",
+                    path.display(),
+                    index + 1
+                )
+            })?;
+            match record {
+                LogRecord::Meta {
+                    workspace: ws,
+                    model: m,
+                    mode: md,
+                    ..
+                } => {
+                    if workspace.is_none() {
+                        workspace = ws.map(PathBuf::from);
                     }
-                    LogRecord::Message { message } => history.push(message),
-                    LogRecord::Mode { mode: md } => mode = md,
-                    LogRecord::SystemPrompt { content } => {
-                        if content.is_empty() {
-                            if matches!(history.first(), Some(Message::System { .. })) {
-                                history.remove(0);
-                            }
-                        } else if let Some(Message::System { content: existing }) =
-                            history.first_mut()
-                        {
-                            *existing = content;
-                        } else {
-                            history.insert(0, Message::System { content });
-                        }
+                    if model.is_none() {
+                        model = m;
                     }
-                    LogRecord::Rewind { keep } => {
-                        history.truncate(keep.min(history.len()));
+                    if let Some(md) = md {
+                        mode = md;
                     }
                 }
-            } else {
-                let message: Message = serde_json::from_str(trimmed).with_context(|| {
-                    format!(
-                        "invalid JSONL record at {} line {}",
-                        path.display(),
-                        index + 1
-                    )
-                })?;
-                history.push(message);
+                LogRecord::Message { message } => history.push(message),
+                LogRecord::Mode { mode: md } => mode = md,
+                LogRecord::SystemPrompt { content } => {
+                    if content.is_empty() {
+                        if matches!(history.first(), Some(Message::System { .. })) {
+                            history.remove(0);
+                        }
+                    } else if let Some(Message::System { content: existing }) = history.first_mut()
+                    {
+                        *existing = content;
+                    } else {
+                        history.insert(0, Message::System { content });
+                    }
+                }
+                LogRecord::Rewind { keep } => {
+                    history.truncate(keep.min(history.len()));
+                }
             }
         }
 
@@ -426,6 +552,7 @@ impl Session {
                 mode,
                 disk_message_count,
             }),
+            persistence_status: PersistenceStatus::default(),
         })
     }
 
@@ -436,7 +563,13 @@ impl Session {
     }
 
     /// Appends a message to in-memory history and persists it to the append-only `.jsonl` log.
-    pub fn push_message(&mut self, message: Message) {
+    pub fn push_message(&mut self, mut message: Message) {
+        // Distinguish literal markup in new prompts from legacy inline attachments.
+        if let Message::User(prompt) = &mut message {
+            if prompt.context.is_none() && prompt.content.contains("<attached_file ") {
+                prompt.context = Some(PromptContext::default());
+            }
+        }
         self.append_to_log(&message);
         self.history.push(message);
     }
@@ -446,41 +579,66 @@ impl Session {
             return;
         };
         if persistence.path.is_none() {
-            let Ok((path, mut file)) = create_session_file(
+            let (path, mut file) = match create_session_file(
                 &persistence.dir,
                 persistence.workspace.as_deref(),
                 persistence.model.as_deref(),
                 persistence.mode,
-            ) else {
-                return;
+            ) {
+                Ok(created) => created,
+                Err(error) => {
+                    let message = format_persistence_warning(&error);
+                    let key = persistence_error_key("create", &persistence.dir, &error);
+                    self.persistence_status.record_failure(key, message);
+                    return;
+                }
             };
-            for existing in &self.history {
-                let _ = write_record(
+            let mut written = 0usize;
+            let mut write_error = None;
+            for existing in self.history.iter().chain(std::iter::once(message)) {
+                match write_record(
                     &mut file,
                     &LogRecord::Message {
                         message: existing.clone(),
                     },
-                );
+                )
+                .with_context(|| format!("cannot write session file {}", path.display()))
+                {
+                    Ok(()) => written += 1,
+                    Err(error) => {
+                        write_error = Some(error);
+                        break;
+                    }
+                }
             }
-            let _ = write_record(
-                &mut file,
-                &LogRecord::Message {
-                    message: message.clone(),
-                },
-            );
             persistence.path = Some(path);
-            persistence.disk_message_count = self.history.len() + 1;
+            persistence.disk_message_count = written;
+            if let Some(error) = write_error {
+                let message = format_persistence_warning(&error);
+                let key = persistence_error_key(
+                    "append",
+                    persistence.path.as_deref().unwrap_or(&persistence.dir),
+                    &error,
+                );
+                self.persistence_status.record_failure(key, message);
+            } else {
+                self.persistence_status.clear();
+            }
             return;
         }
         if let Some(path) = &persistence.path {
-            if let Ok(mut file) = open_append_private(path) {
-                let _ = write_record(
-                    &mut file,
-                    &LogRecord::Message {
-                        message: message.clone(),
-                    },
-                );
-                persistence.disk_message_count += 1;
+            match append_record(
+                path,
+                &LogRecord::Message {
+                    message: message.clone(),
+                },
+            ) {
+                Ok(()) => persistence.disk_message_count += 1,
+                Err(error) => {
+                    let message = format_persistence_warning(&error);
+                    let key = persistence_error_key("append", path, &error);
+                    self.persistence_status.record_failure(key, message);
+                }
             }
         }
     }
@@ -531,6 +689,7 @@ impl Session {
         if let Some(persistence) = &mut self.persistence {
             persistence.path = None;
             persistence.disk_message_count = 0;
+            self.persistence_status.clear();
         }
     }
 
@@ -562,7 +721,7 @@ impl Session {
                 }
             }
         }
-        let is_user = |message: &Message| matches!(message, Message::User { .. });
+        let is_user = |message: &Message| matches!(message, Message::User(_));
         while total > target {
             let Some(start) = self.history.iter().position(is_user) else {
                 return;
@@ -594,7 +753,8 @@ pub fn estimate_tokens(messages: &[Message]) -> usize {
 
 pub fn message_chars(message: &Message) -> usize {
     16 + match message {
-        Message::System { content } | Message::User { content } => content.chars().count(),
+        Message::System { content } => content.chars().count(),
+        Message::User(prompt) => prompt.model_content().chars().count(),
         Message::Assistant {
             content,
             reasoning_content,
@@ -727,7 +887,7 @@ fn summarize_session(path: &Path) -> Result<SessionSummary> {
         if trimmed.is_empty() {
             continue;
         }
-        if let Ok(record) = serde_json::from_str::<LogRecord>(trimmed) {
+        if let Ok(record) = parse_log_record(trimmed) {
             match record {
                 LogRecord::Meta {
                     id: meta_id,
@@ -749,8 +909,8 @@ fn summarize_session(path: &Path) -> Result<SessionSummary> {
                 LogRecord::Message { message } => {
                     message_count += 1;
                     if preview.is_empty() {
-                        if let Message::User { content } = message {
-                            preview = preview_text(&content);
+                        if let Message::User(prompt) = message {
+                            preview = preview_text(&prompt.content);
                         }
                     }
                 }
@@ -758,13 +918,6 @@ fn summarize_session(path: &Path) -> Result<SessionSummary> {
                 LogRecord::SystemPrompt { .. } => {}
                 LogRecord::Rewind { keep } => {
                     message_count = message_count.min(keep);
-                }
-            }
-        } else if let Ok(message) = serde_json::from_str::<Message>(trimmed) {
-            message_count += 1;
-            if preview.is_empty() {
-                if let Message::User { content } = message {
-                    preview = preview_text(&content);
                 }
             }
         }
@@ -824,7 +977,8 @@ fn create_session_file(
                     model: model.map(str::to_owned),
                     mode: Some(mode),
                 };
-                write_record(&mut file, &meta)?;
+                write_record(&mut file, &meta)
+                    .with_context(|| format!("cannot write session file {}", path.display()))?;
                 return Ok((path, file));
             }
             Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
@@ -882,6 +1036,22 @@ fn open_append_private(path: &Path) -> std::io::Result<File> {
     options.open(path)
 }
 
+fn format_persistence_warning(error: &anyhow::Error) -> String {
+    format!("Session persistence failed (continuing in memory): {error:#}")
+}
+
+fn persistence_error_key(op: &str, target: &Path, error: &anyhow::Error) -> String {
+    format!("{op}:{}:{}", target.display(), error.root_cause())
+}
+
+fn append_record(path: &Path, record: &LogRecord) -> Result<()> {
+    let mut file = open_append_private(path)
+        .with_context(|| format!("cannot open session file {}", path.display()))?;
+    write_record(&mut file, record)
+        .with_context(|| format!("cannot write session file {}", path.display()))?;
+    Ok(())
+}
+
 fn write_record(file: &mut File, record: &LogRecord) -> Result<()> {
     serde_json::to_writer(&mut *file, record)?;
     file.write_all(b"\n")?;
@@ -914,7 +1084,8 @@ fn format_utc_stamp(unix_secs: u64) -> String {
 fn message_bytes(message: &Message) -> usize {
     FRAMING_BYTES
         + match message {
-            Message::System { content } | Message::User { content } => content.len(),
+            Message::System { content } => content.len(),
+            Message::User(prompt) => prompt.model_content().len(),
             Message::Assistant {
                 content,
                 reasoning_content,
@@ -957,9 +1128,7 @@ mod tests {
 
     fn tool_turn(prompt: &str, id: &str, output: &str) -> [Message; 3] {
         [
-            Message::User {
-                content: prompt.into(),
-            },
+            Message::User(prompt.into()),
             Message::Assistant {
                 content: None,
                 reasoning_content: None,
@@ -1006,13 +1175,57 @@ mod tests {
     fn clear_keeps_only_the_system_prompt() {
         for prompt in ["system", ""] {
             let mut session = Session::new(prompt, ToolRegistry::default());
-            session.history.push(Message::User {
-                content: "hi".into(),
-            });
+            session.history.push(Message::User("hi".into()));
             session.clear();
             let expected: Vec<_> = Session::new(prompt, ToolRegistry::default()).history;
             assert_eq!(session.history, expected);
         }
+    }
+
+    #[test]
+    fn legacy_expanded_prompts_restore_without_changing_the_model_input() {
+        let temp = TempWorkspace::new();
+        let path = temp.0.join("old.jsonl");
+        let original = "Check @one and @two";
+        let expanded = format!("<attached_file path=\"notes\">\nreference\n</attached_file>\n\n{original}\n\n<attached_file path=\"one\">\na\n</attached_file>\n<attached_file path=\"two\">\nb\n</attached_file>\n");
+        let message = serde_json::json!({"role":"user","content":expanded});
+        for record in [
+            message.clone(),
+            serde_json::json!({"type":"message","message":message}),
+        ] {
+            fs::write(&path, record.to_string()).unwrap();
+            let mut session = Session::load(&path, ToolRegistry::default(), None).unwrap();
+            assert_eq!(
+                serde_json::to_value(&session.request_messages()[0]).unwrap(),
+                message
+            );
+            assert_eq!(
+                estimate_tokens(&session.history),
+                estimate_tokens(&session.request_messages())
+            );
+            assert_eq!(
+                message_bytes(&session.history[0]),
+                message_bytes(&session.request_messages()[0])
+            );
+            let prompt = session.rewind_last_user_turn().unwrap();
+            assert_eq!(prompt.content, original);
+            let context = prompt.context.unwrap();
+            assert_eq!(context.attachments, [("notes".into(), "reference".into())]);
+            assert_eq!(context.mentions.len(), 2);
+        }
+    }
+
+    #[test]
+    fn literal_attachment_markup_in_new_prompts_survives_resume() {
+        let temp = TempWorkspace::new();
+        let mut session =
+            Session::new("", ToolRegistry::default()).with_persistence(temp.0.clone(), None, None);
+        let literal =
+            "<attached_file path=\"example\">\ntext\n</attached_file>\n\nExplain this format";
+        session.push_message(Message::User(literal.into()));
+        let mut loaded =
+            Session::load(session.log_path().unwrap(), ToolRegistry::default(), None).unwrap();
+        assert_eq!(loaded.rewind_last_user_turn().unwrap().content, literal);
     }
 
     #[test]
@@ -1026,9 +1239,7 @@ mod tests {
         );
         assert!(session.log_path().is_none());
 
-        session.push_message(Message::User {
-            content: "first task".into(),
-        });
+        session.push_message(Message::User("first task".into()));
         session.push_message(Message::Assistant {
             content: Some("working".into()),
             reasoning_content: None,
@@ -1048,9 +1259,7 @@ mod tests {
         }
 
         // Mutating history in memory via fit_history must not alter the on-disk log.
-        session.push_message(Message::User {
-            content: "second task".into(),
-        });
+        session.push_message(Message::User("second task".into()));
         session.push_message(Message::Assistant {
             content: Some("done".into()),
             reasoning_content: None,
@@ -1073,24 +1282,18 @@ mod tests {
 
         let mut resumed = Session::load(&path, ToolRegistry::default(), None).unwrap();
         assert_eq!(resumed.history.len(), 5);
-        resumed.push_message(Message::User {
-            content: "follow up".into(),
-        });
+        resumed.push_message(Message::User("follow up".into()));
         let reloaded = Session::load(&path, ToolRegistry::default(), None).unwrap();
         assert_eq!(reloaded.history.len(), 6);
         assert_eq!(
             reloaded.history.last().unwrap(),
-            &Message::User {
-                content: "follow up".into()
-            }
+            &Message::User("follow up".into())
         );
 
         // Clearing rotates away from the old file so its log stays intact.
         resumed.clear();
         assert!(resumed.log_path().is_none());
-        resumed.push_message(Message::User {
-            content: "fresh".into(),
-        });
+        resumed.push_message(Message::User("fresh".into()));
         assert_ne!(resumed.log_path().unwrap(), path);
         assert_eq!(list_sessions(&sessions_dir).unwrap().len(), 2);
     }
@@ -1099,15 +1302,11 @@ mod tests {
     fn tracks_reported_and_estimated_tokens() {
         let mut session = Session::new("sys", ToolRegistry::default());
         assert!(estimate_tokens(&session.history) > 0);
-        session.push_message(Message::User {
-            content: "a".repeat(350),
-        });
+        session.push_message(Message::User("a".repeat(350).into()));
         assert!(session.current_tokens() >= 100);
         session.record_usage(500, Some(25));
         assert_eq!(session.current_tokens(), 525);
-        session.push_message(Message::User {
-            content: "b".repeat(70),
-        });
+        session.push_message(Message::User("b".repeat(70).into()));
         assert!(session.current_tokens() > 525);
     }
 
@@ -1137,9 +1336,7 @@ mod tests {
             .with_extra_system_context(Some(
                 "<environment_context>\nos: test\n</environment_context>".into(),
             ));
-        session.push_message(Message::User {
-            content: "hello".into(),
-        });
+        session.push_message(Message::User("hello".into()));
 
         assert_eq!(session.system_prompt(), Some(DEFAULT_AGENT_SYSTEM_PROMPT));
         assert!(session.sync_default_system_prompt(AgentMode::Chat));
@@ -1187,17 +1384,17 @@ mod tests {
         assert!(session
             .history
             .iter()
-            .all(|m| !matches!(m, Message::User { content } if content == "turn 1")));
+            .all(|m| !matches!(m, Message::User(p) if p.content == "turn 1")));
 
         assert_eq!(session.prepare_retry().as_deref(), Some("turn 3"));
-        assert_eq!(session.rewind_last_user_turn().as_deref(), Some("turn 3"));
+        assert_eq!(session.rewind_last_user_turn().unwrap().content, "turn 3");
 
         let reloaded = Session::load(&path, ToolRegistry::default(), None).unwrap();
         let user_prompts: Vec<&str> = reloaded
             .history
             .iter()
             .filter_map(|m| match m {
-                Message::User { content } => Some(content.as_str()),
+                Message::User(prompt) => Some(prompt.content.as_str()),
                 _ => None,
             })
             .collect();
@@ -1206,5 +1403,116 @@ mod tests {
             reloaded.history.last(),
             Some(Message::Assistant { content: Some(reply), .. }) if reply == "done 2"
         ));
+    }
+
+    #[test]
+    fn blocked_sessions_dir_warns_deduplicates_and_recovers_on_subsequent_write() {
+        let temp = TempWorkspace::new();
+        let sessions_dir = temp.0.join("sessions-blocker");
+        fs::write(&sessions_dir, "not a directory").unwrap();
+
+        let mut session = Session::new("sys", ToolRegistry::default()).with_persistence(
+            sessions_dir.clone(),
+            Some(temp.0.clone()),
+            Some("local".into()),
+        );
+        session.push_message(Message::User("first".into()));
+        assert!(session.log_path().is_none());
+        assert_eq!(session.history.len(), 2);
+        let warning = session
+            .take_persistence_warning()
+            .expect("initial failure should emit a warning");
+        assert!(warning.contains("Session persistence failed"), "{warning}");
+        assert!(session.persistence_error().is_some());
+
+        // Identical repeat failure should not re-emit a warning while staying in error state.
+        session.push_message(Message::Assistant {
+            content: Some("reply".into()),
+            reasoning_content: None,
+            tool_calls: vec![],
+        });
+        assert!(session.take_persistence_warning().is_none());
+        assert!(session.persistence_error().is_some());
+        assert_eq!(session.history.len(), 3);
+
+        // Removing the blocker allows subsequent writes to recover and flush full history.
+        fs::remove_file(&sessions_dir).unwrap();
+        session.push_message(Message::User("second".into()));
+        let path = session
+            .log_path()
+            .expect("recovered session log")
+            .to_path_buf();
+        assert!(session.persistence_error().is_none());
+        assert!(session.take_persistence_warning().is_none());
+        let reloaded = Session::load(&path, ToolRegistry::default(), None).unwrap();
+        assert_eq!(reloaded.history.len(), 4);
+    }
+
+    #[test]
+    fn mutation_and_append_failures_preserve_disk_count_and_clear_semantics() {
+        use crate::config::AgentMode;
+
+        let temp = TempWorkspace::new();
+        let sessions_dir = temp.0.join("sessions");
+        let mut session = Session::new("sys", ToolRegistry::default()).with_persistence(
+            sessions_dir.clone(),
+            Some(temp.0.clone()),
+            Some("local".into()),
+        );
+        session.push_message(Message::User("first".into()));
+        session.push_message(Message::Assistant {
+            content: Some("answer".into()),
+            reasoning_content: None,
+            tool_calls: vec![],
+        });
+        let path = session.log_path().unwrap().to_path_buf();
+        let initial_disk_count = session.persistence.as_ref().unwrap().disk_message_count;
+
+        // Replace the log file with a directory so every open_append_private call fails.
+        fs::remove_file(&path).unwrap();
+        fs::create_dir(&path).unwrap();
+
+        session.push_message(Message::User("second".into()));
+        assert!(session.take_persistence_warning().is_some());
+        assert_eq!(
+            session.persistence.as_ref().unwrap().disk_message_count,
+            initial_disk_count
+        );
+
+        session.set_mode(AgentMode::Chat);
+        assert_eq!(session.mode(), AgentMode::Chat);
+        assert!(session.persistence_error().is_some());
+
+        session.set_system_prompt("new sys");
+        assert_eq!(session.system_prompt(), Some("new sys"));
+        assert_eq!(
+            session.persistence.as_ref().unwrap().disk_message_count,
+            initial_disk_count
+        );
+
+        assert_eq!(session.rewind_last_user_turn().unwrap().content, "second");
+        assert_eq!(session.prepare_retry().as_deref(), Some("first"));
+        assert_eq!(session.rewind_last_user_turn().unwrap().content, "first");
+        assert_eq!(
+            session.persistence.as_ref().unwrap().disk_message_count,
+            initial_disk_count
+        );
+
+        // Clearing resets failure state when persistence is configured.
+        session.clear();
+        assert!(session.log_path().is_none());
+        assert!(session.persistence_error().is_none());
+        assert!(session.take_persistence_warning().is_none());
+
+        // Unavailable persistence without a configured directory stays active across clear().
+        let mut unavailable = Session::new("sys", ToolRegistry::default())
+            .with_persistence_unavailable("cannot determine sessions directory");
+        assert!(unavailable.persistence_error().is_some());
+        unavailable.clear();
+        assert!(unavailable.persistence_error().is_some());
+        let warning = unavailable
+            .take_persistence_warning()
+            .expect("unavailable warning should remain queued");
+        assert!(warning.contains("cannot determine sessions directory"));
     }
 }

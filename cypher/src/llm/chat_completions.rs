@@ -368,11 +368,8 @@ mod tests {
     const IDLE: Duration = Duration::from_secs(10);
 
     fn request() -> CompletionRequest<'static> {
-        static MESSAGES: LazyLock<Vec<Message>> = LazyLock::new(|| {
-            vec![Message::User {
-                content: "hello".into(),
-            }]
-        });
+        static MESSAGES: LazyLock<Vec<Message>> =
+            LazyLock::new(|| vec![Message::User("hello".into())]);
         CompletionRequest {
             model: "local",
             messages: &MESSAGES,

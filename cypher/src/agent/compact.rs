@@ -1,12 +1,12 @@
 use std::fmt::Write as _;
 
-use anyhow::{anyhow, Result};
+use anyhow::{anyhow, bail, Result};
 use futures_util::StreamExt;
 use tokio_util::sync::CancellationToken;
 
 use super::session::{estimate_tokens, Session};
 use crate::config::AgentMode;
-use crate::llm::{CompletionDelta, CompletionRequest, LlmProvider, Message};
+use crate::llm::{CompletionDelta, CompletionRequest, FinishReason, LlmProvider, Message};
 
 const AGENT_COMPACT_SYSTEM_PROMPT: &str = "\
 You are summarizing an earlier portion of an engineering conversation so work can continue seamlessly.
@@ -74,11 +74,11 @@ pub async fn compact_session(
 
     let compacted_messages = split_idx - system_end;
     let preserved_starts_with_user =
-        matches!(session.history.get(split_idx), Some(Message::User { .. }));
+        matches!(session.history.get(split_idx), Some(Message::User(_)));
 
-    let mut replacement = vec![Message::User {
-        content: format!("<compacted_history>\n{summary}\n</compacted_history>"),
-    }];
+    let mut replacement = vec![Message::User(
+        format!("<compacted_history>\n{summary}\n</compacted_history>").into(),
+    )];
     if preserved_starts_with_user {
         replacement.push(Message::Assistant {
             content: Some("Understood. Continuing from compacted context.".to_owned()),
@@ -110,7 +110,7 @@ pub(crate) fn partition_history(
 
     // Prefer splitting at a User turn boundary so complete turns stay intact.
     let user_boundaries: Vec<usize> = ((system_end + 1)..history.len())
-        .filter(|&i| matches!(history[i], Message::User { .. }))
+        .filter(|&i| matches!(history[i], Message::User(_)))
         .collect();
 
     if let Some(&split) = user_boundaries
@@ -150,8 +150,8 @@ fn format_messages_for_compaction(messages: &[Message]) -> String {
             Message::System { content } => {
                 let _ = writeln!(out, "[system]\n{content}\n");
             }
-            Message::User { content } => {
-                let _ = writeln!(out, "[user]\n{content}\n");
+            Message::User(prompt) => {
+                let _ = writeln!(out, "[user]\n{}\n", prompt.model_content());
             }
             Message::Assistant {
                 content,
@@ -197,9 +197,7 @@ async fn request_summary(
         Message::System {
             content: system_prompt.to_owned(),
         },
-        Message::User {
-            content: transcript.to_owned(),
-        },
+        Message::User(transcript.into()),
     ];
     let request = CompletionRequest {
         model,
@@ -219,16 +217,22 @@ async fn request_summary(
             _ = cancellation.cancelled() => return Err(anyhow!("compaction cancelled")),
             next = stream.next() => next,
         };
-        let Some(delta) = delta else { break };
+        let Some(delta) = delta else {
+            bail!("compaction stream ended without a finish event");
+        };
         match delta? {
             CompletionDelta::AssistantText(text) => summary.push_str(&text),
-            CompletionDelta::Finished(_) => break,
-            CompletionDelta::Reasoning(_)
-            | CompletionDelta::ToolCall { .. }
-            | CompletionDelta::Usage { .. } => {}
+            CompletionDelta::Finished(FinishReason::Stop) => return Ok(summary),
+            CompletionDelta::Finished(FinishReason::Length) => {
+                bail!("compaction summary truncated at the model output limit")
+            }
+            CompletionDelta::Finished(FinishReason::ToolCalls)
+            | CompletionDelta::ToolCall { .. } => {
+                bail!("unexpected tool call during compaction")
+            }
+            CompletionDelta::Reasoning(_) | CompletionDelta::Usage { .. } => {}
         }
     }
-    Ok(summary)
 }
 
 #[cfg(test)]
@@ -246,9 +250,7 @@ mod tests {
 
     fn turn_with_tool(user: &str, id: &str, result: &str, reply: &str) -> [Message; 4] {
         [
-            Message::User {
-                content: user.into(),
-            },
+            Message::User(user.into()),
             Message::Assistant {
                 content: None,
                 reasoning_content: None,
@@ -284,9 +286,59 @@ mod tests {
 
         let (sys_end, split) = partition_history(&history, 200).unwrap();
         assert_eq!(sys_end, 1);
-        assert!(matches!(history[split], Message::User { .. }));
+        assert!(matches!(history[split], Message::User(_)));
         // Verify no orphan Message::Tool at start of preserved slice.
         assert!(!matches!(history[split], Message::Tool { .. }));
+    }
+
+    #[tokio::test]
+    async fn incomplete_summaries_leave_history_and_usage_untouched() {
+        for (ending, expected) in [
+            (
+                vec![CompletionDelta::Finished(FinishReason::Length)],
+                "truncated",
+            ),
+            (
+                vec![CompletionDelta::Finished(FinishReason::ToolCalls)],
+                "tool call",
+            ),
+            (vec![], "without a finish"),
+            (
+                vec![
+                    CompletionDelta::ToolCall {
+                        index: 0,
+                        id: None,
+                        name: None,
+                        arguments: None,
+                    },
+                    CompletionDelta::Finished(FinishReason::Stop),
+                ],
+                "tool call",
+            ),
+        ] {
+            let mut session = Session::new("sys", ToolRegistry::default());
+            session
+                .history
+                .extend(turn_with_tool("original", "1", "details", "done"));
+            session.history.push(Message::User("continue".into()));
+            session.record_usage(900, Some(8));
+            let before = session.history.clone();
+            let mut deltas = vec![CompletionDelta::AssistantText("cut off after".into())];
+            deltas.extend(ending);
+            let provider = ScriptedProvider::new(vec![response(deltas)]);
+            let err = compact_session(
+                &provider,
+                "local",
+                &mut session,
+                1000,
+                &CancellationToken::new(),
+            )
+            .await
+            .unwrap_err();
+            assert!(err.to_string().contains(expected), "{err}");
+            assert_eq!(session.history, before);
+            assert_eq!(session.current_tokens(), 908);
+        }
     }
 
     #[tokio::test]
@@ -335,21 +387,19 @@ mod tests {
         assert!(stats.after_tokens < stats.before_tokens);
         assert!(matches!(
             &session.history[1],
-            Message::User { content } if content.contains("<compacted_history>") && content.contains("1. Primary Goal")
+            Message::User(prompt) if prompt.content.contains("<compacted_history>") && prompt.content.contains("1. Primary Goal")
         ));
         assert!(session
             .history
             .iter()
-            .any(|m| matches!(m, Message::User { content } if content == "latest")));
+            .any(|m| matches!(m, Message::User(prompt) if prompt.content == "latest")));
 
         // Verify disk JSONL log was untouched and remains full/uncompacted.
         let raw_log_after = fs::read_to_string(&log_path).unwrap();
         assert_eq!(raw_log_before, raw_log_after);
 
         // Verify new turns after compaction still append to the same JSONL log.
-        session.push_message(Message::User {
-            content: "after compact".into(),
-        });
+        session.push_message(Message::User("after compact".into()));
         let raw_log_grown = fs::read_to_string(&log_path).unwrap();
         assert!(raw_log_grown.contains("after compact"));
     }
@@ -391,9 +441,7 @@ mod tests {
         .expect("compaction should run");
 
         // Add a 4th turn, then rewind it (and verify rewinding stops before <compacted_history>).
-        session.push_message(Message::User {
-            content: "fourth".into(),
-        });
+        session.push_message(Message::User("fourth".into()));
         session.push_message(Message::Assistant {
             content: Some("done4".into()),
             reasoning_content: None,
@@ -401,8 +449,8 @@ mod tests {
         });
 
         assert_eq!(session.prepare_retry().as_deref(), Some("fourth"));
-        assert_eq!(session.rewind_last_user_turn().as_deref(), Some("fourth"));
-        assert_eq!(session.rewind_last_user_turn().as_deref(), Some("latest"));
+        assert_eq!(session.rewind_last_user_turn().unwrap().content, "fourth");
+        assert_eq!(session.rewind_last_user_turn().unwrap().content, "latest");
         assert_eq!(session.rewind_last_user_turn(), None);
 
         let reloaded = Session::load(&log_path, ToolRegistry::default(), None).unwrap();
@@ -410,7 +458,7 @@ mod tests {
             .history
             .iter()
             .filter_map(|m| match m {
-                Message::User { content } => Some(content.as_str()),
+                Message::User(prompt) => Some(prompt.content.as_str()),
                 _ => None,
             })
             .collect();

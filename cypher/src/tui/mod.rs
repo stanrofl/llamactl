@@ -1,4 +1,7 @@
 pub mod app;
+mod prompt;
+mod search;
+mod selection;
 pub mod ui;
 
 use std::collections::BTreeMap;
@@ -15,7 +18,7 @@ use async_trait::async_trait;
 use crossterm::cursor::Show;
 use crossterm::event::{
     DisableMouseCapture, EnableMouseCapture, Event, EventStream, KeyCode, KeyEvent, KeyEventKind,
-    KeyModifiers, MouseEventKind,
+    KeyModifiers, MouseButton, MouseEventKind,
 };
 #[cfg(not(windows))]
 use crossterm::event::{
@@ -36,13 +39,14 @@ use tokio::time::MissedTickBehavior;
 use tokio_util::sync::CancellationToken;
 
 use self::app::{Action, App, EntryKind, SLASH_COMMANDS};
+use self::selection::TranscriptAction;
 use crate::agent::compact;
 use crate::agent::events::{AgentError, AgentEvent};
 use crate::agent::runtime::{Agent, ApprovalDecision, ApprovalPrompt, Approver, TurnOutcome};
-use crate::agent::session::{list_sessions, resolve_session_path, Session};
+use crate::agent::session::{list_sessions, mention_paths, resolve_session_path, Session};
 use crate::cli::{build_tool_registry, new_shell};
 use crate::config::{AgentMode, PresetConfig, SandboxMode, WorkspaceConfig};
-use crate::llm::Message;
+use crate::llm::{Message, PromptContext, UserPrompt};
 use crate::tools::shell::Shell;
 use crate::tools::{Tool, ToolRegistry};
 use crate::workspace::Workspace;
@@ -180,7 +184,6 @@ pub async fn run(agent: Agent, session: Session, opts: RunOptions) -> Result<Opt
         presets: opts.presets,
         sessions_dir: opts.sessions_dir,
         shell: opts.shell,
-        pending_attachments: Vec::new(),
     };
     drive(
         &mut terminal.0,
@@ -200,7 +203,6 @@ struct TuiState {
     presets: BTreeMap<String, PresetConfig>,
     sessions_dir: Option<PathBuf>,
     shell: Option<Arc<Shell>>,
-    pending_attachments: Vec<(String, String)>,
 }
 
 impl TuiState {
@@ -263,12 +265,14 @@ where
         .shell
         .as_ref()
         .map_or(state.workspace.sandbox_mode, |s| s.sandbox_mode());
-    let (mode, current_tokens, history_snapshot) = {
-        let locked = session.lock().await;
+    let (mode, current_tokens, history_snapshot, persistence_failed, startup_warning) = {
+        let mut locked = session.lock().await;
         (
             locked.mode(),
             locked.current_tokens(),
             locked.history.clone(),
+            locked.persistence_error().is_some(),
+            locked.take_persistence_warning(),
         )
     };
     let mut app = App::new(model, state.shell_name())
@@ -276,8 +280,12 @@ where
         .with_sandbox_mode(sandbox_mode)
         .with_context_window(agent.context_window().unwrap_or(0));
     app.current_tokens = current_tokens;
+    app.persistence_failed = persistence_failed;
     if !history_snapshot.is_empty() {
         app.load_history(&history_snapshot);
+    }
+    if let Some(warning) = startup_warning {
+        app.push(EntryKind::Warning, warning);
     }
     if state.workspace.root.is_dir() {
         app.refresh_workspace_files(&state.workspace.root);
@@ -314,6 +322,7 @@ where
                     match app.key(key) {
                         Action::None => {}
                         Action::Quit => break Ok(()),
+                        Action::ToggleMouse => toggle_mouse(&mut app),
                         Action::Cancel => {
                             if let Some((token, _)) = &turn {
                                 if !token.is_cancelled() {
@@ -343,7 +352,7 @@ where
                     app.paste(&text);
                     dirty = true;
                 }
-                Some(Ok(Event::Mouse(mouse))) => {
+                Some(Ok(Event::Mouse(mouse))) if app.mouse_capture => {
                     match mouse.kind {
                         MouseEventKind::ScrollUp => {
                             app.scroll_up(3);
@@ -353,10 +362,21 @@ where
                             app.scroll_down(3);
                             dirty = true;
                         }
+                        MouseEventKind::Down(MouseButton::Left)
+                        | MouseEventKind::Drag(MouseButton::Left)
+                        | MouseEventKind::Up(MouseButton::Left) if app.approval.is_none() && app.completions().is_empty() => {
+                            match app.selection.mouse(mouse) {
+                                Some(TranscriptAction::Copy(text)) => copy_text(&mut app, &text),
+                                Some(TranscriptAction::ToggleTool(id)) => app.toggle_tool(id),
+                                None => {}
+                            }
+                            dirty = true;
+                        }
                         _ => {}
                     }
                 }
                 Some(Ok(Event::Resize(_, _))) => {
+                    app.selection = Default::default();
                     if let Err(error) = terminal.autoresize() {
                         break Err(error.into());
                     }
@@ -376,6 +396,10 @@ where
                 dirty = true;
             }
             _ = ticker.tick() => {
+                if app.notice.as_ref().is_some_and(|(_, start)| start.elapsed() >= Duration::from_secs(3)) {
+                    app.notice = None;
+                    dirty = true;
+                }
                 if turn.as_ref().is_some_and(|(_, handle)| handle.is_finished()) {
                     if let Some((_, handle)) = turn.take() {
                         if let Err(error) = handle.await {
@@ -411,7 +435,9 @@ where
                             app.push(EntryKind::Error, format!("agent task failed: {error}"));
                         }
                     }
-                    app.current_tokens = session.lock().await.current_tokens();
+                    let mut locked = session.lock().await;
+                    app.current_tokens = locked.current_tokens();
+                    sync_session_persistence(&mut app, &mut locked);
                     if app.mode == AgentMode::Agent && state.workspace.root.is_dir() {
                         app.refresh_workspace_files(&state.workspace.root);
                     }
@@ -466,15 +492,16 @@ async fn submit(
                 for (name, desc) in SLASH_COMMANDS {
                     text.push_str(&format!("  {name:<11} {desc}\n"));
                 }
-                text.push_str("Shortcuts:\n  Ctrl+T      Toggle thinking blocks\n  Ctrl+O      Toggle tool stdout/stderr\n  Tab         Complete /command or @file\n  Up/Down     Input history");
+                text.push_str("Shortcuts:\n  Ctrl+F      Find in transcript: Up/Down navigate, Esc returns\n  Ctrl+T      Toggle thinking blocks\n  Ctrl+O      Toggle all tool output\n  F3          Browse tools: Up/Down select, Enter toggles, Esc returns\n  Tab         Complete /command or @file\n  Up/Down     Browse matches or input history\n  Esc         Dismiss completions, clear input, then quit if idle\n  Ctrl+C      Cancel turn, clear idle input, or quit if empty\n  PgUp/PgDn   Scroll one transcript page\n  Draft during a turn; press Enter when idle to send.");
                 app.push(EntryKind::Status, text);
                 return SubmitOutcome::None;
             }
             "/clear" => {
-                session.lock().await.clear();
-                state.pending_attachments.clear();
-                app.current_tokens = session.lock().await.current_tokens();
+                let mut locked = session.lock().await;
+                locked.clear();
+                app.current_tokens = locked.current_tokens();
                 app.clear();
+                sync_session_persistence(app, &mut locked);
                 return SubmitOutcome::None;
             }
             "/quit" => return SubmitOutcome::Quit,
@@ -491,34 +518,14 @@ async fn submit(
                 return SubmitOutcome::None;
             }
             "/mouse" => {
-                app.mouse_capture = !app.mouse_capture;
-                if app.mouse_capture {
-                    let _ = execute!(io::stdout(), EnableMouseCapture);
-                    app.push(EntryKind::Status, "Mouse scroll capture enabled".to_owned());
-                } else {
-                    let _ = execute!(io::stdout(), DisableMouseCapture);
-                    app.push(
-                        EntryKind::Status,
-                        "Mouse capture disabled (native terminal text selection active)".to_owned(),
-                    );
-                }
+                toggle_mouse(app);
                 return SubmitOutcome::None;
             }
             "/copy" => {
                 let want_code = arg.eq_ignore_ascii_case("code");
-                let target = if want_code {
-                    app.last_assistant_code_block()
-                } else {
-                    app.last_assistant_text().map(str::to_owned)
-                };
+                let target = copy_target(&session.lock().await.history, want_code);
                 match target {
-                    Some(text) if !text.is_empty() => match copy_to_clipboard(&text) {
-                        Ok(method) => app.push(
-                            EntryKind::Status,
-                            format!("Copied {} bytes via {method}", text.len()),
-                        ),
-                        Err(err) => app.push(EntryKind::Error, format!("Copy failed: {err:#}")),
-                    },
+                    Some(text) if !text.is_empty() => copy_text(app, &text),
                     _ => app.push(
                         EntryKind::Status,
                         if want_code {
@@ -573,6 +580,7 @@ async fn submit(
                     locked.set_system_prompt(arg);
                     app.current_tokens = locked.current_tokens();
                     app.push(EntryKind::Status, "System prompt updated".to_owned());
+                    sync_session_persistence(app, &mut locked);
                 }
                 return SubmitOutcome::None;
             }
@@ -599,6 +607,7 @@ async fn submit(
                         EntryKind::Status,
                         format!("Applied preset '{arg}' ({} mode)", app.mode.as_str()),
                     );
+                    sync_session_persistence(app, &mut locked);
                 } else {
                     app.push(EntryKind::Error, format!("Unknown preset '{arg}'"));
                 }
@@ -606,13 +615,13 @@ async fn submit(
             }
             "/attach" => {
                 if arg.is_empty() {
-                    if state.pending_attachments.is_empty() {
+                    if app.pending_attachments.is_empty() {
                         app.push(
                             EntryKind::Status,
                             "Usage: /attach <workspace-path>".to_owned(),
                         );
                     } else {
-                        let names: Vec<_> = state
+                        let names: Vec<_> = app
                             .pending_attachments
                             .iter()
                             .map(|(p, _)| p.as_str())
@@ -626,7 +635,7 @@ async fn submit(
                     match read_workspace_attachment(&state.workspace.root, arg) {
                         Ok((rel, text)) => {
                             let bytes = text.len();
-                            state.pending_attachments.push((rel.clone(), text));
+                            app.pending_attachments.push((rel.clone(), text));
                             app.push(
                                 EntryKind::Status,
                                 format!("Attached {rel} ({bytes} bytes) for next message"),
@@ -725,11 +734,12 @@ async fn submit(
                                 ),
                             ));
                         }
-                        state.pending_attachments.clear();
+                        app.pending_attachments.clear();
                         app.mode = loaded_mode;
                         app.current_tokens = loaded.current_tokens();
                         app.reload_from_history(&loaded.history);
-                        *session.lock().await = loaded;
+                        let mut locked = session.lock().await;
+                        *locked = loaded;
                         app.push(
                             EntryKind::Status,
                             format!(
@@ -740,6 +750,7 @@ async fn submit(
                                 loaded_mode.as_str()
                             ),
                         );
+                        sync_session_persistence(app, &mut locked);
                     }
                     Err(err) => app.push(EntryKind::Error, format!("Resume failed: {err:#}")),
                 }
@@ -766,14 +777,11 @@ async fn submit(
                 };
                 app.reload_from_history(&history);
                 app.current_tokens = tokens;
-                return start_turn(
-                    app,
-                    agent,
-                    session,
-                    sender,
-                    prev_prompt.clone(),
-                    prev_prompt,
-                );
+                {
+                    let mut locked = session.lock().await;
+                    sync_session_persistence(app, &mut locked);
+                }
+                return start_turn(app, agent, session, sender, prev_prompt);
             }
             "/edit" => {
                 let prev_prompt = {
@@ -793,13 +801,19 @@ async fn submit(
                 };
                 app.reload_from_history(&history);
                 app.current_tokens = tokens;
-                let (restored_attachments, editable_prompt) = split_attached_files(&prev_prompt);
-                state.pending_attachments = restored_attachments;
-                app.set_textarea_text(&editable_prompt);
+                app.pending_attachments = prev_prompt
+                    .context
+                    .map(|ctx| ctx.attachments)
+                    .unwrap_or_default();
+                app.set_textarea_text(&prev_prompt.content);
                 app.push(
                     EntryKind::Status,
                     "Loaded previous prompt into input".to_owned(),
                 );
+                {
+                    let mut locked = session.lock().await;
+                    sync_session_persistence(app, &mut locked);
+                }
                 return SubmitOutcome::None;
             }
             "/undo" => {
@@ -818,6 +832,10 @@ async fn submit(
                 app.reload_from_history(&history);
                 app.current_tokens = tokens;
                 app.push(EntryKind::Status, "Removed last turn".to_owned());
+                {
+                    let mut locked = session.lock().await;
+                    sync_session_persistence(app, &mut locked);
+                }
                 return SubmitOutcome::None;
             }
             "/compact" => {
@@ -930,24 +948,20 @@ async fn submit(
         }
     }
 
-    let mut effective_prompt = String::new();
-    for (rel, body) in state.pending_attachments.drain(..) {
-        effective_prompt.push_str(&format!(
-            "<attached_file path=\"{rel}\">\n{body}\n</attached_file>\n\n"
-        ));
-    }
-    if app.mode == AgentMode::Agent {
-        let extra = expand_at_mentions(&state.workspace.root, &prompt);
-        effective_prompt.push_str(&prompt);
-        if !extra.is_empty() {
-            effective_prompt.push_str("\n\n");
-            effective_prompt.push_str(&extra);
-        }
+    let attachments = std::mem::take(&mut app.pending_attachments);
+    let mentions = if app.mode == AgentMode::Agent {
+        resolve_at_mentions(&state.workspace.root, &prompt, &attachments)
     } else {
-        effective_prompt.push_str(&prompt);
+        Vec::new()
+    };
+    let mut prompt = UserPrompt::from(prompt);
+    if !attachments.is_empty() || !mentions.is_empty() {
+        prompt.context = Some(PromptContext {
+            attachments,
+            mentions,
+        });
     }
-
-    start_turn(app, agent, session, sender, prompt, effective_prompt)
+    start_turn(app, agent, session, sender, prompt)
 }
 
 fn start_turn(
@@ -955,10 +969,9 @@ fn start_turn(
     agent: &Arc<Agent>,
     session: &Arc<Mutex<Session>>,
     sender: &mpsc::Sender<AgentEvent>,
-    display_prompt: String,
-    model_prompt: String,
+    prompt: UserPrompt,
 ) -> SubmitOutcome {
-    app.begin_turn(display_prompt);
+    app.begin_turn(prompt.content.clone());
     let token = CancellationToken::new();
     let handle = tokio::spawn({
         let agent = agent.clone();
@@ -968,11 +981,18 @@ fn start_turn(
         async move {
             let mut session = session.lock().await;
             agent
-                .run_turn(&mut session, model_prompt, sender, cancellation)
+                .run_turn(&mut session, prompt, sender, cancellation)
                 .await
         }
     });
     SubmitOutcome::Turn((token, handle))
+}
+
+fn sync_session_persistence(app: &mut App, session: &mut Session) {
+    app.persistence_failed = session.persistence_error().is_some();
+    if let Some(warning) = session.take_persistence_warning() {
+        app.push(EntryKind::Warning, warning);
+    }
 }
 
 async fn ensure_agent_shell(state: &mut TuiState) -> Result<()> {
@@ -1005,6 +1025,7 @@ async fn switch_mode(
                 active_sandbox,
             )));
             app.current_tokens = locked.current_tokens();
+            sync_session_persistence(app, &mut locked);
             if state.workspace.root.is_dir() {
                 app.refresh_workspace_files(&state.workspace.root);
             }
@@ -1017,6 +1038,7 @@ async fn switch_mode(
             locked.tools = ToolRegistry::default();
             locked.set_extra_system_context(None);
             app.current_tokens = locked.current_tokens();
+            sync_session_persistence(app, &mut locked);
             updated
         }
     };
@@ -1050,39 +1072,30 @@ fn read_workspace_attachment(root: &Path, raw: &str) -> Result<(String, String)>
     Ok((rel, text))
 }
 
-fn split_attached_files(mut text: &str) -> (Vec<(String, String)>, String) {
-    let mut attachments = Vec::new();
-    while let Some(after_open) = text.strip_prefix("<attached_file path=\"") {
-        let Some((path, rest)) = after_open.split_once("\">\n") else {
-            break;
-        };
-        let Some((body, tail)) = rest.split_once("\n</attached_file>\n\n") else {
-            break;
-        };
-        attachments.push((path.to_owned(), body.to_owned()));
-        text = tail;
-    }
-    (attachments, text.to_owned())
-}
-
-fn expand_at_mentions(root: &Path, prompt: &str) -> String {
+fn resolve_at_mentions(
+    root: &Path,
+    prompt: &str,
+    attachments: &[(String, String)],
+) -> Vec<(String, String)> {
     let Ok(ws) = Workspace::new(root) else {
-        return String::new();
+        return Vec::new();
     };
-    let mut attached = String::new();
-    let mut seen = std::collections::HashSet::new();
+    let mut mentions = Vec::new();
+    let mut seen: std::collections::HashSet<_> =
+        attachments.iter().map(|(path, _)| path.clone()).collect();
     let mut total_bytes = 0usize;
-    for token in prompt.split_whitespace() {
-        let Some(raw) = token.strip_prefix('@') else {
+    for path in mention_paths(prompt) {
+        let Ok(abs) = ws.resolve_existing(Path::new(path)) else {
             continue;
         };
-        let clean = raw.trim_end_matches([',', '.', ';', ':', ')', ']']);
-        if clean.is_empty() || !seen.insert(clean.to_owned()) {
+        let rel = abs
+            .strip_prefix(ws.root())
+            .unwrap_or(&abs)
+            .to_string_lossy()
+            .replace('\\', "/");
+        if !seen.insert(rel.clone()) {
             continue;
         }
-        let Ok(abs) = ws.resolve_existing(Path::new(clean)) else {
-            continue;
-        };
         let Ok(meta) = fs::metadata(&abs) else {
             continue;
         };
@@ -1098,20 +1111,13 @@ fn expand_at_mentions(root: &Path, prompt: &str) -> String {
         if bytes.contains(&0) {
             continue;
         }
-        let Ok(text) = std::str::from_utf8(&bytes) else {
+        let Ok(text) = String::from_utf8(bytes) else {
             continue;
         };
         total_bytes += text.len();
-        let rel = abs
-            .strip_prefix(ws.root())
-            .unwrap_or(&abs)
-            .to_string_lossy()
-            .replace('\\', "/");
-        attached.push_str(&format!(
-            "<attached_file path=\"{rel}\">\n{text}\n</attached_file>\n"
-        ));
+        mentions.push((rel, text));
     }
-    attached
+    mentions
 }
 
 fn export_markdown(root: &Path, raw: &str, history: &[Message]) -> Result<PathBuf> {
@@ -1123,8 +1129,8 @@ fn export_markdown(root: &Path, raw: &str, history: &[Message]) -> Result<PathBu
             Message::System { content } => {
                 md.push_str(&format!("_System:_ {content}\n\n---\n\n"));
             }
-            Message::User { content } => {
-                md.push_str(&format!("## You\n\n{content}\n\n"));
+            Message::User(prompt) => {
+                md.push_str(&format!("## You\n\n{}\n\n", prompt.content));
             }
             Message::Assistant {
                 content,
@@ -1149,6 +1155,54 @@ fn export_markdown(root: &Path, raw: &str, history: &[Message]) -> Result<PathBu
     }
     fs::write(&path, md.as_bytes()).with_context(|| format!("cannot write {}", path.display()))?;
     Ok(path)
+}
+
+fn toggle_mouse(app: &mut App) {
+    let result = if app.mouse_capture {
+        execute!(io::stdout(), DisableMouseCapture)
+    } else {
+        execute!(io::stdout(), EnableMouseCapture)
+    };
+    if let Err(err) = result {
+        app.notify(format!("Cannot toggle mouse capture: {err}"));
+        return;
+    }
+    app.mouse_capture = !app.mouse_capture;
+    app.selection = Default::default();
+    for entry in &mut app.entries {
+        if entry.kind == EntryKind::Assistant {
+            entry.height = None;
+        }
+    }
+    app.notify(if app.mouse_capture {
+        "Drag to copy · Wheel to scroll".into()
+    } else {
+        "Native text selection · PgUp/PgDn to scroll · F2 to restore wheel".into()
+    });
+}
+
+fn copy_target(history: &[Message], want_code: bool) -> Option<String> {
+    // The rendered transcript splits and eventually evicts long replies.
+    let text = history.iter().rev().find_map(|message| match message {
+        Message::Assistant {
+            content: Some(text),
+            ..
+        } if !text.is_empty() => Some(text),
+        _ => None,
+    })?;
+    if want_code {
+        ui::last_code_block(text)
+    } else {
+        Some(text.clone())
+    }
+}
+
+fn copy_text(app: &mut App, text: &str) {
+    app.notify(match copy_to_clipboard(text) {
+        Ok("OSC 52") => format!("Sent {} bytes to terminal clipboard via OSC 52", text.len()),
+        Ok(method) => format!("Copied {} bytes via {method}", text.len()),
+        Err(err) => format!("Copy failed: {err:#}"),
+    });
 }
 
 fn copy_to_clipboard(text: &str) -> Result<&'static str> {
@@ -1179,10 +1233,11 @@ fn copy_to_clipboard(text: &str) -> Result<&'static str> {
             .stderr(std::process::Stdio::null())
             .spawn()
         {
-            if let Some(mut stdin) = child.stdin.take() {
-                let _ = stdin.write_all(text.as_bytes());
-            }
-            if child.wait().is_ok_and(|s| s.success()) {
+            let written = child
+                .stdin
+                .take()
+                .is_some_and(|mut stdin| stdin.write_all(text.as_bytes()).is_ok());
+            if child.wait().is_ok_and(|s| s.success()) && written {
                 return Ok(cmd);
             }
         }
@@ -1362,8 +1417,20 @@ mod tests {
             presets: crate::config::builtin_presets(),
             sessions_dir: None,
             shell: None,
-            pending_attachments: Vec::new(),
         }
+    }
+
+    #[test]
+    fn copies_complete_reply_and_fenced_code_across_display_limits() {
+        let code = format!("{}\n\tend", "é".repeat(140_000));
+        let reply = format!("```txt\nfirst\n```\n\n~~~rust\n{code}\n~~~\n");
+        let history = [Message::Assistant {
+            content: Some(reply.clone()),
+            reasoning_content: None,
+            tool_calls: Vec::new(),
+        }];
+        assert_eq!(copy_target(&history, false), Some(reply));
+        assert_eq!(copy_target(&history, true), Some(code));
     }
 
     #[tokio::test]
@@ -1569,7 +1636,13 @@ mod tests {
 
     #[tokio::test]
     async fn keys_right_behind_enter_are_pasted_instead_of_submitted() {
-        let (agent, session) = idle_agent();
+        let (started, mut notified) = mpsc::unbounded_channel();
+        let provider = TwoTurns {
+            calls: AtomicUsize::new(0),
+            started,
+        };
+        let agent = Arc::new(Agent::new(Arc::new(provider), "local", 4));
+        let session = Arc::new(Mutex::new(Session::new("", ToolRegistry::default())));
         let (sender, driver) = spawn_driver(agent, session.clone(), no_approvals());
         submit(&sender, "line1");
         for character in "line2".chars() {
@@ -1577,6 +1650,10 @@ mod tests {
         }
         sender.send(Ok(Event::Paste("\r\nthird".into()))).unwrap();
         tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(session.lock().await.history.is_empty());
+        send_key(&sender, KeyCode::Enter);
+        assert_eq!(notified.recv().await, Some(1));
+        drop(session.lock().await);
         send_key(&sender, KeyCode::Esc);
 
         let app = tokio::time::timeout(Duration::from_secs(3), driver)
@@ -1584,12 +1661,7 @@ mod tests {
             .unwrap()
             .unwrap()
             .unwrap();
-        assert_eq!(app.input_text(), "line1\nline2\nthird");
-        assert!(!app
-            .entries
-            .iter()
-            .any(|entry| entry.kind == EntryKind::User));
-        assert!(session.lock().await.history.is_empty());
+        assert_eq!(app.entries[0].text, "line1\nline2\nthird");
     }
 
     #[tokio::test]
@@ -1693,17 +1765,13 @@ mod tests {
         ]));
         let agent = Arc::new(Agent::new(provider, "local", 4).with_context_window(1000));
         let mut session_val = Session::new("sys", ToolRegistry::default());
-        session_val.push_message(Message::User {
-            content: "first".into(),
-        });
+        session_val.push_message(Message::User("first".into()));
         session_val.push_message(Message::Assistant {
             content: Some("a".repeat(2000)),
             reasoning_content: None,
             tool_calls: vec![],
         });
-        session_val.push_message(Message::User {
-            content: "second".into(),
-        });
+        session_val.push_message(Message::User("second".into()));
         session_val.push_message(Message::Assistant {
             content: Some("ok".into()),
             reasoning_content: None,
@@ -1735,6 +1803,111 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn attachment_indicator_tracks_pending_files_across_commands_and_edit() {
+        let temp = crate::test_support::TempWorkspace::new();
+        fs::write(temp.0.join("notes.txt"), "attachment body").unwrap();
+        let (agent, session) = idle_agent();
+        let mut app = App::new("local".into(), "bash".into());
+        let mut state = test_state();
+        state.workspace.root = temp.0.clone();
+        let (events, _receiver) = mpsc::channel(8);
+        session.lock().await.push_message(Message::User(UserPrompt {
+            content: "revise".into(),
+            context: Some(PromptContext {
+                attachments: vec![("old.txt".into(), "original".into())],
+                mentions: Vec::new(),
+            }),
+        }));
+        let mut terminal = Terminal::new(TestBackend::new(50, 12)).unwrap();
+        for (cmd, expected) in [
+            ("/attach notes.txt", "1 attached: notes.txt"),
+            ("/attach missing", "1 attached: notes.txt"),
+            ("/help", "1 attached: notes.txt"),
+            ("/edit", "1 attached: old.txt"),
+            ("/clear", ""),
+        ] {
+            app.set_textarea_text(cmd);
+            super::submit(&mut app, &agent, &session, &events, &mut state).await;
+            terminal.draw(|frame| ui::draw(frame, &mut app)).unwrap();
+            let row: String = (0..50)
+                .map(|x| terminal.backend().buffer()[(x, 9)].symbol())
+                .collect();
+            assert_eq!(row.trim(), expected, "{cmd}");
+        }
+    }
+
+    #[tokio::test]
+    async fn retry_replays_snapshots_but_edit_resolves_mentions_once_after_resume() {
+        use crate::test_support::{response, ScriptedProvider, TempWorkspace};
+
+        let temp = TempWorkspace::new();
+        let path = temp.0.join("sample.txt");
+        fs::write(&path, "first version").unwrap();
+        fs::write(temp.0.join("fixed.txt"), "explicit snapshot").unwrap();
+        let logs = temp.0.join("sessions");
+        let provider = Arc::new(ScriptedProvider::new(
+            (0..3)
+                .map(|_| {
+                    response(vec![
+                        CompletionDelta::AssistantText("ok".into()),
+                        CompletionDelta::Finished(FinishReason::Stop),
+                    ])
+                })
+                .collect(),
+        ));
+        let agent = Arc::new(Agent::new(provider.clone(), "local", 4));
+        let session = Arc::new(Mutex::new(
+            Session::new("", ToolRegistry::default()).with_persistence(logs.clone(), None, None),
+        ));
+        let mut app = App::new("local".into(), "bash".into());
+        let mut state = test_state();
+        state.workspace.root = temp.0.clone();
+        let (events, mut receiver) = mpsc::channel(32);
+        let original = "Review @sample.txt and @./sample.txt with @fixed.txt";
+        for input in ["/attach fixed.txt", original, "/retry", "/edit", " again"] {
+            app.paste(input);
+            if let SubmitOutcome::Turn((_, task)) =
+                super::submit(&mut app, &agent, &session, &events, &mut state).await
+            {
+                task.await.unwrap().unwrap();
+                while let Ok(event) = receiver.try_recv() {
+                    app.apply(event);
+                }
+            }
+            if input == original {
+                fs::write(&path, "current version").unwrap();
+                fs::write(temp.0.join("fixed.txt"), "changed on disk").unwrap();
+                let saved = list_sessions(&logs).unwrap().pop().unwrap();
+                assert_eq!(saved.preview, original);
+                let loaded = Session::load(&saved.path, ToolRegistry::default(), None).unwrap();
+                app.reload_from_history(&loaded.history);
+                assert_eq!(app.entries[0].text, original);
+                let export = export_markdown(&temp.0, "export.md", &loaded.history).unwrap();
+                let text = fs::read_to_string(export).unwrap();
+                assert!(text.contains(original) && !text.contains("<attached_file"));
+                *session.lock().await = loaded;
+            } else if input == "/edit" {
+                assert_eq!(app.input_text(), original);
+                assert_eq!(
+                    app.pending_attachments,
+                    [("fixed.txt".into(), "explicit snapshot".into())]
+                );
+            }
+        }
+        let requests = provider.requests.lock().unwrap();
+        assert_eq!(requests.len(), 3);
+        assert_eq!(requests[0].messages, requests[1].messages);
+        for (index, suffix, version) in [(0, "", "first version"), (2, " again", "current version")]
+        {
+            let expected = format!("<attached_file path=\"fixed.txt\">\nexplicit snapshot\n</attached_file>\n\n{original}{suffix}\n\n<attached_file path=\"sample.txt\">\n{version}\n</attached_file>\n");
+            assert_eq!(
+                serde_json::to_value(&requests[index].messages).unwrap(),
+                json!([{"role":"user","content":expected}])
+            );
+        }
+    }
+
+    #[tokio::test]
     async fn chat_and_writing_commands_retry_edit_undo_attach_export_and_presets() {
         let temp = crate::test_support::TempWorkspace::new();
         fs::write(temp.0.join("notes.txt"), "reference text").unwrap();
@@ -1746,6 +1919,10 @@ mod tests {
             ]),
             crate::test_support::response(vec![
                 CompletionDelta::AssistantText("draft 2".into()),
+                CompletionDelta::Finished(FinishReason::Stop),
+            ]),
+            crate::test_support::response(vec![
+                CompletionDelta::AssistantText("draft 3".into()),
                 CompletionDelta::Finished(FinishReason::Stop),
             ]),
         ]));
@@ -1769,6 +1946,9 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(80)).await;
         submit(&sender, "/edit");
         tokio::time::sleep(Duration::from_millis(80)).await;
+        assert_eq!(session.lock().await.history.len(), 1);
+        submit(&sender, " again");
+        tokio::time::sleep(Duration::from_millis(120)).await;
         send_key(&sender, KeyCode::Esc);
 
         let app = tokio::time::timeout(Duration::from_secs(3), driver)
@@ -1777,16 +1957,19 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(app.mode, AgentMode::Chat);
-        assert_eq!(app.input_text(), "write intro");
-        assert!(session.lock().await.history.len() == 1);
+        assert!(app.pending_attachments.is_empty());
         let exported = fs::read_to_string(temp.0.join("out.md")).unwrap();
         assert!(exported.contains("draft 2"));
 
         let requests = provider.requests.lock().unwrap();
-        assert_eq!(requests.len(), 2);
+        assert_eq!(requests.len(), 3);
+        assert!(matches!(
+            &requests[2].messages[1],
+            Message::User(prompt) if prompt.content.contains("reference text") && prompt.content.ends_with("write intro again")
+        ));
         assert!(matches!(
             &requests[0].messages[1],
-            Message::User { content } if content.contains("reference text") && content.contains("write intro")
+            Message::User(prompt) if prompt.content.contains("reference text") && prompt.content.contains("write intro")
         ));
     }
 
@@ -1847,9 +2030,7 @@ mod tests {
                 Some(temp.0.clone()),
                 Some("local".into()),
             );
-        saved.push_message(Message::User {
-            content: "saved prompt".into(),
-        });
+        saved.push_message(Message::User("saved prompt".into()));
         saved.push_message(Message::Assistant {
             content: Some("saved reply".into()),
             reasoning_content: None,
@@ -1868,7 +2049,6 @@ mod tests {
             presets: crate::config::builtin_presets(),
             sessions_dir: Some(sessions_dir),
             shell: Some(initial_shell.clone()),
-            pending_attachments: Vec::new(),
         };
 
         let (sender, driver) =
@@ -1913,17 +2093,13 @@ mod tests {
         });
         let agent = Arc::new(Agent::new(provider, "local", 4).with_context_window(16_000));
         let mut session_val = Session::new("sys", ToolRegistry::default());
-        session_val.push_message(Message::User {
-            content: "first".into(),
-        });
+        session_val.push_message(Message::User("first".into()));
         session_val.push_message(Message::Assistant {
             content: Some("a".repeat(2000)),
             reasoning_content: None,
             tool_calls: vec![],
         });
-        session_val.push_message(Message::User {
-            content: "second".into(),
-        });
+        session_val.push_message(Message::User("second".into()));
         session_val.push_message(Message::Assistant {
             content: Some("ok".into()),
             reasoning_content: None,
@@ -1956,5 +2132,98 @@ mod tests {
             .entries
             .iter()
             .any(|e| e.text.contains("Turn cancelled")));
+    }
+
+    #[tokio::test]
+    async fn drive_surfaces_unavailable_persistence_warning_on_startup() {
+        let (agent, _) = idle_agent();
+        let session = Arc::new(Mutex::new(
+            Session::new("sys", ToolRegistry::default())
+                .with_persistence_unavailable("cannot determine sessions directory"),
+        ));
+        let (sender, driver) = spawn_driver(agent, session, no_approvals());
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        send_key(&sender, KeyCode::Esc);
+
+        let app = tokio::time::timeout(Duration::from_secs(3), driver)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert!(app.persistence_failed);
+        assert!(app.entries.iter().any(|entry| {
+            entry.kind == EntryKind::Warning
+                && entry.text.contains("cannot determine sessions directory")
+        }));
+    }
+
+    #[tokio::test]
+    async fn tui_turn_and_commands_surface_persistence_failures_and_clear_resets_flag() {
+        let temp = crate::test_support::TempWorkspace::new();
+        let sessions_dir = temp.0.join("sessions");
+        let mut session_val = Session::new("sys", ToolRegistry::default())
+            .with_mode(AgentMode::Agent)
+            .with_persistence(
+                sessions_dir.clone(),
+                Some(temp.0.clone()),
+                Some("local".into()),
+            );
+        session_val.push_message(Message::User("first".into()));
+        let log_path = session_val.log_path().unwrap().to_path_buf();
+        std::fs::remove_file(&log_path).unwrap();
+        std::fs::create_dir(&log_path).unwrap();
+
+        let provider = Arc::new(crate::test_support::ScriptedProvider::new(vec![
+            crate::test_support::response(vec![
+                CompletionDelta::AssistantText("still works".into()),
+                CompletionDelta::Finished(FinishReason::Stop),
+            ]),
+        ]));
+        let agent = Arc::new(Agent::new(provider, "local", 2));
+        let session = Arc::new(Mutex::new(session_val));
+        let (sender, driver) = spawn_driver(agent, session.clone(), no_approvals());
+
+        submit(&sender, "second");
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        submit(&sender, "/system updated");
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        submit(&sender, "/mode chat");
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        send_key(&sender, KeyCode::Esc);
+
+        let app = tokio::time::timeout(Duration::from_secs(3), driver)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert!(app.persistence_failed);
+        assert!(app.entries.iter().any(|entry| {
+            entry.kind == EntryKind::Warning && entry.text.contains("Session persistence failed")
+        }));
+        assert_eq!(session.lock().await.system_prompt(), Some("updated"));
+
+        let (agent2, _) = idle_agent();
+        let (sender2, driver2) = spawn_driver(agent2, session.clone(), no_approvals());
+        submit(&sender2, "/undo");
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        send_key(&sender2, KeyCode::Esc);
+        let app2 = tokio::time::timeout(Duration::from_secs(3), driver2)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert!(app2.persistence_failed);
+
+        let (agent3, _) = idle_agent();
+        let (sender3, driver3) = spawn_driver(agent3, session, no_approvals());
+        submit(&sender3, "/clear");
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        send_key(&sender3, KeyCode::Esc);
+        let app3 = tokio::time::timeout(Duration::from_secs(3), driver3)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert!(!app3.persistence_failed);
     }
 }

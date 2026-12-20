@@ -2,6 +2,7 @@ package instance
 
 import (
 	"bufio"
+	"context"
 	"errors"
 	"fmt"
 	"io"
@@ -267,12 +268,12 @@ func TestNativeDarwinStopAfterExecveAndSymlinkedUpdate(t *testing.T) {
 	t.Setenv("LLAMACTL_TEST_EXECVE_PORT", fmt.Sprintf("%d", port))
 
 	launchBinary := filepath.Join(optLink, "libexec", "python", "bin", "python3")
-	launch, err := startBackgroundForEngine(launchBinary, []string{"-test.run=^TestNativeDarwinExecveHelper$"}, "splash", "org/model", port)
+	launch, err := startBackgroundForEngine(launchBinary, []string{"-test.run=^TestNativeDarwinExecveHelper$"}, LaunchOptions{Engine: "splash", Model: "org/model", Port: port})
 	if err != nil {
 		t.Fatal(err)
 	}
 	registerProcessCleanup(t, launch.state)
-	ready, err := waitUntilReadyAt(clientURL(port), "/health", "splash", launch.exited, 10*time.Second)
+	ready, err := waitUntilReadyAt(context.Background(), clientURL(port), "/ready", "splash", launch.exited, 10*time.Second)
 	if err != nil || !ready {
 		t.Fatalf("helper did not become ready: ready=%t err=%v", ready, err)
 	}
@@ -297,8 +298,8 @@ func TestNativeDarwinStopAfterExecveAndSymlinkedUpdate(t *testing.T) {
 	}
 
 	instances, err := List()
-	if err != nil || len(instances) != 1 || instances[0].Status != "running" {
-		t.Fatalf("expected running splash instance after execve + upgrade, got %+v, err=%v", instances, err)
+	if err != nil || len(instances) != 1 || instances[0].Status != "ready" {
+		t.Fatalf("expected ready splash instance after execve + upgrade, got %+v, err=%v", instances, err)
 	}
 	if err := Stop(port); err != nil {
 		t.Fatalf("Stop failed after execve + upgrade: %v", err)

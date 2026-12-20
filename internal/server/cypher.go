@@ -1,6 +1,7 @@
 package server
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"os"
@@ -40,25 +41,27 @@ func (e *CypherExitError) Unwrap() error {
 }
 
 type cypherRunnerDeps struct {
-	findBinary    func() (string, error)
-	listInstances func() ([]InstanceInfo, error)
-	checkPort     func(int) error
-	lookupModel   func(int) string
-	startServer   func(CLIParams) error
-	stopServer    func(int) error
-	execCypher    func(binary string, args []string) error
+	findBinary      func() (string, error)
+	listInstances   func() ([]InstanceInfo, error)
+	checkPort       func(int) error
+	lookupModel     func(int) string
+	waitReady       func(port int, token string) error
+	startServer     func(CLIParams) (LaunchResult, error)
+	stopOwnedServer func(port int, token string) (bool, error)
+	execCypher      func(binary string, args []string) error
 }
 
 // RunCypher ensures a model server is available on the configured port and launches cypher.
 func RunCypher(params CypherParams) error {
 	return runCypherWithDeps(params, cypherRunnerDeps{
-		findBinary:    findCypherBinary,
-		listInstances: List,
-		checkPort:     CheckPortAvailable,
-		lookupModel:   instance.LookupModelName,
-		startServer:   Run,
-		stopServer:    Stop,
-		execCypher:    execCypherProcess,
+		findBinary:      findCypherBinary,
+		listInstances:   List,
+		checkPort:       CheckPortAvailable,
+		lookupModel:     instance.LookupModelName,
+		waitReady:       WaitUntilReady,
+		startServer:     run,
+		stopOwnedServer: StopIfOwned,
+		execCypher:      execCypherProcess,
 	})
 }
 
@@ -77,15 +80,36 @@ func runCypherWithDeps(params CypherParams, deps cypherRunnerDeps) error {
 
 	instances, _ := deps.listInstances()
 	reused := false
+	reusedContextSize := 0
 	for _, inst := range instances {
-		if inst.Port == port && inst.Status == "running" {
+		if inst.Port != port {
+			continue
+		}
+		switch inst.Status {
+		case "ready":
 			reused = true
+			reusedContextSize = inst.ContextSize
 			if strings.TrimSpace(inst.Model) != "" {
 				fallbackModel = strings.TrimSpace(inst.Model)
 			}
-			fmt.Printf("%sReusing running %s server on port %d (PID %d).%s\n", terminal.ColorCyan, inst.Engine, port, inst.PID, terminal.ColorReset)
-			break
+			fmt.Printf("%sReusing ready %s server on port %d (PID %d).%s\n", terminal.ColorCyan, inst.Engine, port, inst.PID, terminal.ColorReset)
+		case "not ready":
+			reused = true
+			reusedContextSize = inst.ContextSize
+			if strings.TrimSpace(inst.Model) != "" {
+				fallbackModel = strings.TrimSpace(inst.Model)
+			}
+			fmt.Printf("%sFound %s server on port %d (PID %d) not ready yet; waiting for it to become ready...%s\n", terminal.ColorCyan, inst.Engine, port, inst.PID, terminal.ColorReset)
+			if err := deps.waitReady(port, inst.Token); err != nil {
+				return err
+			}
+			fmt.Printf("%s%s server on port %d is ready.%s\n", terminal.ColorGreen, inst.Engine, port, terminal.ColorReset)
+		case "stopping":
+			return fmt.Errorf("managed %s server on port %d (PID %d) is currently stopping; wait for it to stop or use another --port", inst.Engine, port, inst.PID)
+		default:
+			continue
 		}
+		break
 	}
 
 	if !reused {
@@ -100,26 +124,42 @@ func runCypherWithDeps(params CypherParams, deps cypherRunnerDeps) error {
 		}
 	}
 
+	var ownedLaunch LaunchResult
 	if !reused {
 		serverParams := params.Server
 		serverParams.Verbose = false
-		if err := deps.startServer(serverParams); err != nil {
+		launch, err := deps.startServer(serverParams)
+		if err != nil {
+			if params.Ephemeral && launch.Token != "" && errors.Is(err, context.Canceled) {
+				stopped, stopErr := deps.stopOwnedServer(port, launch.Token)
+				if stopErr != nil {
+					return errors.Join(err, fmt.Errorf("stop ephemeral server on port %d: %w", port, stopErr))
+				}
+				if !stopped {
+					fmt.Printf("%sEphemeral server on port %d was already stopped or replaced; skipping cleanup.%s\n", terminal.ColorYellow, port, terminal.ColorReset)
+				}
+			}
 			return err
 		}
+		ownedLaunch = launch
 		startedByUs = true
 	}
 
-	cypherArgs := buildCypherArgs(params, deps.lookupModel(port), fallbackModel, reused)
+	cypherArgs := buildCypherArgs(params, deps.lookupModel(port), fallbackModel, reused, reusedContextSize)
 	runErr := deps.execCypher(binary, cypherArgs)
 
 	if params.Ephemeral && startedByUs {
-		if stopErr := deps.stopServer(port); stopErr != nil {
+		stopped, stopErr := deps.stopOwnedServer(port, ownedLaunch.Token)
+		if stopErr != nil {
 			var exitErr *CypherExitError
 			if errors.As(runErr, &exitErr) {
 				fmt.Fprintf(os.Stderr, "Warning: failed to stop ephemeral server on port %d: %v\n", port, stopErr)
 				return runErr
 			}
 			return errors.Join(runErr, fmt.Errorf("stop ephemeral server on port %d: %w", port, stopErr))
+		}
+		if !stopped {
+			fmt.Printf("%sEphemeral server on port %d was already stopped or replaced; skipping cleanup.%s\n", terminal.ColorYellow, port, terminal.ColorReset)
 		}
 	}
 
@@ -148,7 +188,7 @@ func resolvedServerContextSize(server CLIParams) int {
 	return 0
 }
 
-func buildCypherArgs(params CypherParams, probedModel, fallbackModel string, reused bool) []string {
+func buildCypherArgs(params CypherParams, probedModel, fallbackModel string, reused bool, reusedContextSize int) []string {
 	baseURL := fmt.Sprintf("http://localhost:%d/v1", params.Server.Port)
 	args := []string{"--base-url", baseURL}
 
@@ -163,10 +203,12 @@ func buildCypherArgs(params CypherParams, probedModel, fallbackModel string, reu
 	if !hasCypherFlag(params.Args, "--context-window") {
 		if params.Server.ContextSize != nil && *params.Server.ContextSize > 0 {
 			args = append(args, "--context-window", strconv.Itoa(*params.Server.ContextSize))
-		} else if !reused {
-			if ctxSize := resolvedServerContextSize(params.Server); ctxSize > 0 {
-				args = append(args, "--context-window", strconv.Itoa(ctxSize))
+		} else if reused {
+			if reusedContextSize > 0 {
+				args = append(args, "--context-window", strconv.Itoa(reusedContextSize))
 			}
+		} else if ctxSize := resolvedServerContextSize(params.Server); ctxSize > 0 {
+			args = append(args, "--context-window", strconv.Itoa(ctxSize))
 		}
 	}
 

@@ -130,6 +130,33 @@ pub struct SessionSummary {
     pub preview: String,
 }
 
+#[derive(Clone, Debug, Default)]
+struct PersistenceStatus {
+    active_error: Option<String>,
+    pending_warning: Option<String>,
+    last_reported: Option<String>,
+}
+
+impl PersistenceStatus {
+    fn record_failure(&mut self, key: String, message: String) {
+        self.active_error = Some(message.clone());
+        if self.last_reported.as_deref() != Some(key.as_str()) {
+            self.last_reported = Some(key);
+            self.pending_warning = Some(message);
+        }
+    }
+
+    fn take_warning(&mut self) -> Option<String> {
+        self.pending_warning.take()
+    }
+
+    fn clear(&mut self) {
+        self.active_error = None;
+        self.pending_warning = None;
+        self.last_reported = None;
+    }
+}
+
 #[derive(Clone, Debug)]
 struct SessionPersistence {
     dir: PathBuf,
@@ -149,6 +176,7 @@ pub struct Session {
     last_usage: Option<(usize, usize)>,
     compacted_prefix_end: usize,
     persistence: Option<SessionPersistence>,
+    persistence_status: PersistenceStatus,
 }
 
 impl Session {
@@ -170,6 +198,7 @@ impl Session {
             last_usage: None,
             compacted_prefix_end: 0,
             persistence: None,
+            persistence_status: PersistenceStatus::default(),
         }
     }
 
@@ -246,8 +275,10 @@ impl Session {
         if let Some(persistence) = &mut self.persistence {
             persistence.mode = mode;
             if let Some(path) = &persistence.path {
-                if let Ok(mut file) = open_append_private(path) {
-                    let _ = write_record(&mut file, &LogRecord::Mode { mode });
+                if let Err(error) = append_record(path, &LogRecord::Mode { mode }) {
+                    let message = format_persistence_warning(&error);
+                    let key = persistence_error_key("append", path, &error);
+                    self.persistence_status.record_failure(key, message);
                 }
             }
         }
@@ -278,29 +309,28 @@ impl Session {
             );
         }
         let has_system = matches!(self.history.first(), Some(Message::System { .. }));
-        if !had_system && has_system {
-            if self.compacted_prefix_end > 0 {
-                self.compacted_prefix_end += 1;
-            }
-            if let Some(persistence) = &mut self.persistence {
-                if persistence.path.is_some() {
-                    persistence.disk_message_count += 1;
-                }
-            }
+        if !had_system && has_system && self.compacted_prefix_end > 0 {
+            self.compacted_prefix_end += 1;
         } else if had_system && !has_system {
             self.compacted_prefix_end = self.compacted_prefix_end.saturating_sub(1);
-            if let Some(persistence) = &mut self.persistence {
-                if persistence.path.is_some() {
-                    persistence.disk_message_count =
-                        persistence.disk_message_count.saturating_sub(1);
-                }
-            }
         }
         self.last_usage = None;
-        if let Some(persistence) = &self.persistence {
+        if let Some(persistence) = &mut self.persistence {
             if let Some(path) = &persistence.path {
-                if let Ok(mut file) = open_append_private(path) {
-                    let _ = write_record(&mut file, &LogRecord::SystemPrompt { content: prompt });
+                match append_record(path, &LogRecord::SystemPrompt { content: prompt }) {
+                    Ok(()) => {
+                        if !had_system && has_system {
+                            persistence.disk_message_count += 1;
+                        } else if had_system && !has_system {
+                            persistence.disk_message_count =
+                                persistence.disk_message_count.saturating_sub(1);
+                        }
+                    }
+                    Err(error) => {
+                        let message = format_persistence_warning(&error);
+                        let key = persistence_error_key("append", path, &error);
+                        self.persistence_status.record_failure(key, message);
+                    }
                 }
             }
         }
@@ -378,11 +408,14 @@ impl Session {
     fn record_rewind_dropped(&mut self, dropped: usize) {
         if let Some(persistence) = &mut self.persistence {
             if let Some(path) = &persistence.path {
-                persistence.disk_message_count =
-                    persistence.disk_message_count.saturating_sub(dropped);
-                let keep = persistence.disk_message_count;
-                if let Ok(mut file) = open_append_private(path) {
-                    let _ = write_record(&mut file, &LogRecord::Rewind { keep });
+                let keep = persistence.disk_message_count.saturating_sub(dropped);
+                match append_record(path, &LogRecord::Rewind { keep }) {
+                    Ok(()) => persistence.disk_message_count = keep,
+                    Err(error) => {
+                        let message = format_persistence_warning(&error);
+                        let key = persistence_error_key("append", path, &error);
+                        self.persistence_status.record_failure(key, message);
+                    }
                 }
             }
         }
@@ -404,6 +437,25 @@ impl Session {
             disk_message_count: 0,
         });
         self
+    }
+
+    /// Records that session persistence could not be initialized while continuing in memory.
+    pub fn with_persistence_unavailable(mut self, reason: impl Into<String>) -> Self {
+        let message = format!(
+            "Session persistence unavailable (continuing in memory): {}",
+            reason.into()
+        );
+        self.persistence_status
+            .record_failure(message.clone(), message);
+        self
+    }
+
+    pub fn persistence_error(&self) -> Option<&str> {
+        self.persistence_status.active_error.as_deref()
+    }
+
+    pub fn take_persistence_warning(&mut self) -> Option<String> {
+        self.persistence_status.take_warning()
     }
 
     /// Reloads a prior `.jsonl` session and continues appending new messages to it.
@@ -500,6 +552,7 @@ impl Session {
                 mode,
                 disk_message_count,
             }),
+            persistence_status: PersistenceStatus::default(),
         })
     }
 
@@ -526,41 +579,66 @@ impl Session {
             return;
         };
         if persistence.path.is_none() {
-            let Ok((path, mut file)) = create_session_file(
+            let (path, mut file) = match create_session_file(
                 &persistence.dir,
                 persistence.workspace.as_deref(),
                 persistence.model.as_deref(),
                 persistence.mode,
-            ) else {
-                return;
+            ) {
+                Ok(created) => created,
+                Err(error) => {
+                    let message = format_persistence_warning(&error);
+                    let key = persistence_error_key("create", &persistence.dir, &error);
+                    self.persistence_status.record_failure(key, message);
+                    return;
+                }
             };
-            for existing in &self.history {
-                let _ = write_record(
+            let mut written = 0usize;
+            let mut write_error = None;
+            for existing in self.history.iter().chain(std::iter::once(message)) {
+                match write_record(
                     &mut file,
                     &LogRecord::Message {
                         message: existing.clone(),
                     },
-                );
+                )
+                .with_context(|| format!("cannot write session file {}", path.display()))
+                {
+                    Ok(()) => written += 1,
+                    Err(error) => {
+                        write_error = Some(error);
+                        break;
+                    }
+                }
             }
-            let _ = write_record(
-                &mut file,
-                &LogRecord::Message {
-                    message: message.clone(),
-                },
-            );
             persistence.path = Some(path);
-            persistence.disk_message_count = self.history.len() + 1;
+            persistence.disk_message_count = written;
+            if let Some(error) = write_error {
+                let message = format_persistence_warning(&error);
+                let key = persistence_error_key(
+                    "append",
+                    persistence.path.as_deref().unwrap_or(&persistence.dir),
+                    &error,
+                );
+                self.persistence_status.record_failure(key, message);
+            } else {
+                self.persistence_status.clear();
+            }
             return;
         }
         if let Some(path) = &persistence.path {
-            if let Ok(mut file) = open_append_private(path) {
-                let _ = write_record(
-                    &mut file,
-                    &LogRecord::Message {
-                        message: message.clone(),
-                    },
-                );
-                persistence.disk_message_count += 1;
+            match append_record(
+                path,
+                &LogRecord::Message {
+                    message: message.clone(),
+                },
+            ) {
+                Ok(()) => persistence.disk_message_count += 1,
+                Err(error) => {
+                    let message = format_persistence_warning(&error);
+                    let key = persistence_error_key("append", path, &error);
+                    self.persistence_status.record_failure(key, message);
+                }
             }
         }
     }
@@ -611,6 +689,7 @@ impl Session {
         if let Some(persistence) = &mut self.persistence {
             persistence.path = None;
             persistence.disk_message_count = 0;
+            self.persistence_status.clear();
         }
     }
 
@@ -898,7 +977,8 @@ fn create_session_file(
                     model: model.map(str::to_owned),
                     mode: Some(mode),
                 };
-                write_record(&mut file, &meta)?;
+                write_record(&mut file, &meta)
+                    .with_context(|| format!("cannot write session file {}", path.display()))?;
                 return Ok((path, file));
             }
             Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
@@ -954,6 +1034,22 @@ fn open_append_private(path: &Path) -> std::io::Result<File> {
         options.mode(0o600);
     }
     options.open(path)
+}
+
+fn format_persistence_warning(error: &anyhow::Error) -> String {
+    format!("Session persistence failed (continuing in memory): {error:#}")
+}
+
+fn persistence_error_key(op: &str, target: &Path, error: &anyhow::Error) -> String {
+    format!("{op}:{}:{}", target.display(), error.root_cause())
+}
+
+fn append_record(path: &Path, record: &LogRecord) -> Result<()> {
+    let mut file = open_append_private(path)
+        .with_context(|| format!("cannot open session file {}", path.display()))?;
+    write_record(&mut file, record)
+        .with_context(|| format!("cannot write session file {}", path.display()))?;
+    Ok(())
 }
 
 fn write_record(file: &mut File, record: &LogRecord) -> Result<()> {
@@ -1307,5 +1403,116 @@ mod tests {
             reloaded.history.last(),
             Some(Message::Assistant { content: Some(reply), .. }) if reply == "done 2"
         ));
+    }
+
+    #[test]
+    fn blocked_sessions_dir_warns_deduplicates_and_recovers_on_subsequent_write() {
+        let temp = TempWorkspace::new();
+        let sessions_dir = temp.0.join("sessions-blocker");
+        fs::write(&sessions_dir, "not a directory").unwrap();
+
+        let mut session = Session::new("sys", ToolRegistry::default()).with_persistence(
+            sessions_dir.clone(),
+            Some(temp.0.clone()),
+            Some("local".into()),
+        );
+        session.push_message(Message::User("first".into()));
+        assert!(session.log_path().is_none());
+        assert_eq!(session.history.len(), 2);
+        let warning = session
+            .take_persistence_warning()
+            .expect("initial failure should emit a warning");
+        assert!(warning.contains("Session persistence failed"), "{warning}");
+        assert!(session.persistence_error().is_some());
+
+        // Identical repeat failure should not re-emit a warning while staying in error state.
+        session.push_message(Message::Assistant {
+            content: Some("reply".into()),
+            reasoning_content: None,
+            tool_calls: vec![],
+        });
+        assert!(session.take_persistence_warning().is_none());
+        assert!(session.persistence_error().is_some());
+        assert_eq!(session.history.len(), 3);
+
+        // Removing the blocker allows subsequent writes to recover and flush full history.
+        fs::remove_file(&sessions_dir).unwrap();
+        session.push_message(Message::User("second".into()));
+        let path = session
+            .log_path()
+            .expect("recovered session log")
+            .to_path_buf();
+        assert!(session.persistence_error().is_none());
+        assert!(session.take_persistence_warning().is_none());
+        let reloaded = Session::load(&path, ToolRegistry::default(), None).unwrap();
+        assert_eq!(reloaded.history.len(), 4);
+    }
+
+    #[test]
+    fn mutation_and_append_failures_preserve_disk_count_and_clear_semantics() {
+        use crate::config::AgentMode;
+
+        let temp = TempWorkspace::new();
+        let sessions_dir = temp.0.join("sessions");
+        let mut session = Session::new("sys", ToolRegistry::default()).with_persistence(
+            sessions_dir.clone(),
+            Some(temp.0.clone()),
+            Some("local".into()),
+        );
+        session.push_message(Message::User("first".into()));
+        session.push_message(Message::Assistant {
+            content: Some("answer".into()),
+            reasoning_content: None,
+            tool_calls: vec![],
+        });
+        let path = session.log_path().unwrap().to_path_buf();
+        let initial_disk_count = session.persistence.as_ref().unwrap().disk_message_count;
+
+        // Replace the log file with a directory so every open_append_private call fails.
+        fs::remove_file(&path).unwrap();
+        fs::create_dir(&path).unwrap();
+
+        session.push_message(Message::User("second".into()));
+        assert!(session.take_persistence_warning().is_some());
+        assert_eq!(
+            session.persistence.as_ref().unwrap().disk_message_count,
+            initial_disk_count
+        );
+
+        session.set_mode(AgentMode::Chat);
+        assert_eq!(session.mode(), AgentMode::Chat);
+        assert!(session.persistence_error().is_some());
+
+        session.set_system_prompt("new sys");
+        assert_eq!(session.system_prompt(), Some("new sys"));
+        assert_eq!(
+            session.persistence.as_ref().unwrap().disk_message_count,
+            initial_disk_count
+        );
+
+        assert_eq!(session.rewind_last_user_turn().unwrap().content, "second");
+        assert_eq!(session.prepare_retry().as_deref(), Some("first"));
+        assert_eq!(session.rewind_last_user_turn().unwrap().content, "first");
+        assert_eq!(
+            session.persistence.as_ref().unwrap().disk_message_count,
+            initial_disk_count
+        );
+
+        // Clearing resets failure state when persistence is configured.
+        session.clear();
+        assert!(session.log_path().is_none());
+        assert!(session.persistence_error().is_none());
+        assert!(session.take_persistence_warning().is_none());
+
+        // Unavailable persistence without a configured directory stays active across clear().
+        let mut unavailable = Session::new("sys", ToolRegistry::default())
+            .with_persistence_unavailable("cannot determine sessions directory");
+        assert!(unavailable.persistence_error().is_some());
+        unavailable.clear();
+        assert!(unavailable.persistence_error().is_some());
+        let warning = unavailable
+            .take_persistence_warning()
+            .expect("unavailable warning should remain queued");
+        assert!(warning.contains("cannot determine sessions directory"));
     }
 }

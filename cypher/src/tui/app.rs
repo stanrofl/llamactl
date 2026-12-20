@@ -81,6 +81,7 @@ pub enum EntryKind {
     Stdout,
     Stderr,
     Status,
+    Warning,
     TurnFooter,
     Error,
 }
@@ -176,6 +177,7 @@ pub struct App {
     pub model: String,
     pub shell: String,
     pub sandbox_mode: SandboxMode,
+    pub persistence_failed: bool,
     pub context_window: usize,
     pub current_tokens: usize,
     pub thinking_collapsed: bool,
@@ -226,6 +228,7 @@ impl App {
             model,
             shell,
             sandbox_mode: SandboxMode::WorkspaceWrite,
+            persistence_failed: false,
             context_window: 0,
             current_tokens: 0,
             thinking_collapsed: true,
@@ -1049,6 +1052,9 @@ impl App {
             }
             AgentEvent::Status(text) => {
                 self.push(EntryKind::Status, text);
+            }
+            AgentEvent::Warning(text) => {
+                self.push(EntryKind::Warning, text);
             }
             AgentEvent::Error(error) => {
                 self.finish_telemetry();

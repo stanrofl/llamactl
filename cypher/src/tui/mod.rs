@@ -265,12 +265,14 @@ where
         .shell
         .as_ref()
         .map_or(state.workspace.sandbox_mode, |s| s.sandbox_mode());
-    let (mode, current_tokens, history_snapshot) = {
-        let locked = session.lock().await;
+    let (mode, current_tokens, history_snapshot, persistence_failed, startup_warning) = {
+        let mut locked = session.lock().await;
         (
             locked.mode(),
             locked.current_tokens(),
             locked.history.clone(),
+            locked.persistence_error().is_some(),
+            locked.take_persistence_warning(),
         )
     };
     let mut app = App::new(model, state.shell_name())
@@ -278,8 +280,12 @@ where
         .with_sandbox_mode(sandbox_mode)
         .with_context_window(agent.context_window().unwrap_or(0));
     app.current_tokens = current_tokens;
+    app.persistence_failed = persistence_failed;
     if !history_snapshot.is_empty() {
         app.load_history(&history_snapshot);
+    }
+    if let Some(warning) = startup_warning {
+        app.push(EntryKind::Warning, warning);
     }
     if state.workspace.root.is_dir() {
         app.refresh_workspace_files(&state.workspace.root);
@@ -429,7 +435,9 @@ where
                             app.push(EntryKind::Error, format!("agent task failed: {error}"));
                         }
                     }
-                    app.current_tokens = session.lock().await.current_tokens();
+                    let mut locked = session.lock().await;
+                    app.current_tokens = locked.current_tokens();
+                    sync_session_persistence(&mut app, &mut locked);
                     if app.mode == AgentMode::Agent && state.workspace.root.is_dir() {
                         app.refresh_workspace_files(&state.workspace.root);
                     }
@@ -489,9 +497,11 @@ async fn submit(
                 return SubmitOutcome::None;
             }
             "/clear" => {
-                session.lock().await.clear();
-                app.current_tokens = session.lock().await.current_tokens();
+                let mut locked = session.lock().await;
+                locked.clear();
+                app.current_tokens = locked.current_tokens();
                 app.clear();
+                sync_session_persistence(app, &mut locked);
                 return SubmitOutcome::None;
             }
             "/quit" => return SubmitOutcome::Quit,
@@ -570,6 +580,7 @@ async fn submit(
                     locked.set_system_prompt(arg);
                     app.current_tokens = locked.current_tokens();
                     app.push(EntryKind::Status, "System prompt updated".to_owned());
+                    sync_session_persistence(app, &mut locked);
                 }
                 return SubmitOutcome::None;
             }
@@ -596,6 +607,7 @@ async fn submit(
                         EntryKind::Status,
                         format!("Applied preset '{arg}' ({} mode)", app.mode.as_str()),
                     );
+                    sync_session_persistence(app, &mut locked);
                 } else {
                     app.push(EntryKind::Error, format!("Unknown preset '{arg}'"));
                 }
@@ -726,7 +738,8 @@ async fn submit(
                         app.mode = loaded_mode;
                         app.current_tokens = loaded.current_tokens();
                         app.reload_from_history(&loaded.history);
-                        *session.lock().await = loaded;
+                        let mut locked = session.lock().await;
+                        *locked = loaded;
                         app.push(
                             EntryKind::Status,
                             format!(
@@ -737,6 +750,7 @@ async fn submit(
                                 loaded_mode.as_str()
                             ),
                         );
+                        sync_session_persistence(app, &mut locked);
                     }
                     Err(err) => app.push(EntryKind::Error, format!("Resume failed: {err:#}")),
                 }
@@ -763,6 +777,10 @@ async fn submit(
                 };
                 app.reload_from_history(&history);
                 app.current_tokens = tokens;
+                {
+                    let mut locked = session.lock().await;
+                    sync_session_persistence(app, &mut locked);
+                }
                 return start_turn(app, agent, session, sender, prev_prompt);
             }
             "/edit" => {
@@ -792,6 +810,10 @@ async fn submit(
                     EntryKind::Status,
                     "Loaded previous prompt into input".to_owned(),
                 );
+                {
+                    let mut locked = session.lock().await;
+                    sync_session_persistence(app, &mut locked);
+                }
                 return SubmitOutcome::None;
             }
             "/undo" => {
@@ -810,6 +832,10 @@ async fn submit(
                 app.reload_from_history(&history);
                 app.current_tokens = tokens;
                 app.push(EntryKind::Status, "Removed last turn".to_owned());
+                {
+                    let mut locked = session.lock().await;
+                    sync_session_persistence(app, &mut locked);
+                }
                 return SubmitOutcome::None;
             }
             "/compact" => {
@@ -962,6 +988,13 @@ fn start_turn(
     SubmitOutcome::Turn((token, handle))
 }
 
+fn sync_session_persistence(app: &mut App, session: &mut Session) {
+    app.persistence_failed = session.persistence_error().is_some();
+    if let Some(warning) = session.take_persistence_warning() {
+        app.push(EntryKind::Warning, warning);
+    }
+}
+
 async fn ensure_agent_shell(state: &mut TuiState) -> Result<()> {
     if state.shell.is_none() {
         let sh = new_shell(&state.workspace)?;
@@ -992,6 +1025,7 @@ async fn switch_mode(
                 active_sandbox,
             )));
             app.current_tokens = locked.current_tokens();
+            sync_session_persistence(app, &mut locked);
             if state.workspace.root.is_dir() {
                 app.refresh_workspace_files(&state.workspace.root);
             }
@@ -1004,6 +1038,7 @@ async fn switch_mode(
             locked.tools = ToolRegistry::default();
             locked.set_extra_system_context(None);
             app.current_tokens = locked.current_tokens();
+            sync_session_persistence(app, &mut locked);
             updated
         }
     };
@@ -2097,5 +2132,98 @@ mod tests {
             .entries
             .iter()
             .any(|e| e.text.contains("Turn cancelled")));
+    }
+
+    #[tokio::test]
+    async fn drive_surfaces_unavailable_persistence_warning_on_startup() {
+        let (agent, _) = idle_agent();
+        let session = Arc::new(Mutex::new(
+            Session::new("sys", ToolRegistry::default())
+                .with_persistence_unavailable("cannot determine sessions directory"),
+        ));
+        let (sender, driver) = spawn_driver(agent, session, no_approvals());
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        send_key(&sender, KeyCode::Esc);
+
+        let app = tokio::time::timeout(Duration::from_secs(3), driver)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert!(app.persistence_failed);
+        assert!(app.entries.iter().any(|entry| {
+            entry.kind == EntryKind::Warning
+                && entry.text.contains("cannot determine sessions directory")
+        }));
+    }
+
+    #[tokio::test]
+    async fn tui_turn_and_commands_surface_persistence_failures_and_clear_resets_flag() {
+        let temp = crate::test_support::TempWorkspace::new();
+        let sessions_dir = temp.0.join("sessions");
+        let mut session_val = Session::new("sys", ToolRegistry::default())
+            .with_mode(AgentMode::Agent)
+            .with_persistence(
+                sessions_dir.clone(),
+                Some(temp.0.clone()),
+                Some("local".into()),
+            );
+        session_val.push_message(Message::User("first".into()));
+        let log_path = session_val.log_path().unwrap().to_path_buf();
+        std::fs::remove_file(&log_path).unwrap();
+        std::fs::create_dir(&log_path).unwrap();
+
+        let provider = Arc::new(crate::test_support::ScriptedProvider::new(vec![
+            crate::test_support::response(vec![
+                CompletionDelta::AssistantText("still works".into()),
+                CompletionDelta::Finished(FinishReason::Stop),
+            ]),
+        ]));
+        let agent = Arc::new(Agent::new(provider, "local", 2));
+        let session = Arc::new(Mutex::new(session_val));
+        let (sender, driver) = spawn_driver(agent, session.clone(), no_approvals());
+
+        submit(&sender, "second");
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        submit(&sender, "/system updated");
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        submit(&sender, "/mode chat");
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        send_key(&sender, KeyCode::Esc);
+
+        let app = tokio::time::timeout(Duration::from_secs(3), driver)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert!(app.persistence_failed);
+        assert!(app.entries.iter().any(|entry| {
+            entry.kind == EntryKind::Warning && entry.text.contains("Session persistence failed")
+        }));
+        assert_eq!(session.lock().await.system_prompt(), Some("updated"));
+
+        let (agent2, _) = idle_agent();
+        let (sender2, driver2) = spawn_driver(agent2, session.clone(), no_approvals());
+        submit(&sender2, "/undo");
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        send_key(&sender2, KeyCode::Esc);
+        let app2 = tokio::time::timeout(Duration::from_secs(3), driver2)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert!(app2.persistence_failed);
+
+        let (agent3, _) = idle_agent();
+        let (sender3, driver3) = spawn_driver(agent3, session, no_approvals());
+        submit(&sender3, "/clear");
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        send_key(&sender3, KeyCode::Esc);
+        let app3 = tokio::time::timeout(Duration::from_secs(3), driver3)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert!(!app3.persistence_failed);
     }
 }

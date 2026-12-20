@@ -44,6 +44,7 @@ impl RenderOptions {
             | EntryKind::ToolResult
             | EntryKind::Diff
             | EntryKind::Status
+            | EntryKind::Warning
             | EntryKind::Error => {}
             _ => self.section = None,
         }
@@ -499,6 +500,14 @@ fn build_header(app: &App) -> Line<'static> {
             Style::default().fg(MUTED),
         ));
     }
+    if app.persistence_failed {
+        spans.push(Span::styled(
+            "   [not saved]",
+            Style::default()
+                .fg(Color::Yellow)
+                .add_modifier(Modifier::BOLD),
+        ));
+    }
     if app.active {
         spans.push(Span::styled(
             "   ●",
@@ -769,6 +778,9 @@ fn entry_lines(
             Style::default().fg(MUTED).add_modifier(Modifier::ITALIC),
         ))],
         EntryKind::Status => render_prefixed_lines("• ", ACCENT, "  ", Color::Gray, &entry.text),
+        EntryKind::Warning => {
+            render_prefixed_lines("! ", Color::Yellow, "  ", Color::Yellow, &entry.text)
+        }
         EntryKind::Error => {
             let indented = matches!(
                 prev_kind,
@@ -2480,5 +2492,23 @@ mod tests {
         let rendered = screen(&terminal);
         assert!(!rendered.contains('\x1b') && !rendered.contains('\x07'));
         assert!(rendered.contains("cmd  [31mred"), "{rendered}");
+    }
+
+    #[test]
+    fn warning_entry_and_not_saved_header_badge_render_prominently() {
+        let mut app = App::new("local".into(), "bash".into());
+        app.persistence_failed = true;
+        app.push(
+            EntryKind::Warning,
+            "Session persistence failed (continuing in memory): permission denied".into(),
+        );
+        let mut terminal = Terminal::new(TestBackend::new(90, 24)).unwrap();
+        terminal.draw(|frame| draw(frame, &mut app)).unwrap();
+        let rendered = screen(&terminal);
+        assert!(rendered.contains("[not saved]"), "{rendered}");
+        assert!(
+            rendered.contains("! Session persistence failed"),
+            "{rendered}"
+        );
     }
 }

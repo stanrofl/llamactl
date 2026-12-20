@@ -335,7 +335,7 @@ async fn run_with(args: Args) -> Result<u8> {
                 Some(model.clone()),
             )
         } else {
-            session
+            session.with_persistence_unavailable("cannot determine sessions directory")
         }
     };
 
@@ -589,6 +589,15 @@ async fn render_events(
             }
             AgentEvent::Status(text) => {
                 writeln!(stderr, "[status] {}", terminal_text(&text))?;
+                stderr.flush()?;
+            }
+            AgentEvent::Warning(text) => {
+                if assistant_line {
+                    writeln!(stdout)?;
+                    stdout.flush()?;
+                    assistant_line = false;
+                }
+                writeln!(stderr, "[warning] {}", terminal_text(&text))?;
                 stderr.flush()?;
             }
             AgentEvent::Error(_) | AgentEvent::Cancelled | AgentEvent::Completed => {
@@ -1087,5 +1096,64 @@ mod tests {
                 matches!(&requests[index].messages[index * 2 + 1], Message::Tool { tool_call_id, .. } if tool_call_id == call_id)
             );
         }
+    }
+
+    #[tokio::test]
+    async fn run_headless_surfaces_persistence_failure_warning_and_continues() {
+        let temp = TempWorkspace::new();
+        let blocked_dir = temp.0.join("blocked-sessions");
+        fs::write(&blocked_dir, "not a directory").unwrap();
+
+        let provider = Arc::new(ScriptedProvider::new(vec![response(vec![
+            CompletionDelta::AssistantText("Success".into()),
+            CompletionDelta::Finished(FinishReason::Stop),
+        ])]));
+        let agent = Agent::new(provider, "local", 2);
+        let mut session = Session::new("Assist", ToolRegistry::default()).with_persistence(
+            blocked_dir.clone(),
+            Some(temp.0.clone()),
+            Some("local".into()),
+        );
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+        let status = run_headless(
+            &agent,
+            &mut session,
+            "hello".into(),
+            CancellationToken::new(),
+            &mut stdout,
+            &mut stderr,
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(status, 0);
+        assert_eq!(String::from_utf8(stdout).unwrap(), "Success\n");
+        let err_out = String::from_utf8(stderr).unwrap();
+        assert!(err_out.contains("[warning] Session persistence failed"));
+        assert!(blocked_dir.is_file());
+        assert!(session.log_path().is_none());
+    }
+
+    #[tokio::test]
+    async fn render_events_flushes_assistant_line_before_warning() {
+        let (sender, receiver) = tokio::sync::mpsc::channel(8);
+        for event in [
+            AgentEvent::AssistantDelta("partial".into()),
+            AgentEvent::Warning("save failed".into()),
+            AgentEvent::Completed,
+        ] {
+            sender.send(event).await.unwrap();
+        }
+        drop(sender);
+        let (mut stdout, mut stderr) = (Vec::new(), Vec::new());
+        render_events(receiver, &mut stdout, &mut stderr)
+            .await
+            .unwrap();
+        assert_eq!(String::from_utf8(stdout).unwrap(), "partial\n");
+        assert_eq!(
+            String::from_utf8(stderr).unwrap(),
+            "[warning] save failed\n"
+        );
     }
 }

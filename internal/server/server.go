@@ -67,6 +67,11 @@ func resolveEngine(preferSplash bool, overrideEngine, goos, goarch string) (stri
 
 // Run starts the configured inference engine with the given parameters.
 func Run(params CLIParams) error {
+	_, err := run(params)
+	return err
+}
+
+func run(params CLIParams) (LaunchResult, error) {
 	customModel := strings.TrimSpace(params.Model)
 	config, ok := modelConfigs[params.Type]
 	if customModel != "" {
@@ -74,12 +79,12 @@ func Run(params CLIParams) error {
 		ok = true
 	}
 	if !ok {
-		return fmt.Errorf("unknown model type: %s", params.Type)
+		return LaunchResult{}, fmt.Errorf("unknown model type: %s", params.Type)
 	}
 
 	selectedEngine, err := resolveEngine(config.Splash != nil, params.Engine, runtime.GOOS, runtime.GOARCH)
 	if err != nil {
-		return err
+		return LaunchResult{}, err
 	}
 
 	var binary string
@@ -93,15 +98,15 @@ func Run(params CLIParams) error {
 		binary, err = CheckServerInstalled()
 		healthPath = "/health"
 	default:
-		return fmt.Errorf("unsupported engine: %s", selectedEngine)
+		return LaunchResult{}, fmt.Errorf("unsupported engine: %s", selectedEngine)
 	}
 	if err != nil {
-		return err
+		return LaunchResult{}, err
 	}
 
 	// Check if the port is available before proceeding
 	if err := CheckPortAvailable(params.Port); err != nil {
-		return err
+		return LaunchResult{}, err
 	}
 
 	ctxSize := config.ContextSize
@@ -139,10 +144,10 @@ func Run(params CLIParams) error {
 
 	launchArgs := append(prefixArgs, args...)
 	if params.Verbose {
-		return instance.LaunchForegroundForEngine(selectedEngine, binary, launchArgs)
+		return LaunchResult{}, instance.LaunchForegroundForEngine(selectedEngine, binary, launchArgs)
 	}
 
-	return instance.LaunchBackgroundWithOptions(binary, launchArgs, instance.LaunchOptions{
+	return instance.LaunchBackground(binary, launchArgs, instance.LaunchOptions{
 		Engine:     selectedEngine,
 		HealthPath: healthPath,
 		Model:      config.Model,
@@ -277,6 +282,12 @@ func Stop(port int) error {
 	return instance.Stop(port)
 }
 
+// StopIfOwned terminates the managed background instance on port only if its launch token matches token.
+func StopIfOwned(port int, token string) (bool, error) {
+	return instance.StopIfOwned(port, token)
+}
+
+type LaunchResult = instance.LaunchResult
 type InstanceInfo = instance.InstanceInfo
 
 // List returns managed background instances ordered by port.

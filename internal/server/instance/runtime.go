@@ -25,6 +25,12 @@ const (
 	modelLookupTimeout    = time.Second
 )
 
+// LaunchResult identifies a background instance started by llamactl.
+type LaunchResult struct {
+	Port  int
+	Token string
+}
+
 // LaunchOptions configures engine-specific background startup behavior.
 type LaunchOptions struct {
 	Engine     string
@@ -79,6 +85,12 @@ func lookupModelNameAt(baseURL string) string {
 
 // LaunchBackgroundWithOptions starts the configured engine detached from llamactl and waits until it is ready or has failed.
 func LaunchBackgroundWithOptions(binary string, args []string, opts LaunchOptions) error {
+	_, err := LaunchBackground(binary, args, opts)
+	return err
+}
+
+// LaunchBackground starts the configured engine detached from llamactl, waits until it is ready or has failed, and returns its launch identity.
+func LaunchBackground(binary string, args []string, opts LaunchOptions) (LaunchResult, error) {
 	selectedEngine := normalizedEngine(opts.Engine)
 	label := serverLabel(selectedEngine)
 	healthPath := opts.HealthPath
@@ -88,16 +100,16 @@ func LaunchBackgroundWithOptions(binary string, args []string, opts LaunchOption
 
 	launch, err := startBackgroundForEngine(binary, args, selectedEngine, opts.Model, opts.Port)
 	if err != nil {
-		return err
+		return LaunchResult{}, err
 	}
 	fmt.Printf("%s%s started (PID: %d), waiting for it to become ready...%s\n", terminal.ColorGray, label, launch.state.PID, terminal.ColorReset)
 
 	ready, err := waitUntilReadyAt(clientURL(opts.Port), healthPath, label, launch.exited, readyTimeout)
 	if err != nil {
-		return errors.Join(err, cleanupInstance(launch.ref()))
+		return LaunchResult{}, errors.Join(err, cleanupInstance(launch.ref()))
 	}
 	if err := verifyLaunch(launch.ref()); err != nil {
-		return err
+		return LaunchResult{}, err
 	}
 	if ready {
 		fmt.Printf("%s%s is ready.%s\n", terminal.ColorGreen, label, terminal.ColorReset)
@@ -116,7 +128,7 @@ func LaunchBackgroundWithOptions(binary string, args []string, opts LaunchOption
 	fmt.Printf("%s  Port:        %d%s\n", terminal.ColorCyan, opts.Port, terminal.ColorReset)
 	fmt.Printf("%s  Client:      %s%s\n", terminal.ColorCyan, clientURL(opts.Port), terminal.ColorReset)
 
-	return nil
+	return LaunchResult{Port: launch.state.Port, Token: launch.state.Token}, nil
 }
 
 // waitUntilReadyAt polls healthPath until it returns OK, the process exits, or the timeout passes.

@@ -40,25 +40,25 @@ func (e *CypherExitError) Unwrap() error {
 }
 
 type cypherRunnerDeps struct {
-	findBinary    func() (string, error)
-	listInstances func() ([]InstanceInfo, error)
-	checkPort     func(int) error
-	lookupModel   func(int) string
-	startServer   func(CLIParams) error
-	stopServer    func(int) error
-	execCypher    func(binary string, args []string) error
+	findBinary      func() (string, error)
+	listInstances   func() ([]InstanceInfo, error)
+	checkPort       func(int) error
+	lookupModel     func(int) string
+	startServer     func(CLIParams) (LaunchResult, error)
+	stopOwnedServer func(port int, token string) (bool, error)
+	execCypher      func(binary string, args []string) error
 }
 
 // RunCypher ensures a model server is available on the configured port and launches cypher.
 func RunCypher(params CypherParams) error {
 	return runCypherWithDeps(params, cypherRunnerDeps{
-		findBinary:    findCypherBinary,
-		listInstances: List,
-		checkPort:     CheckPortAvailable,
-		lookupModel:   instance.LookupModelName,
-		startServer:   Run,
-		stopServer:    Stop,
-		execCypher:    execCypherProcess,
+		findBinary:      findCypherBinary,
+		listInstances:   List,
+		checkPort:       CheckPortAvailable,
+		lookupModel:     instance.LookupModelName,
+		startServer:     run,
+		stopOwnedServer: StopIfOwned,
+		execCypher:      execCypherProcess,
 	})
 }
 
@@ -100,12 +100,15 @@ func runCypherWithDeps(params CypherParams, deps cypherRunnerDeps) error {
 		}
 	}
 
+	var ownedLaunch LaunchResult
 	if !reused {
 		serverParams := params.Server
 		serverParams.Verbose = false
-		if err := deps.startServer(serverParams); err != nil {
+		launch, err := deps.startServer(serverParams)
+		if err != nil {
 			return err
 		}
+		ownedLaunch = launch
 		startedByUs = true
 	}
 
@@ -113,13 +116,17 @@ func runCypherWithDeps(params CypherParams, deps cypherRunnerDeps) error {
 	runErr := deps.execCypher(binary, cypherArgs)
 
 	if params.Ephemeral && startedByUs {
-		if stopErr := deps.stopServer(port); stopErr != nil {
+		stopped, stopErr := deps.stopOwnedServer(port, ownedLaunch.Token)
+		if stopErr != nil {
 			var exitErr *CypherExitError
 			if errors.As(runErr, &exitErr) {
 				fmt.Fprintf(os.Stderr, "Warning: failed to stop ephemeral server on port %d: %v\n", port, stopErr)
 				return runErr
 			}
 			return errors.Join(runErr, fmt.Errorf("stop ephemeral server on port %d: %w", port, stopErr))
+		}
+		if !stopped {
+			fmt.Printf("%sEphemeral server on port %d was already stopped or replaced; skipping cleanup.%s\n", terminal.ColorYellow, port, terminal.ColorReset)
 		}
 	}
 

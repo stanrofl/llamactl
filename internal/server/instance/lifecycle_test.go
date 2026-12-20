@@ -603,3 +603,79 @@ func TestStopAfterSymlinkedExecutableUpdate(t *testing.T) {
 		t.Fatal("Stop left instance state behind")
 	}
 }
+
+func TestStopIfOwnedVerifiesLaunchToken(t *testing.T) {
+	useTempHome(t)
+	port := freeTestPort(t)
+	first := startTestServer(t, testBinary(t), "server", port, "first")
+
+	stopped, err := StopIfOwned(port, "00000000000000000000000000000000")
+	if err != nil || stopped {
+		t.Fatalf("expected non-matching token to skip stop, got stopped=%t err=%v", stopped, err)
+	}
+	if _, err := matchingProcess(first.state); err != nil {
+		t.Fatalf("non-matching token affected running server: %v", err)
+	}
+
+	if err := Stop(port); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-first.exited:
+	case <-time.After(5 * time.Second):
+		t.Fatal("first helper was not reaped")
+	}
+	replacement := startTestServer(t, testBinary(t), "server", port, "replacement")
+	stopped, err = StopIfOwned(port, first.state.Token)
+	if err != nil || stopped {
+		t.Fatalf("expected stale token to skip replacement, got stopped=%t err=%v", stopped, err)
+	}
+	if _, err := matchingProcess(replacement.state); err != nil {
+		t.Fatalf("stale token terminated replacement: %v", err)
+	}
+	if ref := readTestInstance(t, port); ref == nil || ref.state.Token != replacement.state.Token {
+		t.Fatalf("stale token altered replacement state: %+v", ref)
+	}
+
+	stopped, err = StopIfOwned(port, replacement.state.Token)
+	if err != nil || !stopped {
+		t.Fatalf("expected matching token to stop replacement, got stopped=%t err=%v", stopped, err)
+	}
+	select {
+	case <-replacement.exited:
+	case <-time.After(5 * time.Second):
+		t.Fatal("replacement helper was not reaped")
+	}
+	if ref := readTestInstance(t, port); ref != nil {
+		t.Fatal("owned stop left state behind")
+	}
+
+	stopped, err = StopIfOwned(port, replacement.state.Token)
+	if err != nil || stopped {
+		t.Fatalf("expected already-stopped instance to return (false, nil), got stopped=%t err=%v", stopped, err)
+	}
+
+	stale := startTestServer(t, testBinary(t), "server", port, "stale-owned")
+	if err := terminateProcess(stale.state.PID, stale.state.Identity, true); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-stale.exited:
+	case <-time.After(5 * time.Second):
+		t.Fatal("stale helper was not reaped")
+	}
+	if gone, err := waitForInstanceExit(stale.state, 5*time.Second); err != nil || !gone {
+		t.Fatalf("stale helper did not exit: gone=%t err=%v", gone, err)
+	}
+	stopped, err = StopIfOwned(port, stale.state.Token)
+	if err != nil || stopped {
+		t.Fatalf("expected stale owned process to return (false, nil), got stopped=%t err=%v", stopped, err)
+	}
+	if ref := readTestInstance(t, port); ref != nil {
+		t.Fatal("stale owned state was not removed")
+	}
+
+	if _, err := StopIfOwned(port, "   "); err == nil {
+		t.Fatal("expected empty token to be rejected")
+	}
+}

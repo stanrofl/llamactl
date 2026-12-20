@@ -25,19 +25,19 @@ func TestRunCypherStartsServerAndStopsWhenEphemeral(t *testing.T) {
 			}
 			return ""
 		},
-		startServer: func(p CLIParams) error {
+		startServer: func(p CLIParams) (LaunchResult, error) {
 			started = true
 			if p.Verbose {
 				t.Fatalf("expected server to start in background, got Verbose=true")
 			}
-			return nil
+			return LaunchResult{Port: p.Port, Token: "tok-1"}, nil
 		},
-		stopServer: func(port int) error {
+		stopOwnedServer: func(port int, token string) (bool, error) {
 			stopped = true
-			if port != 8888 {
-				t.Fatalf("stopServer port = %d, want 8888", port)
+			if port != 8888 || token != "tok-1" {
+				t.Fatalf("stopOwnedServer(%d, %q), want (8888, %q)", port, token, "tok-1")
 			}
-			return nil
+			return true, nil
 		},
 		execCypher: func(binary string, args []string) error {
 			gotBinary = binary
@@ -88,8 +88,8 @@ func TestRunCypherReusesRunningInstanceEvenWithEphemeral(t *testing.T) {
 		},
 		checkPort:   func(int) error { t.Fatalf("checkPort should not be called when reusing managed instance"); return nil },
 		lookupModel: func(int) string { return "" },
-		startServer: func(CLIParams) error { started = true; return nil },
-		stopServer:  func(int) error { stopped = true; return nil },
+		startServer:     func(CLIParams) (LaunchResult, error) { started = true; return LaunchResult{}, nil },
+		stopOwnedServer: func(int, string) (bool, error) { stopped = true; return true, nil },
 		execCypher: func(_ string, args []string) error {
 			gotArgs = args
 			return nil
@@ -131,9 +131,9 @@ func TestRunCypherLeavesStartedServerRunningByDefault(t *testing.T) {
 		listInstances: func() ([]InstanceInfo, error) { return nil, nil },
 		checkPort:     func(int) error { return nil },
 		lookupModel:   func(int) string { return "org/model" },
-		startServer:   func(CLIParams) error { return nil },
-		stopServer:    func(int) error { stopped = true; return nil },
-		execCypher:    func(string, []string) error { return nil },
+		startServer:     func(p CLIParams) (LaunchResult, error) { return LaunchResult{Port: p.Port, Token: "tok-leave"}, nil },
+		stopOwnedServer: func(int, string) (bool, error) { stopped = true; return true, nil },
+		execCypher:      func(string, []string) error { return nil },
 	}
 
 	err := runCypherWithDeps(CypherParams{
@@ -154,9 +154,9 @@ func TestRunCypherPreservesExitCodeWithEphemeralStop(t *testing.T) {
 		listInstances: func() ([]InstanceInfo, error) { return nil, nil },
 		checkPort:     func(int) error { return nil },
 		lookupModel:   func(int) string { return "org/model" },
-		startServer:   func(CLIParams) error { return nil },
-		stopServer:    func(int) error { stopped = true; return nil },
-		execCypher:    func(string, []string) error { return &CypherExitError{Code: 2} },
+		startServer:     func(p CLIParams) (LaunchResult, error) { return LaunchResult{Port: p.Port, Token: "tok-exit"}, nil },
+		stopOwnedServer: func(int, string) (bool, error) { stopped = true; return true, nil },
+		execCypher:      func(string, []string) error { return &CypherExitError{Code: 2} },
 	}
 
 	err := runCypherWithDeps(CypherParams{
@@ -228,8 +228,8 @@ func TestRunCypherMetaFlagsSkipServerLifecycle(t *testing.T) {
 				listInstances: func() ([]InstanceInfo, error) { t.Fatal("listInstances should not be called"); return nil, nil },
 				checkPort:     func(int) error { t.Fatal("checkPort should not be called"); return nil },
 				lookupModel:   func(int) string { t.Fatal("lookupModel should not be called"); return "" },
-				startServer:   func(CLIParams) error { t.Fatal("startServer should not be called"); return nil },
-				stopServer:    func(int) error { t.Fatal("stopServer should not be called"); return nil },
+				startServer:     func(CLIParams) (LaunchResult, error) { t.Fatal("startServer should not be called"); return LaunchResult{}, nil },
+				stopOwnedServer: func(int, string) (bool, error) { t.Fatal("stopOwnedServer should not be called"); return false, nil },
 				execCypher: func(_ string, args []string) error {
 					gotArgs = args
 					return nil
@@ -258,12 +258,43 @@ func TestRunCypherMetaFlagsSkipServerLifecycle(t *testing.T) {
 		listInstances: func() ([]InstanceInfo, error) { return nil, nil },
 		checkPort:     func(int) error { return nil },
 		lookupModel:   func(int) string { return "org/model" },
-		startServer:   func(CLIParams) error { started = true; return nil },
-		stopServer:    func(int) error { return nil },
+		startServer:     func(p CLIParams) (LaunchResult, error) { started = true; return LaunchResult{Port: p.Port, Token: "tok-task"}, nil },
+		stopOwnedServer: func(int, string) (bool, error) { return true, nil },
 		execCypher:    func(string, []string) error { return nil },
 	})
 	if err != nil || !started {
 		t.Fatalf("expected server startup for positional task after '--', started=%t err=%v", started, err)
+	}
+}
+
+func TestRunCypherEphemeralPassesLaunchTokenAndSkipsReplacedServer(t *testing.T) {
+	var gotPort int
+	var gotToken string
+	deps := cypherRunnerDeps{
+		findBinary:    func() (string, error) { return "cypher", nil },
+		listInstances: func() ([]InstanceInfo, error) { return nil, nil },
+		checkPort:     func(int) error { return nil },
+		lookupModel:   func(int) string { return "org/model" },
+		startServer: func(p CLIParams) (LaunchResult, error) {
+			return LaunchResult{Port: p.Port, Token: "launch-token-123"}, nil
+		},
+		stopOwnedServer: func(port int, token string) (bool, error) {
+			gotPort = port
+			gotToken = token
+			return false, nil
+		},
+		execCypher: func(string, []string) error { return nil },
+	}
+
+	err := runCypherWithDeps(CypherParams{
+		Server:    CLIParams{Type: "agentic", Port: 9123},
+		Ephemeral: true,
+	}, deps)
+	if err != nil {
+		t.Fatalf("expected replaced/already-stopped server cleanup to succeed, got: %v", err)
+	}
+	if gotPort != 9123 || gotToken != "launch-token-123" {
+		t.Fatalf("stopOwnedServer(%d, %q), want (9123, %q)", gotPort, gotToken, "launch-token-123")
 	}
 }
 
@@ -280,8 +311,8 @@ func TestRunCypherReusesInstanceWithUnrelatedCorruptStateAndOmitsDefaultCtx(t *t
 		},
 		checkPort:   func(int) error { t.Fatal("checkPort should not be called"); return nil },
 		lookupModel: func(int) string { return "" },
-		startServer: func(CLIParams) error { started = true; return nil },
-		stopServer:  func(int) error { return nil },
+		startServer:     func(CLIParams) (LaunchResult, error) { started = true; return LaunchResult{}, nil },
+		stopOwnedServer: func(int, string) (bool, error) { return false, nil },
 		execCypher: func(_ string, args []string) error {
 			gotArgs = args
 			return nil

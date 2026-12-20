@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"strings"
 	"time"
 
 	"llamactl/internal/terminal"
@@ -116,22 +117,51 @@ func verifyLaunch(ref instanceRef) error {
 }
 
 // Stop terminates only the managed background instance on port.
-func Stop(port int) (err error) {
+func Stop(port int) error {
+	_, err := stopInstance(port, "")
+	return err
+}
+
+// StopIfOwned terminates the managed background instance on port only if its launch token matches token.
+// It returns (false, nil) when the instance is already gone, replaced, or its process has already exited.
+func StopIfOwned(port int, token string) (bool, error) {
 	if err := validatePort(port); err != nil {
-		return err
+		return false, err
+	}
+	token = strings.TrimSpace(token)
+	if token == "" {
+		return false, errors.New("launch identity token is required")
+	}
+	return stopInstance(port, token)
+}
+
+func stopInstance(port int, expectedToken string) (stopped bool, err error) {
+	if err := validatePort(port); err != nil {
+		return false, err
 	}
 	var ref instanceRef
+	var shouldStop bool
 	err = withStateLock(func(dir string) error {
 		existing, err := findInstance(dir, port)
 		if err != nil {
 			return err
 		}
 		if existing == nil {
+			if expectedToken != "" {
+				return nil
+			}
 			return fmt.Errorf("no managed background instance found on port %d", port)
+		}
+		if expectedToken != "" && existing.state.Token != expectedToken {
+			return nil
 		}
 		identity, err := matchingProcess(existing.state)
 		if errors.Is(err, errProcessNotFound) {
-			return errors.Join(fmt.Errorf("no running managed instance on port %d; removing stale state", port), removeState(existing.path))
+			removeErr := removeState(existing.path)
+			if expectedToken != "" {
+				return removeErr
+			}
+			return errors.Join(fmt.Errorf("no running managed instance on port %d; removing stale state", port), removeErr)
 		}
 		if err != nil {
 			return fmt.Errorf("inspect instance on port %d: %w", port, err)
@@ -168,6 +198,7 @@ func Stop(port int) (err error) {
 			return err
 		}
 		ref = *existing
+		shouldStop = true
 		label := serverLabel(ref.state.Engine)
 		fmt.Printf("%sTerminating %s (PID: %d, Port: %d)...%s\n", terminal.ColorYellow, label, ref.state.PID, port, terminal.ColorReset)
 		if err := terminateProcess(ref.state.PID, ref.state.Identity, false); err != nil && !errors.Is(err, errProcessNotFound) {
@@ -177,7 +208,10 @@ func Stop(port int) (err error) {
 		return nil
 	})
 	if err != nil {
-		return err
+		return false, err
+	}
+	if !shouldStop {
+		return false, nil
 	}
 	defer func() {
 		if err != nil {
@@ -188,7 +222,7 @@ func Stop(port int) (err error) {
 	gracePeriod := stopGracePeriodForEngine(ref.state.Engine)
 	exited, err := waitForInstanceExit(ref.state, gracePeriod)
 	if err != nil {
-		return err
+		return false, err
 	}
 	if !exited {
 		fmt.Printf("%s%s did not exit within %s, forcing termination.%s\n", terminal.ColorYellow, label, gracePeriod, terminal.ColorReset)
@@ -203,21 +237,21 @@ func Stop(port int) (err error) {
 			}
 			return err
 		}); err != nil {
-			return fmt.Errorf("force termination: %w", err)
+			return false, fmt.Errorf("force termination: %w", err)
 		}
 		exited, err = waitForInstanceExit(ref.state, gracePeriod)
 		if err != nil {
-			return err
+			return false, err
 		}
 		if !exited {
-			return fmt.Errorf("process %d did not exit after forced termination", ref.state.PID)
+			return false, fmt.Errorf("process %d did not exit after forced termination", ref.state.PID)
 		}
 	}
 	if err := cleanupInstance(ref); err != nil {
-		return err
+		return false, err
 	}
 	fmt.Printf("%s%s (PID: %d, Port: %d) terminated.%s\n", terminal.ColorGreen, label, ref.state.PID, port, terminal.ColorReset)
-	return nil
+	return true, nil
 }
 
 func resetStopping(ref instanceRef) error {

@@ -27,11 +27,11 @@ func TestExecCypherProcessSurvivesSIGINTForEphemeralCleanup(t *testing.T) {
 			listInstances: func() ([]InstanceInfo, error) { return nil, nil },
 			checkPort:     func(int) error { return nil },
 			lookupModel:   func(int) string { return "org/model" },
-			startServer:   func(CLIParams) error { return nil },
-			stopServer: func(port int) error {
+			startServer: func(p CLIParams) (LaunchResult, error) { return LaunchResult{Port: p.Port, Token: "sigint-token"}, nil },
+			stopOwnedServer: func(port int, token string) (bool, error) {
 				stopped = true
 				fmt.Println("ephemeral-stopped")
-				return nil
+				return true, nil
 			},
 			execCypher: execCypherProcess,
 		})

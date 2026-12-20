@@ -3,6 +3,7 @@ use std::path::Path;
 use std::time::Instant;
 
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+use ratatui::text::Line;
 use tui_textarea::TextArea;
 
 use super::selection::Selection;
@@ -142,6 +143,20 @@ pub(super) struct ScrollAnchor {
     pub new_lines: usize,
 }
 
+#[derive(Default)]
+pub(super) struct ApprovalView {
+    pub rows: Vec<Line<'static>>,
+    pub width: u16,
+    pub offset: usize,
+    pub page: usize,
+}
+
+impl ApprovalView {
+    pub fn max_offset(&self) -> usize {
+        self.rows.len().saturating_sub(self.page)
+    }
+}
+
 pub struct App {
     pub mode: AgentMode,
     pub model: String,
@@ -158,6 +173,7 @@ pub struct App {
     pub textarea: TextArea<'static>,
     pub active: bool,
     pub approval: Option<ApprovalPrompt>,
+    pub(super) approval_view: ApprovalView,
     pub scroll: usize,
     pub(super) anchor: Option<ScrollAnchor>,
     pub workspace_files: Vec<String>,
@@ -200,6 +216,7 @@ impl App {
             textarea: new_textarea(),
             active: false,
             approval: None,
+            approval_view: ApprovalView::default(),
             scroll: 0,
             anchor: None,
             workspace_files: Vec::new(),
@@ -406,11 +423,20 @@ impl App {
 
     pub fn scroll_up(&mut self, lines: usize) {
         self.selection.cancel();
+        if self.approval.is_some() {
+            self.approval_view.offset = self.approval_view.offset.saturating_sub(lines);
+            return;
+        }
         self.scroll = self.scroll.saturating_add(lines);
     }
 
     pub fn scroll_down(&mut self, lines: usize) {
         self.selection.cancel();
+        if self.approval.is_some() {
+            let view = &mut self.approval_view;
+            view.offset = view.offset.saturating_add(lines).min(view.max_offset());
+            return;
+        }
         self.scroll = self.scroll.saturating_sub(lines);
     }
 
@@ -465,7 +491,7 @@ impl App {
         prompt.session_pattern = display_inline_text(&prompt.session_pattern);
         prompt.detail = prompt.detail.map(display_text);
         self.approval = Some(prompt);
-        self.follow();
+        self.approval_view = ApprovalView::default();
     }
 
     pub fn key(&mut self, key: KeyEvent) -> Action {
@@ -486,21 +512,21 @@ impl App {
             };
         }
         if self.approval.is_some() {
-            return match key.code {
-                KeyCode::Char('y' | 'Y') => {
-                    self.approval = None;
-                    Action::Answer(ApprovalDecision::AllowOnce)
-                }
-                KeyCode::Char('a' | 'A') => {
-                    self.approval = None;
-                    Action::Answer(ApprovalDecision::AllowForSession)
-                }
+            match key.code {
+                KeyCode::Up => self.scroll_up(1),
+                KeyCode::Down => self.scroll_down(1),
+                KeyCode::PageUp => self.scroll_up(self.approval_view.page),
+                KeyCode::PageDown => self.scroll_down(self.approval_view.page),
+                KeyCode::Home => self.approval_view.offset = 0,
+                KeyCode::End => self.approval_view.offset = self.approval_view.max_offset(),
+                KeyCode::Char('y' | 'Y') => return self.answer(ApprovalDecision::AllowOnce),
+                KeyCode::Char('a' | 'A') => return self.answer(ApprovalDecision::AllowForSession),
                 KeyCode::Char('n' | 'N') | KeyCode::Esc => {
-                    self.approval = None;
-                    Action::Answer(ApprovalDecision::Deny)
+                    return self.answer(ApprovalDecision::Deny)
                 }
-                _ => Action::None,
-            };
+                _ => {}
+            }
+            return Action::None;
         }
         if key.modifiers.contains(KeyModifiers::CONTROL)
             && matches!(key.code, KeyCode::Char('t' | 'T'))
@@ -628,6 +654,12 @@ impl App {
                 Action::None
             }
         }
+    }
+
+    fn answer(&mut self, decision: ApprovalDecision) -> Action {
+        self.approval = None;
+        self.approval_view = ApprovalView::default();
+        Action::Answer(decision)
     }
 
     fn insert_newline(&mut self) {
@@ -781,6 +813,13 @@ impl App {
     }
 
     pub fn apply(&mut self, event: AgentEvent) {
+        if matches!(
+            event,
+            AgentEvent::Error(_) | AgentEvent::Cancelled | AgentEvent::Completed
+        ) {
+            self.approval = None;
+            self.approval_view = ApprovalView::default();
+        }
         match event {
             AgentEvent::AssistantDelta(text) => {
                 let text = display_text(text);
@@ -859,7 +898,6 @@ impl App {
                 self.settle_running_tool(ToolState::Failed, None);
                 self.invalidate_last_height();
                 self.active = false;
-                self.approval = None;
                 self.push(EntryKind::Error, error.to_string());
             }
             AgentEvent::Cancelled => {
@@ -870,7 +908,6 @@ impl App {
                 self.settle_running_tool(ToolState::Failed, None);
                 self.invalidate_last_height();
                 self.active = false;
-                self.approval = None;
                 let message = if self.shell_active {
                     "Turn cancelled; shell resetting to workspace root"
                 } else {
@@ -888,7 +925,6 @@ impl App {
                 self.settle_running_tool(ToolState::Succeeded, None);
                 self.invalidate_last_height();
                 self.active = false;
-                self.approval = None;
                 if background {
                     return;
                 }

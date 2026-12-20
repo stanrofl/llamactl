@@ -345,7 +345,7 @@ where
                     app.paste(&text);
                     dirty = true;
                 }
-                Some(Ok(Event::Mouse(mouse))) if app.mouse_capture && app.approval.is_none() => {
+                Some(Ok(Event::Mouse(mouse))) if app.mouse_capture => {
                     match mouse.kind {
                         MouseEventKind::ScrollUp => {
                             app.scroll_up(3);
@@ -357,7 +357,7 @@ where
                         }
                         MouseEventKind::Down(MouseButton::Left)
                         | MouseEventKind::Drag(MouseButton::Left)
-                        | MouseEventKind::Up(MouseButton::Left) if app.completions().is_empty() => {
+                        | MouseEventKind::Up(MouseButton::Left) if app.approval.is_none() && app.completions().is_empty() => {
                             if let Some(text) = app.selection.mouse(mouse) {
                                 copy_text(&mut app, &text);
                             }

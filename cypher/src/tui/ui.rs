@@ -5,7 +5,7 @@ use ratatui::text::{Line, Span, Text};
 use ratatui::widgets::{Block, Borders, Clear, Paragraph, Wrap};
 use ratatui::Frame;
 
-use super::app::{App, CompletionItem, Entry, EntryKind, ScrollAnchor, ToolState};
+use super::app::{App, ApprovalView, CompletionItem, Entry, EntryKind, ScrollAnchor, ToolState};
 use super::selection::COPY_BUTTON;
 use crate::agent::runtime::{ApprovalKind, ApprovalPrompt};
 use crate::config::AgentMode;
@@ -190,7 +190,7 @@ pub fn draw(frame: &mut Frame<'_>, app: &mut App) {
 
     let (footer, color) = if app.approval.is_some() {
         (
-            " Approval required:  [y] Allow once   [a] Allow for session   [n] Deny   [Ctrl-C] Cancel ".to_owned(),
+            " ↑↓ PgUp/PgDn Scroll   Home/End Jump   Esc Deny   Ctrl-C Cancel ".to_owned(),
             Color::Yellow,
         )
     } else if let Some((notice, _)) = &app.notice {
@@ -240,7 +240,7 @@ pub fn draw(frame: &mut Frame<'_>, app: &mut App) {
     }
 
     if let Some(prompt) = app.approval.as_ref() {
-        draw_approval_modal(frame, area, prompt);
+        draw_approval_modal(frame, area, prompt, &mut app.approval_view);
     }
 }
 
@@ -376,9 +376,7 @@ fn draw_completions(
     );
 }
 
-fn draw_approval_modal(frame: &mut Frame<'_>, area: Rect, prompt: &ApprovalPrompt) {
-    let modal_width = area.width.saturating_sub(4).clamp(20, 96);
-    let max_modal_height = area.height.saturating_sub(4).max(7);
+fn approval_rows(prompt: &ApprovalPrompt, width: u16) -> Vec<Line<'static>> {
     let mut body: Vec<Line<'static>> = Vec::new();
     let heading = match prompt.kind {
         ApprovalKind::PreCall => "Confirm tool call",
@@ -405,11 +403,9 @@ fn draw_approval_modal(frame: &mut Frame<'_>, area: Rect, prompt: &ApprovalPromp
         let detail = super::app::display_text(detail.to_owned());
         body.push(Line::raw(""));
         if detail.contains("@@ ") || detail.starts_with("--- ") {
-            for line in diff_lines(&detail).into_iter().take(16) {
-                body.push(line);
-            }
+            body.extend(diff_lines(&detail));
         } else {
-            for line in detail.lines().take(10) {
+            for line in detail.lines() {
                 body.push(Line::styled(
                     line.to_owned(),
                     Style::default().fg(Color::Gray),
@@ -417,28 +413,67 @@ fn draw_approval_modal(frame: &mut Frame<'_>, area: Rect, prompt: &ApprovalPromp
             }
         }
     }
-    body.push(Line::raw(""));
-    body.push(Line::from(vec![
-        Span::styled(
-            "[y] ",
-            Style::default()
-                .fg(Color::Green)
-                .add_modifier(Modifier::BOLD),
-        ),
-        Span::raw("Allow once   "),
-        Span::styled(
-            "[a] ",
-            Style::default().fg(ACCENT).add_modifier(Modifier::BOLD),
-        ),
-        Span::raw("Allow for session   "),
-        Span::styled(
-            "[n] ",
-            Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
-        ),
-        Span::raw("Deny"),
-    ]));
 
-    let desired_height = u16::try_from(body.len() + 2)
+    // Hard wrap commands and diffs without losing whitespace or splitting graphemes.
+    let mut rows = Vec::with_capacity(body.len());
+    for line in body {
+        if line.width() <= usize::from(width) {
+            rows.push(line);
+            continue;
+        }
+        let mut row = Line::default();
+        let mut columns = 0;
+        for glyph in line.styled_graphemes(Style::default()) {
+            let size = Span::raw(glyph.symbol).width();
+            if columns + size > usize::from(width) {
+                rows.push(std::mem::take(&mut row));
+                columns = 0;
+            }
+            match row.spans.last_mut() {
+                Some(span) if span.style == glyph.style => {
+                    span.content.to_mut().push_str(glyph.symbol)
+                }
+                _ => row.push_span(Span::styled(glyph.symbol.to_owned(), glyph.style)),
+            }
+            columns += size;
+        }
+        rows.push(row);
+    }
+    rows
+}
+
+fn draw_approval_modal(
+    frame: &mut Frame<'_>,
+    area: Rect,
+    prompt: &ApprovalPrompt,
+    view: &mut ApprovalView,
+) {
+    let modal_width = area.width.saturating_sub(4).clamp(20, 96);
+    let inner_width = modal_width - 2;
+    let max_modal_height = area.height.saturating_sub(4).max(7);
+    if view.width != inner_width {
+        view.rows = approval_rows(prompt, inner_width);
+        view.width = inner_width;
+    }
+    let key = |text, color| Span::styled(text, Style::new().fg(color).add_modifier(Modifier::BOLD));
+    let actions = Line::from(vec![
+        key("[y] ", Color::Green),
+        Span::raw("Allow once   "),
+        key("[a] ", ACCENT),
+        Span::raw("Allow for session   "),
+        key("[n] ", Color::Red),
+        Span::raw("Deny"),
+    ]);
+    let actions = if actions.width() <= usize::from(inner_width) {
+        vec![actions]
+    } else {
+        vec![
+            Line::from(vec![key("[y] ", Color::Green), Span::raw("Allow once")]),
+            Line::from(vec![key("[a] ", ACCENT), Span::raw("Allow session")]),
+            Line::from(vec![key("[n] ", Color::Red), Span::raw("Deny")]),
+        ]
+    };
+    let desired_height = u16::try_from(view.rows.len() + actions.len() + 2)
         .unwrap_or(max_modal_height)
         .min(max_modal_height);
     let modal_area = Rect {
@@ -449,16 +484,36 @@ fn draw_approval_modal(frame: &mut Frame<'_>, area: Rect, prompt: &ApprovalPromp
     };
 
     frame.render_widget(Clear, modal_area);
-    let block = Block::default()
+    let mut block = Block::default()
         .borders(Borders::ALL)
         .border_style(Style::default().fg(Color::Yellow))
         .title(" Approval ");
-    frame.render_widget(
-        Paragraph::new(Text::from(body))
-            .block(block)
-            .wrap(Wrap { trim: false }),
-        modal_area,
-    );
+    let inner = block.inner(modal_area);
+    view.page = usize::from(inner.height) - actions.len();
+    view.offset = view.offset.min(view.max_offset());
+    let end = view.offset + view.page;
+    if view.max_offset() > 0 {
+        let range = format!(" {}-{end}/{} ", view.offset + 1, view.rows.len());
+        let title = if range.len() + 10 <= usize::from(inner_width) {
+            format!("{range}↑↓ Scroll ")
+        } else if range.len() <= usize::from(inner_width) {
+            range
+        } else {
+            format!(" ↑↓ {}% ", end * 100 / view.rows.len())
+        };
+        block = block.title_bottom(title);
+    }
+    frame.render_widget(block, modal_area);
+    for (index, row) in view.rows[view.offset..end]
+        .iter()
+        .chain(&actions)
+        .enumerate()
+    {
+        frame.render_widget(
+            row,
+            Rect::new(inner.x, inner.y + index as u16, inner.width, 1),
+        );
+    }
 }
 
 fn entry_lines(
@@ -1722,6 +1777,79 @@ mod tests {
         let expanded = screen(&terminal);
         assert!(expanded.contains("1: fn add() {}"), "{expanded}");
         assert!(expanded.contains("2: // line two"), "{expanded}");
+    }
+
+    #[test]
+    fn approval_pages_through_the_full_diff_with_fixed_decisions() {
+        let mut app = App::new("local".into(), "bash".into());
+        app.begin_turn("edit".into());
+        for n in 0..40 {
+            app.push(EntryKind::Status, format!("line {n}"));
+        }
+        app.scroll_up(5);
+        let mut diff = String::from("--- a/foo\n+++ b/foo\n@@ -1,1 +1,24 @@\n");
+        for i in 1..=24 {
+            diff.push_str(&format!("+new line {i}\n"));
+        }
+        let prompt = ApprovalPrompt {
+            call: crate::llm::ToolCall::new("1".into(), "str_replace_editor".into(), "{}".into()),
+            kind: ApprovalKind::OutsideWorkspace,
+            summary: "Edit foo".into(),
+            detail: Some(diff),
+            session_pattern: "editor:foo".into(),
+        };
+        app.request_approval(prompt.clone());
+        let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
+        terminal.draw(|frame| draw(frame, &mut app)).unwrap();
+        let first = screen(&terminal);
+        assert!(first.contains("1-17/31") && first.contains("+new line 1 "));
+        assert!(!first.contains("+new line 24"));
+        let keys = "[y] Allow once   [a] Allow for session   [n] Deny";
+        let key_row = first.find(keys).unwrap();
+        app.scroll_down(3);
+        terminal.draw(|frame| draw(frame, &mut app)).unwrap();
+        assert!(screen(&terminal).contains("4-20/31"));
+        app.key(KeyEvent::new(KeyCode::PageDown, KeyModifiers::NONE));
+        terminal.draw(|frame| draw(frame, &mut app)).unwrap();
+        let last = screen(&terminal);
+        assert!(last.contains("15-31/31") && last.contains("+new line 24"));
+        assert_eq!(last.find(keys), Some(key_row));
+        assert_eq!(app.scroll, 5);
+        app.key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        app.request_approval(prompt);
+        terminal.draw(|frame| draw(frame, &mut app)).unwrap();
+        assert!(screen(&terminal).contains("1-17/31"));
+    }
+
+    #[test]
+    fn narrow_approvals_wrap_commands_and_keep_all_choices_visible_after_resize() {
+        let mut app = App::new("local".into(), "bash".into());
+        app.request_approval(ApprovalPrompt {
+            call: crate::llm::ToolCall::new("2".into(), "bash".into(), "{}".into()),
+            kind: ApprovalKind::PreCall,
+            summary: "review command".into(),
+            detail: Some(format!(
+                "{}{}done",
+                "echo line\n".repeat(15),
+                "界".repeat(18)
+            )),
+            session_pattern: "bash:echo".into(),
+        });
+        let mut terminal = Terminal::new(TestBackend::new(20, 7)).unwrap();
+        terminal.draw(|frame| draw(frame, &mut app)).unwrap();
+        app.key(KeyEvent::new(KeyCode::End, KeyModifiers::NONE));
+        terminal.draw(|frame| draw(frame, &mut app)).unwrap();
+        let small = screen(&terminal);
+        for text in ["done", "[y] Allow once", "[a] Allow session", "[n] Deny"] {
+            assert!(small.contains(text), "{small}");
+        }
+        app.key(KeyEvent::new(KeyCode::Up, KeyModifiers::NONE));
+        terminal.draw(|frame| draw(frame, &mut app)).unwrap();
+        assert!(!screen(&terminal).contains("done"));
+        terminal.backend_mut().resize(90, 40);
+        terminal.draw(|frame| draw(frame, &mut app)).unwrap();
+        let large = screen(&terminal);
+        assert!(large.contains("review command") && large.contains("done"));
     }
 
     #[test]

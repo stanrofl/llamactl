@@ -56,6 +56,8 @@ When confirmation is enabled (`--confirm`), a sandboxed command hits a permissio
 - `[a]` Allow for the rest of the session (tracked by subcommand-scoped command pattern—or exact command for pipelines/wrappers—or by file path)
 - `[n]` or `Esc` Deny
 
+Long commands and diffs scroll inside the dialog without moving the transcript. Use `Up` / `Down` or the mouse wheel to scroll, `PgUp` / `PgDn` to move a page, and `Home` / `End` to jump to the first or last row. The bottom border shows the visible row range when content overflows, and all three choices stay visible.
+
 ## Built-in Tools & Sandboxing
 
 In `agent` mode (the default), `cypher` injects `<environment_context>` plus any discovered `AGENTS.override.md` / `AGENTS.md` instructions into the model request and gives the model four built-in tools (in `chat` mode, no tools or workspace instructions are injected or prewarmed):

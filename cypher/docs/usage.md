@@ -42,8 +42,8 @@ Click a tool heading (`▸` / `▾`) or its compact output summary to toggle jus
 | `/mode [agent\|chat]` | Show or switch harness mode (`agent` enables tools/shell; `chat` is tool-free) |
 | `/preset [NAME]` | List presets or apply a named mode/system-prompt preset |
 | `/system [TEXT]` | Show or update the active system prompt |
-| `/retry` | Regenerate the last assistant response |
-| `/edit` | Pull the last user prompt back into the input box for editing |
+| `/retry` | Regenerate the last response using the original file snapshots |
+| `/edit` | Restore the text you typed and any explicit attachments. Resolve `@file` mentions again when you send |
 | `/undo` | Remove the last user turn from conversation history |
 | `/attach [PATH]` | Attach a UTF-8 workspace file (up to 64 KiB) to your next message, or list all pending paths with no argument |
 | `/export <PATH>` | Export the conversation to a new Markdown file in the workspace |
@@ -59,6 +59,8 @@ Click a tool heading (`▸` / `▾`) or its compact output summary to toggle jus
 | `/quit` | Exit the TUI |
 
 The count and names of pending attachments stay above the prompt as you type or scroll. If the list is shortened, run `/attach` to see all paths. Sending consumes the pending files. `/edit` restores the edited prompt's attachments; `/clear` and successful `/resume` discard pending attachments.
+
+In agent mode, an `@file` mention adds the current workspace file to the model request. Repeated mentions of the same file are included once. An explicit `/attach` snapshot takes precedence over a mention of that file. Session logs store these file snapshots separately from your prompt, so resuming and retrying keep the original context. The transcript, session preview, and Markdown export show your original prompt without injected file contents.
 
 ### Approval Prompts
 

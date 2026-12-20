@@ -43,10 +43,10 @@ use self::selection::TranscriptAction;
 use crate::agent::compact;
 use crate::agent::events::{AgentError, AgentEvent};
 use crate::agent::runtime::{Agent, ApprovalDecision, ApprovalPrompt, Approver, TurnOutcome};
-use crate::agent::session::{list_sessions, resolve_session_path, Session};
+use crate::agent::session::{list_sessions, mention_paths, resolve_session_path, Session};
 use crate::cli::{build_tool_registry, new_shell};
 use crate::config::{AgentMode, PresetConfig, SandboxMode, WorkspaceConfig};
-use crate::llm::Message;
+use crate::llm::{Message, PromptContext, UserPrompt};
 use crate::tools::shell::Shell;
 use crate::tools::{Tool, ToolRegistry};
 use crate::workspace::Workspace;
@@ -763,14 +763,7 @@ async fn submit(
                 };
                 app.reload_from_history(&history);
                 app.current_tokens = tokens;
-                return start_turn(
-                    app,
-                    agent,
-                    session,
-                    sender,
-                    prev_prompt.clone(),
-                    prev_prompt,
-                );
+                return start_turn(app, agent, session, sender, prev_prompt);
             }
             "/edit" => {
                 let prev_prompt = {
@@ -790,9 +783,11 @@ async fn submit(
                 };
                 app.reload_from_history(&history);
                 app.current_tokens = tokens;
-                let (restored_attachments, editable_prompt) = split_attached_files(&prev_prompt);
-                app.pending_attachments = restored_attachments;
-                app.set_textarea_text(&editable_prompt);
+                app.pending_attachments = prev_prompt
+                    .context
+                    .map(|ctx| ctx.attachments)
+                    .unwrap_or_default();
+                app.set_textarea_text(&prev_prompt.content);
                 app.push(
                     EntryKind::Status,
                     "Loaded previous prompt into input".to_owned(),
@@ -927,24 +922,20 @@ async fn submit(
         }
     }
 
-    let mut effective_prompt = String::new();
-    for (rel, body) in app.pending_attachments.drain(..) {
-        effective_prompt.push_str(&format!(
-            "<attached_file path=\"{rel}\">\n{body}\n</attached_file>\n\n"
-        ));
-    }
-    if app.mode == AgentMode::Agent {
-        let extra = expand_at_mentions(&state.workspace.root, &prompt);
-        effective_prompt.push_str(&prompt);
-        if !extra.is_empty() {
-            effective_prompt.push_str("\n\n");
-            effective_prompt.push_str(&extra);
-        }
+    let attachments = std::mem::take(&mut app.pending_attachments);
+    let mentions = if app.mode == AgentMode::Agent {
+        resolve_at_mentions(&state.workspace.root, &prompt, &attachments)
     } else {
-        effective_prompt.push_str(&prompt);
+        Vec::new()
+    };
+    let mut prompt = UserPrompt::from(prompt);
+    if !attachments.is_empty() || !mentions.is_empty() {
+        prompt.context = Some(PromptContext {
+            attachments,
+            mentions,
+        });
     }
-
-    start_turn(app, agent, session, sender, prompt, effective_prompt)
+    start_turn(app, agent, session, sender, prompt)
 }
 
 fn start_turn(
@@ -952,10 +943,9 @@ fn start_turn(
     agent: &Arc<Agent>,
     session: &Arc<Mutex<Session>>,
     sender: &mpsc::Sender<AgentEvent>,
-    display_prompt: String,
-    model_prompt: String,
+    prompt: UserPrompt,
 ) -> SubmitOutcome {
-    app.begin_turn(display_prompt);
+    app.begin_turn(prompt.content.clone());
     let token = CancellationToken::new();
     let handle = tokio::spawn({
         let agent = agent.clone();
@@ -965,7 +955,7 @@ fn start_turn(
         async move {
             let mut session = session.lock().await;
             agent
-                .run_turn(&mut session, model_prompt, sender, cancellation)
+                .run_turn(&mut session, prompt, sender, cancellation)
                 .await
         }
     });
@@ -1047,39 +1037,30 @@ fn read_workspace_attachment(root: &Path, raw: &str) -> Result<(String, String)>
     Ok((rel, text))
 }
 
-fn split_attached_files(mut text: &str) -> (Vec<(String, String)>, String) {
-    let mut attachments = Vec::new();
-    while let Some(after_open) = text.strip_prefix("<attached_file path=\"") {
-        let Some((path, rest)) = after_open.split_once("\">\n") else {
-            break;
-        };
-        let Some((body, tail)) = rest.split_once("\n</attached_file>\n\n") else {
-            break;
-        };
-        attachments.push((path.to_owned(), body.to_owned()));
-        text = tail;
-    }
-    (attachments, text.to_owned())
-}
-
-fn expand_at_mentions(root: &Path, prompt: &str) -> String {
+fn resolve_at_mentions(
+    root: &Path,
+    prompt: &str,
+    attachments: &[(String, String)],
+) -> Vec<(String, String)> {
     let Ok(ws) = Workspace::new(root) else {
-        return String::new();
+        return Vec::new();
     };
-    let mut attached = String::new();
-    let mut seen = std::collections::HashSet::new();
+    let mut mentions = Vec::new();
+    let mut seen: std::collections::HashSet<_> =
+        attachments.iter().map(|(path, _)| path.clone()).collect();
     let mut total_bytes = 0usize;
-    for token in prompt.split_whitespace() {
-        let Some(raw) = token.strip_prefix('@') else {
+    for path in mention_paths(prompt) {
+        let Ok(abs) = ws.resolve_existing(Path::new(path)) else {
             continue;
         };
-        let clean = raw.trim_end_matches([',', '.', ';', ':', ')', ']']);
-        if clean.is_empty() || !seen.insert(clean.to_owned()) {
+        let rel = abs
+            .strip_prefix(ws.root())
+            .unwrap_or(&abs)
+            .to_string_lossy()
+            .replace('\\', "/");
+        if !seen.insert(rel.clone()) {
             continue;
         }
-        let Ok(abs) = ws.resolve_existing(Path::new(clean)) else {
-            continue;
-        };
         let Ok(meta) = fs::metadata(&abs) else {
             continue;
         };
@@ -1095,20 +1076,13 @@ fn expand_at_mentions(root: &Path, prompt: &str) -> String {
         if bytes.contains(&0) {
             continue;
         }
-        let Ok(text) = std::str::from_utf8(&bytes) else {
+        let Ok(text) = String::from_utf8(bytes) else {
             continue;
         };
         total_bytes += text.len();
-        let rel = abs
-            .strip_prefix(ws.root())
-            .unwrap_or(&abs)
-            .to_string_lossy()
-            .replace('\\', "/");
-        attached.push_str(&format!(
-            "<attached_file path=\"{rel}\">\n{text}\n</attached_file>\n"
-        ));
+        mentions.push((rel, text));
     }
-    attached
+    mentions
 }
 
 fn export_markdown(root: &Path, raw: &str, history: &[Message]) -> Result<PathBuf> {
@@ -1120,8 +1094,8 @@ fn export_markdown(root: &Path, raw: &str, history: &[Message]) -> Result<PathBu
             Message::System { content } => {
                 md.push_str(&format!("_System:_ {content}\n\n---\n\n"));
             }
-            Message::User { content } => {
-                md.push_str(&format!("## You\n\n{content}\n\n"));
+            Message::User(prompt) => {
+                md.push_str(&format!("## You\n\n{}\n\n", prompt.content));
             }
             Message::Assistant {
                 content,
@@ -1756,17 +1730,13 @@ mod tests {
         ]));
         let agent = Arc::new(Agent::new(provider, "local", 4).with_context_window(1000));
         let mut session_val = Session::new("sys", ToolRegistry::default());
-        session_val.push_message(Message::User {
-            content: "first".into(),
-        });
+        session_val.push_message(Message::User("first".into()));
         session_val.push_message(Message::Assistant {
             content: Some("a".repeat(2000)),
             reasoning_content: None,
             tool_calls: vec![],
         });
-        session_val.push_message(Message::User {
-            content: "second".into(),
-        });
+        session_val.push_message(Message::User("second".into()));
         session_val.push_message(Message::Assistant {
             content: Some("ok".into()),
             reasoning_content: None,
@@ -1806,10 +1776,13 @@ mod tests {
         let mut state = test_state();
         state.workspace.root = temp.0.clone();
         let (events, _receiver) = mpsc::channel(8);
-        session.lock().await.push_message(Message::User {
-            content: "<attached_file path=\"old.txt\">\noriginal\n</attached_file>\n\nrevise"
-                .into(),
-        });
+        session.lock().await.push_message(Message::User(UserPrompt {
+            content: "revise".into(),
+            context: Some(PromptContext {
+                attachments: vec![("old.txt".into(), "original".into())],
+                mentions: Vec::new(),
+            }),
+        }));
         let mut terminal = Terminal::new(TestBackend::new(50, 12)).unwrap();
         for (cmd, expected) in [
             ("/attach notes.txt", "1 attached: notes.txt"),
@@ -1825,6 +1798,77 @@ mod tests {
                 .map(|x| terminal.backend().buffer()[(x, 9)].symbol())
                 .collect();
             assert_eq!(row.trim(), expected, "{cmd}");
+        }
+    }
+
+    #[tokio::test]
+    async fn retry_replays_snapshots_but_edit_resolves_mentions_once_after_resume() {
+        use crate::test_support::{response, ScriptedProvider, TempWorkspace};
+
+        let temp = TempWorkspace::new();
+        let path = temp.0.join("sample.txt");
+        fs::write(&path, "first version").unwrap();
+        fs::write(temp.0.join("fixed.txt"), "explicit snapshot").unwrap();
+        let logs = temp.0.join("sessions");
+        let provider = Arc::new(ScriptedProvider::new(
+            (0..3)
+                .map(|_| {
+                    response(vec![
+                        CompletionDelta::AssistantText("ok".into()),
+                        CompletionDelta::Finished(FinishReason::Stop),
+                    ])
+                })
+                .collect(),
+        ));
+        let agent = Arc::new(Agent::new(provider.clone(), "local", 4));
+        let session = Arc::new(Mutex::new(
+            Session::new("", ToolRegistry::default()).with_persistence(logs.clone(), None, None),
+        ));
+        let mut app = App::new("local".into(), "bash".into());
+        let mut state = test_state();
+        state.workspace.root = temp.0.clone();
+        let (events, mut receiver) = mpsc::channel(32);
+        let original = "Review @sample.txt and @./sample.txt with @fixed.txt";
+        for input in ["/attach fixed.txt", original, "/retry", "/edit", " again"] {
+            app.paste(input);
+            if let SubmitOutcome::Turn((_, task)) =
+                super::submit(&mut app, &agent, &session, &events, &mut state).await
+            {
+                task.await.unwrap().unwrap();
+                while let Ok(event) = receiver.try_recv() {
+                    app.apply(event);
+                }
+            }
+            if input == original {
+                fs::write(&path, "current version").unwrap();
+                fs::write(temp.0.join("fixed.txt"), "changed on disk").unwrap();
+                let saved = list_sessions(&logs).unwrap().pop().unwrap();
+                assert_eq!(saved.preview, original);
+                let loaded = Session::load(&saved.path, ToolRegistry::default(), None).unwrap();
+                app.reload_from_history(&loaded.history);
+                assert_eq!(app.entries[0].text, original);
+                let export = export_markdown(&temp.0, "export.md", &loaded.history).unwrap();
+                let text = fs::read_to_string(export).unwrap();
+                assert!(text.contains(original) && !text.contains("<attached_file"));
+                *session.lock().await = loaded;
+            } else if input == "/edit" {
+                assert_eq!(app.input_text(), original);
+                assert_eq!(
+                    app.pending_attachments,
+                    [("fixed.txt".into(), "explicit snapshot".into())]
+                );
+            }
+        }
+        let requests = provider.requests.lock().unwrap();
+        assert_eq!(requests.len(), 3);
+        assert_eq!(requests[0].messages, requests[1].messages);
+        for (index, suffix, version) in [(0, "", "first version"), (2, " again", "current version")]
+        {
+            let expected = format!("<attached_file path=\"fixed.txt\">\nexplicit snapshot\n</attached_file>\n\n{original}{suffix}\n\n<attached_file path=\"sample.txt\">\n{version}\n</attached_file>\n");
+            assert_eq!(
+                serde_json::to_value(&requests[index].messages).unwrap(),
+                json!([{"role":"user","content":expected}])
+            );
         }
     }
 
@@ -1886,11 +1930,11 @@ mod tests {
         assert_eq!(requests.len(), 3);
         assert!(matches!(
             &requests[2].messages[1],
-            Message::User { content } if content.contains("reference text") && content.ends_with("write intro again")
+            Message::User(prompt) if prompt.content.contains("reference text") && prompt.content.ends_with("write intro again")
         ));
         assert!(matches!(
             &requests[0].messages[1],
-            Message::User { content } if content.contains("reference text") && content.contains("write intro")
+            Message::User(prompt) if prompt.content.contains("reference text") && prompt.content.contains("write intro")
         ));
     }
 
@@ -1951,9 +1995,7 @@ mod tests {
                 Some(temp.0.clone()),
                 Some("local".into()),
             );
-        saved.push_message(Message::User {
-            content: "saved prompt".into(),
-        });
+        saved.push_message(Message::User("saved prompt".into()));
         saved.push_message(Message::Assistant {
             content: Some("saved reply".into()),
             reasoning_content: None,
@@ -2016,17 +2058,13 @@ mod tests {
         });
         let agent = Arc::new(Agent::new(provider, "local", 4).with_context_window(16_000));
         let mut session_val = Session::new("sys", ToolRegistry::default());
-        session_val.push_message(Message::User {
-            content: "first".into(),
-        });
+        session_val.push_message(Message::User("first".into()));
         session_val.push_message(Message::Assistant {
             content: Some("a".repeat(2000)),
             reasoning_content: None,
             tool_calls: vec![],
         });
-        session_val.push_message(Message::User {
-            content: "second".into(),
-        });
+        session_val.push_message(Message::User("second".into()));
         session_val.push_message(Message::Assistant {
             content: Some("ok".into()),
             reasoning_content: None,

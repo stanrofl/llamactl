@@ -1,5 +1,8 @@
 pub mod chat_completions;
 
+use std::borrow::Cow;
+use std::fmt::Write;
+
 use anyhow::Result;
 use async_trait::async_trait;
 use futures_util::stream::BoxStream;
@@ -7,15 +10,82 @@ use serde::{Deserialize, Serialize};
 
 use crate::tools::ToolDefinition;
 
+/// File snapshots for a saved turn. Explicit attachments survive edits; mentions
+/// are resolved again on submission. A retry uses both snapshots unchanged.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct PromptContext {
+    #[serde(default)]
+    pub attachments: Vec<(String, String)>,
+    #[serde(default)]
+    pub mentions: Vec<(String, String)>,
+}
+
+impl PromptContext {
+    fn expand<'a>(&self, prompt: &'a str) -> Cow<'a, str> {
+        if self.attachments.is_empty() && self.mentions.is_empty() {
+            return Cow::Borrowed(prompt);
+        }
+        let mut text = String::new();
+        for (path, body) in &self.attachments {
+            writeln!(
+                text,
+                "<attached_file path=\"{path}\">\n{body}\n</attached_file>\n"
+            )
+            .unwrap();
+        }
+        text.push_str(prompt);
+        if !self.mentions.is_empty() {
+            text.push_str("\n\n");
+            for (path, body) in &self.mentions {
+                writeln!(
+                    text,
+                    "<attached_file path=\"{path}\">\n{body}\n</attached_file>"
+                )
+                .unwrap();
+            }
+        }
+        Cow::Owned(text)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct UserPrompt {
+    pub content: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context: Option<PromptContext>,
+}
+
+impl From<String> for UserPrompt {
+    fn from(content: String) -> Self {
+        Self {
+            content,
+            context: None,
+        }
+    }
+}
+
+impl From<&str> for UserPrompt {
+    fn from(content: &str) -> Self {
+        Self::from(content.to_owned())
+    }
+}
+
+impl UserPrompt {
+    pub fn model_content(&self) -> Cow<'_, str> {
+        match &self.context {
+            Some(context) => context.expand(&self.content),
+            None => Cow::Borrowed(&self.content),
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "role", rename_all = "lowercase")]
 pub enum Message {
     System {
         content: String,
     },
-    User {
-        content: String,
-    },
+    User(UserPrompt),
     Assistant {
         content: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]

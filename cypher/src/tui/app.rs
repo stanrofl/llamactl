@@ -299,7 +299,7 @@ impl App {
         while let Some(message) = messages.next() {
             match message {
                 Message::System { .. } => {}
-                Message::User { content } => self.push(EntryKind::User, content.clone()),
+                Message::User(prompt) => self.push(EntryKind::User, prompt.content.clone()),
                 Message::Assistant {
                     content,
                     tool_calls,

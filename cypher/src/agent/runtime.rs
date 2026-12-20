@@ -11,7 +11,7 @@ use super::compact;
 use super::events::{describe_call, AgentError, AgentEvent};
 use super::session::Session;
 use crate::llm::{
-    CompletionDelta, CompletionRequest, FinishReason, LlmProvider, Message, ToolCall,
+    CompletionDelta, CompletionRequest, FinishReason, LlmProvider, Message, ToolCall, UserPrompt,
 };
 use crate::tools::{ToolContext, ToolError, ToolOutput, ToolResponse, ToolResult};
 
@@ -148,14 +148,14 @@ impl Agent {
     pub async fn run_turn(
         &self,
         session: &mut Session,
-        prompt: impl Into<String>,
+        prompt: impl Into<UserPrompt>,
         events: mpsc::Sender<AgentEvent>,
         cancellation: CancellationToken,
     ) -> Result<TurnOutcome, AgentError> {
         let prompt = prompt.into();
         let result = if cancellation.is_cancelled() {
             Err(StepError::Cancelled)
-        } else if prompt.trim().is_empty() {
+        } else if prompt.content.trim().is_empty() {
             Err(StepError::Failed(AgentError::Runtime(
                 "task must not be empty".into(),
             )))
@@ -170,14 +170,14 @@ impl Agent {
                 }
             }
             // An unanswered turn leaves a trailing user message; keep roles alternating.
-            if matches!(session.history.last(), Some(Message::User { .. })) {
+            if matches!(session.history.last(), Some(Message::User(_))) {
                 session.push_message(Message::Assistant {
                     content: Some(NO_REPLY.into()),
                     reasoning_content: None,
                     tool_calls: Vec::new(),
                 });
             }
-            session.push_message(Message::User { content: prompt });
+            session.push_message(Message::User(prompt));
             self.run_inner(session, &events, &cancellation).await
         };
 
@@ -891,9 +891,7 @@ mod tests {
         let agent = Agent::new(provider.clone(), "local", 2).with_history_budget(400);
         let mut session = Session::new("system", ToolRegistry::default());
         session.history.extend([
-            Message::User {
-                content: "old".into(),
-            },
+            Message::User("old".into()),
             Message::Assistant {
                 content: None,
                 reasoning_content: None,
@@ -1079,7 +1077,7 @@ mod tests {
             .iter()
             .map(|message| match message {
                 Message::System { .. } => "system",
-                Message::User { .. } => "user",
+                Message::User(_) => "user",
                 Message::Assistant { .. } => "assistant",
                 Message::Tool { .. } => "tool",
             })
@@ -1418,7 +1416,7 @@ mod tests {
             .iter()
             .any(|e| matches!(e, AgentEvent::Status(s) if s.contains("Compacted context"))));
         assert!(session.history.iter().any(
-            |m| matches!(m, Message::User { content } if content.contains("<compacted_history>"))
+            |m| matches!(m, Message::User(prompt) if prompt.content.contains("<compacted_history>"))
         ));
 
         let log_path = session.log_path().unwrap();

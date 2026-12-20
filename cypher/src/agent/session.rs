@@ -14,7 +14,7 @@ use serde::{Deserialize, Serialize};
 use crate::config::{
     builtin_presets, AgentMode, DEFAULT_AGENT_SYSTEM_PROMPT, DEFAULT_CHAT_SYSTEM_PROMPT,
 };
-use crate::llm::Message;
+use crate::llm::{Message, PromptContext, UserPrompt};
 use crate::tools::ToolRegistry;
 
 const ELIDED: &str = "[output elided to fit the history budget]";
@@ -49,6 +49,73 @@ enum LogRecord {
     Rewind {
         keep: usize,
     },
+}
+
+fn parse_log_record(line: &str) -> serde_json::Result<LogRecord> {
+    let mut record = serde_json::from_str(line)
+        .or_else(|_| serde_json::from_str(line).map(|message| LogRecord::Message { message }))?;
+    if let LogRecord::Message {
+        message: Message::User(prompt),
+    } = &mut record
+    {
+        if prompt.context.is_none() && prompt.content.contains("<attached_file ") {
+            restore_legacy_files(prompt);
+        }
+    }
+    Ok(record)
+}
+
+pub(crate) fn mention_paths(prompt: &str) -> impl Iterator<Item = &str> {
+    prompt.split_whitespace().filter_map(|token| {
+        let path = token
+            .strip_prefix('@')?
+            .trim_end_matches([',', '.', ';', ':', ')', ']']);
+        (!path.is_empty()).then_some(path)
+    })
+}
+
+// Older logs stored /attach blocks before the prompt and @file blocks after it.
+fn restore_legacy_files(prompt: &mut UserPrompt) {
+    fn block(text: &str) -> Option<(&str, &str, &str)> {
+        let (path, rest) = text
+            .strip_prefix("<attached_file path=\"")?
+            .split_once("\">\n")?;
+        let (body, tail) = rest.split_once("\n</attached_file>\n")?;
+        Some((path, body, tail))
+    }
+
+    let mut text = prompt.content.as_str();
+    let mut context = PromptContext::default();
+    while let Some((path, body, tail)) = block(text) {
+        let Some(rest) = tail.strip_prefix('\n') else {
+            break;
+        };
+        context.attachments.push((path.to_owned(), body.to_owned()));
+        text = rest;
+    }
+    if let Some(index) = text.find("\n\n<attached_file path=\"") {
+        let original = &text[..index];
+        let paths: HashSet<_> = mention_paths(original)
+            .map(|path| path.replace('\\', "/").trim_start_matches("./").to_owned())
+            .collect();
+        let mut suffix = &text[index + 2..];
+        while let Some((path, body, rest)) = block(suffix) {
+            if !paths.contains(path) {
+                break;
+            }
+            context.mentions.push((path.to_owned(), body.to_owned()));
+            suffix = rest;
+        }
+        if suffix.is_empty() {
+            text = original;
+        } else {
+            context.mentions.clear();
+        }
+    }
+    if !context.attachments.is_empty() || !context.mentions.is_empty() {
+        prompt.content = text.to_owned();
+        prompt.context = Some(context);
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -116,17 +183,31 @@ impl Session {
         self.last_usage = None;
     }
 
-    /// Returns messages for an LLM request, injecting `extra_system_context` into the system
-    /// message without mutating `self.history` or the persisted JSONL log.
+    /// Inject system context and file snapshots only into the model-facing messages.
     pub fn request_messages(&self) -> Cow<'_, [Message]> {
-        let Some(extra) = self
+        let extra = self
             .extra_system_context
             .as_deref()
-            .filter(|s| !s.is_empty())
-        else {
+            .filter(|s| !s.is_empty());
+        if extra.is_none()
+            && !self
+                .history
+                .iter()
+                .any(|m| matches!(m, Message::User(p) if p.context.is_some()))
+        {
             return Cow::Borrowed(&self.history);
+        }
+        let mut messages: Vec<_> = self
+            .history
+            .iter()
+            .map(|message| match message {
+                Message::User(prompt) => Message::User(prompt.model_content().into_owned().into()),
+                other => other.clone(),
+            })
+            .collect();
+        let Some(extra) = extra else {
+            return Cow::Owned(messages);
         };
-        let mut messages = self.history.clone();
         if let Some(Message::System { content }) = messages.first_mut() {
             if content.is_empty() {
                 *content = extra.to_owned();
@@ -261,13 +342,13 @@ impl Session {
         let search_start = self.compacted_prefix_end.min(self.history.len());
         let rel_idx = self.history[search_start..]
             .iter()
-            .rposition(|m| matches!(m, Message::User { .. }))?;
+            .rposition(|m| matches!(m, Message::User(_)))?;
         let last_user_idx = search_start + rel_idx;
         if last_user_idx + 1 >= self.history.len() {
             return None;
         }
         let prompt = match &self.history[last_user_idx] {
-            Message::User { content } => content.clone(),
+            Message::User(prompt) => prompt.content.clone(),
             _ => return None,
         };
         let dropped = self.history.len() - (last_user_idx + 1);
@@ -278,19 +359,17 @@ impl Session {
     }
 
     /// Removes the most recent user turn (that user message and everything after it)
-    /// and returns its text (useful for `/edit` or `/undo`).
-    pub fn rewind_last_user_turn(&mut self) -> Option<String> {
+    /// and returns the original input and any file snapshots.
+    pub fn rewind_last_user_turn(&mut self) -> Option<UserPrompt> {
         let search_start = self.compacted_prefix_end.min(self.history.len());
         let rel_idx = self.history[search_start..]
             .iter()
-            .rposition(|m| matches!(m, Message::User { .. }))?;
+            .rposition(|m| matches!(m, Message::User(_)))?;
         let last_user_idx = search_start + rel_idx;
-        let prompt = match &self.history[last_user_idx] {
-            Message::User { content } => content.clone(),
-            _ => return None,
-        };
         let dropped = self.history.len() - last_user_idx;
-        self.history.truncate(last_user_idx);
+        let Some(Message::User(prompt)) = self.history.drain(last_user_idx..).next() else {
+            unreachable!("the last user message was located above")
+        };
         self.last_usage = None;
         self.record_rewind_dropped(dropped);
         Some(prompt)
@@ -347,52 +426,47 @@ impl Session {
             if trimmed.is_empty() {
                 continue;
             }
-            if let Ok(record) = serde_json::from_str::<LogRecord>(trimmed) {
-                match record {
-                    LogRecord::Meta {
-                        workspace: ws,
-                        model: m,
-                        mode: md,
-                        ..
-                    } => {
-                        if workspace.is_none() {
-                            workspace = ws.map(PathBuf::from);
-                        }
-                        if model.is_none() {
-                            model = m;
-                        }
-                        if let Some(md) = md {
-                            mode = md;
-                        }
+            let record = parse_log_record(trimmed).with_context(|| {
+                format!(
+                    "invalid JSONL record at {} line {}",
+                    path.display(),
+                    index + 1
+                )
+            })?;
+            match record {
+                LogRecord::Meta {
+                    workspace: ws,
+                    model: m,
+                    mode: md,
+                    ..
+                } => {
+                    if workspace.is_none() {
+                        workspace = ws.map(PathBuf::from);
                     }
-                    LogRecord::Message { message } => history.push(message),
-                    LogRecord::Mode { mode: md } => mode = md,
-                    LogRecord::SystemPrompt { content } => {
-                        if content.is_empty() {
-                            if matches!(history.first(), Some(Message::System { .. })) {
-                                history.remove(0);
-                            }
-                        } else if let Some(Message::System { content: existing }) =
-                            history.first_mut()
-                        {
-                            *existing = content;
-                        } else {
-                            history.insert(0, Message::System { content });
-                        }
+                    if model.is_none() {
+                        model = m;
                     }
-                    LogRecord::Rewind { keep } => {
-                        history.truncate(keep.min(history.len()));
+                    if let Some(md) = md {
+                        mode = md;
                     }
                 }
-            } else {
-                let message: Message = serde_json::from_str(trimmed).with_context(|| {
-                    format!(
-                        "invalid JSONL record at {} line {}",
-                        path.display(),
-                        index + 1
-                    )
-                })?;
-                history.push(message);
+                LogRecord::Message { message } => history.push(message),
+                LogRecord::Mode { mode: md } => mode = md,
+                LogRecord::SystemPrompt { content } => {
+                    if content.is_empty() {
+                        if matches!(history.first(), Some(Message::System { .. })) {
+                            history.remove(0);
+                        }
+                    } else if let Some(Message::System { content: existing }) = history.first_mut()
+                    {
+                        *existing = content;
+                    } else {
+                        history.insert(0, Message::System { content });
+                    }
+                }
+                LogRecord::Rewind { keep } => {
+                    history.truncate(keep.min(history.len()));
+                }
             }
         }
 
@@ -436,7 +510,13 @@ impl Session {
     }
 
     /// Appends a message to in-memory history and persists it to the append-only `.jsonl` log.
-    pub fn push_message(&mut self, message: Message) {
+    pub fn push_message(&mut self, mut message: Message) {
+        // Distinguish literal markup in new prompts from legacy inline attachments.
+        if let Message::User(prompt) = &mut message {
+            if prompt.context.is_none() && prompt.content.contains("<attached_file ") {
+                prompt.context = Some(PromptContext::default());
+            }
+        }
         self.append_to_log(&message);
         self.history.push(message);
     }
@@ -562,7 +642,7 @@ impl Session {
                 }
             }
         }
-        let is_user = |message: &Message| matches!(message, Message::User { .. });
+        let is_user = |message: &Message| matches!(message, Message::User(_));
         while total > target {
             let Some(start) = self.history.iter().position(is_user) else {
                 return;
@@ -594,7 +674,8 @@ pub fn estimate_tokens(messages: &[Message]) -> usize {
 
 pub fn message_chars(message: &Message) -> usize {
     16 + match message {
-        Message::System { content } | Message::User { content } => content.chars().count(),
+        Message::System { content } => content.chars().count(),
+        Message::User(prompt) => prompt.model_content().chars().count(),
         Message::Assistant {
             content,
             reasoning_content,
@@ -727,7 +808,7 @@ fn summarize_session(path: &Path) -> Result<SessionSummary> {
         if trimmed.is_empty() {
             continue;
         }
-        if let Ok(record) = serde_json::from_str::<LogRecord>(trimmed) {
+        if let Ok(record) = parse_log_record(trimmed) {
             match record {
                 LogRecord::Meta {
                     id: meta_id,
@@ -749,8 +830,8 @@ fn summarize_session(path: &Path) -> Result<SessionSummary> {
                 LogRecord::Message { message } => {
                     message_count += 1;
                     if preview.is_empty() {
-                        if let Message::User { content } = message {
-                            preview = preview_text(&content);
+                        if let Message::User(prompt) = message {
+                            preview = preview_text(&prompt.content);
                         }
                     }
                 }
@@ -758,13 +839,6 @@ fn summarize_session(path: &Path) -> Result<SessionSummary> {
                 LogRecord::SystemPrompt { .. } => {}
                 LogRecord::Rewind { keep } => {
                     message_count = message_count.min(keep);
-                }
-            }
-        } else if let Ok(message) = serde_json::from_str::<Message>(trimmed) {
-            message_count += 1;
-            if preview.is_empty() {
-                if let Message::User { content } = message {
-                    preview = preview_text(&content);
                 }
             }
         }
@@ -914,7 +988,8 @@ fn format_utc_stamp(unix_secs: u64) -> String {
 fn message_bytes(message: &Message) -> usize {
     FRAMING_BYTES
         + match message {
-            Message::System { content } | Message::User { content } => content.len(),
+            Message::System { content } => content.len(),
+            Message::User(prompt) => prompt.model_content().len(),
             Message::Assistant {
                 content,
                 reasoning_content,
@@ -957,9 +1032,7 @@ mod tests {
 
     fn tool_turn(prompt: &str, id: &str, output: &str) -> [Message; 3] {
         [
-            Message::User {
-                content: prompt.into(),
-            },
+            Message::User(prompt.into()),
             Message::Assistant {
                 content: None,
                 reasoning_content: None,
@@ -1006,13 +1079,57 @@ mod tests {
     fn clear_keeps_only_the_system_prompt() {
         for prompt in ["system", ""] {
             let mut session = Session::new(prompt, ToolRegistry::default());
-            session.history.push(Message::User {
-                content: "hi".into(),
-            });
+            session.history.push(Message::User("hi".into()));
             session.clear();
             let expected: Vec<_> = Session::new(prompt, ToolRegistry::default()).history;
             assert_eq!(session.history, expected);
         }
+    }
+
+    #[test]
+    fn legacy_expanded_prompts_restore_without_changing_the_model_input() {
+        let temp = TempWorkspace::new();
+        let path = temp.0.join("old.jsonl");
+        let original = "Check @one and @two";
+        let expanded = format!("<attached_file path=\"notes\">\nreference\n</attached_file>\n\n{original}\n\n<attached_file path=\"one\">\na\n</attached_file>\n<attached_file path=\"two\">\nb\n</attached_file>\n");
+        let message = serde_json::json!({"role":"user","content":expanded});
+        for record in [
+            message.clone(),
+            serde_json::json!({"type":"message","message":message}),
+        ] {
+            fs::write(&path, record.to_string()).unwrap();
+            let mut session = Session::load(&path, ToolRegistry::default(), None).unwrap();
+            assert_eq!(
+                serde_json::to_value(&session.request_messages()[0]).unwrap(),
+                message
+            );
+            assert_eq!(
+                estimate_tokens(&session.history),
+                estimate_tokens(&session.request_messages())
+            );
+            assert_eq!(
+                message_bytes(&session.history[0]),
+                message_bytes(&session.request_messages()[0])
+            );
+            let prompt = session.rewind_last_user_turn().unwrap();
+            assert_eq!(prompt.content, original);
+            let context = prompt.context.unwrap();
+            assert_eq!(context.attachments, [("notes".into(), "reference".into())]);
+            assert_eq!(context.mentions.len(), 2);
+        }
+    }
+
+    #[test]
+    fn literal_attachment_markup_in_new_prompts_survives_resume() {
+        let temp = TempWorkspace::new();
+        let mut session =
+            Session::new("", ToolRegistry::default()).with_persistence(temp.0.clone(), None, None);
+        let literal =
+            "<attached_file path=\"example\">\ntext\n</attached_file>\n\nExplain this format";
+        session.push_message(Message::User(literal.into()));
+        let mut loaded =
+            Session::load(session.log_path().unwrap(), ToolRegistry::default(), None).unwrap();
+        assert_eq!(loaded.rewind_last_user_turn().unwrap().content, literal);
     }
 
     #[test]
@@ -1026,9 +1143,7 @@ mod tests {
         );
         assert!(session.log_path().is_none());
 
-        session.push_message(Message::User {
-            content: "first task".into(),
-        });
+        session.push_message(Message::User("first task".into()));
         session.push_message(Message::Assistant {
             content: Some("working".into()),
             reasoning_content: None,
@@ -1048,9 +1163,7 @@ mod tests {
         }
 
         // Mutating history in memory via fit_history must not alter the on-disk log.
-        session.push_message(Message::User {
-            content: "second task".into(),
-        });
+        session.push_message(Message::User("second task".into()));
         session.push_message(Message::Assistant {
             content: Some("done".into()),
             reasoning_content: None,
@@ -1073,24 +1186,18 @@ mod tests {
 
         let mut resumed = Session::load(&path, ToolRegistry::default(), None).unwrap();
         assert_eq!(resumed.history.len(), 5);
-        resumed.push_message(Message::User {
-            content: "follow up".into(),
-        });
+        resumed.push_message(Message::User("follow up".into()));
         let reloaded = Session::load(&path, ToolRegistry::default(), None).unwrap();
         assert_eq!(reloaded.history.len(), 6);
         assert_eq!(
             reloaded.history.last().unwrap(),
-            &Message::User {
-                content: "follow up".into()
-            }
+            &Message::User("follow up".into())
         );
 
         // Clearing rotates away from the old file so its log stays intact.
         resumed.clear();
         assert!(resumed.log_path().is_none());
-        resumed.push_message(Message::User {
-            content: "fresh".into(),
-        });
+        resumed.push_message(Message::User("fresh".into()));
         assert_ne!(resumed.log_path().unwrap(), path);
         assert_eq!(list_sessions(&sessions_dir).unwrap().len(), 2);
     }
@@ -1099,15 +1206,11 @@ mod tests {
     fn tracks_reported_and_estimated_tokens() {
         let mut session = Session::new("sys", ToolRegistry::default());
         assert!(estimate_tokens(&session.history) > 0);
-        session.push_message(Message::User {
-            content: "a".repeat(350),
-        });
+        session.push_message(Message::User("a".repeat(350).into()));
         assert!(session.current_tokens() >= 100);
         session.record_usage(500, Some(25));
         assert_eq!(session.current_tokens(), 525);
-        session.push_message(Message::User {
-            content: "b".repeat(70),
-        });
+        session.push_message(Message::User("b".repeat(70).into()));
         assert!(session.current_tokens() > 525);
     }
 
@@ -1137,9 +1240,7 @@ mod tests {
             .with_extra_system_context(Some(
                 "<environment_context>\nos: test\n</environment_context>".into(),
             ));
-        session.push_message(Message::User {
-            content: "hello".into(),
-        });
+        session.push_message(Message::User("hello".into()));
 
         assert_eq!(session.system_prompt(), Some(DEFAULT_AGENT_SYSTEM_PROMPT));
         assert!(session.sync_default_system_prompt(AgentMode::Chat));
@@ -1187,17 +1288,17 @@ mod tests {
         assert!(session
             .history
             .iter()
-            .all(|m| !matches!(m, Message::User { content } if content == "turn 1")));
+            .all(|m| !matches!(m, Message::User(p) if p.content == "turn 1")));
 
         assert_eq!(session.prepare_retry().as_deref(), Some("turn 3"));
-        assert_eq!(session.rewind_last_user_turn().as_deref(), Some("turn 3"));
+        assert_eq!(session.rewind_last_user_turn().unwrap().content, "turn 3");
 
         let reloaded = Session::load(&path, ToolRegistry::default(), None).unwrap();
         let user_prompts: Vec<&str> = reloaded
             .history
             .iter()
             .filter_map(|m| match m {
-                Message::User { content } => Some(content.as_str()),
+                Message::User(prompt) => Some(prompt.content.as_str()),
                 _ => None,
             })
             .collect();

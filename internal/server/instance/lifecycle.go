@@ -21,35 +21,38 @@ func (launch backgroundLaunch) ref() instanceRef {
 	return instanceRef{path: launch.path, state: launch.state}
 }
 
-func startBackgroundForEngine(binary string, args []string, engine, model string, port int) (backgroundLaunch, error) {
+func startBackgroundForEngine(binary string, args []string, opts LaunchOptions) (backgroundLaunch, error) {
 	var launch backgroundLaunch
-	if err := validatePort(port); err != nil {
+	if err := validatePort(opts.Port); err != nil {
 		return launch, err
 	}
-	label := serverLabel(engine)
+	if opts.CtxSize < 0 {
+		return launch, fmt.Errorf("context size %d must be non-negative", opts.CtxSize)
+	}
+	label := serverLabel(opts.Engine)
 	err := withStateLock(func(dir string) error {
-		existing, err := findInstance(dir, port)
+		existing, err := findInstance(dir, opts.Port)
 		if err != nil {
 			return err
 		}
 		if existing != nil {
 			if _, err := matchingProcess(existing.state); err == nil {
-				return fmt.Errorf("a managed %s is already running on port %d (PID %d)", serverLabel(existing.state.Engine), port, existing.state.PID)
+				return fmt.Errorf("a managed %s is already running on port %d (PID %d)", serverLabel(existing.state.Engine), opts.Port, existing.state.PID)
 			} else if !errors.Is(err, errProcessNotFound) {
-				return fmt.Errorf("inspect existing instance on port %d: %w", port, err)
+				return fmt.Errorf("inspect existing instance on port %d: %w", opts.Port, err)
 			}
 			if err := removeState(existing.path); err != nil {
 				return err
 			}
 		}
-		if err := CheckPortAvailable(port); err != nil {
+		if err := CheckPortAvailable(opts.Port); err != nil {
 			return err
 		}
 		token, err := newLaunchToken()
 		if err != nil {
 			return err
 		}
-		path := instancePath(dir, port)
+		path := instancePath(dir, opts.Port)
 		cmd := exec.Command(binary, args...)
 		configureBackgroundCommand(cmd)
 		if err := cmd.Start(); err != nil {
@@ -71,7 +74,7 @@ func startBackgroundForEngine(binary string, args []string, engine, model string
 		}
 		launch = backgroundLaunch{
 			state: instanceState{
-				Version: 1, Engine: normalizedEngine(engine), Port: port, Model: model, PID: cmd.Process.Pid, Identity: identity,
+				Version: 1, Engine: normalizedEngine(opts.Engine), Port: opts.Port, Model: opts.Model, ContextSize: opts.CtxSize, PID: cmd.Process.Pid, Identity: identity,
 				Token: token, Status: "running",
 			},
 			path: path, exited: exited,

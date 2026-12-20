@@ -71,7 +71,7 @@ func TestLifecycleHelperProcess(t *testing.T) {
 		if err != nil {
 			os.Exit(1)
 		}
-		launch, err := startBackgroundForEngine(binary, helperArgs("server", port, args[2]), "", "", port)
+		launch, err := startBackgroundForEngine(binary, helperArgs("server", port, args[2]), LaunchOptions{Port: port})
 		if err != nil {
 			fmt.Fprintln(os.Stderr, err)
 			os.Exit(1)
@@ -155,7 +155,7 @@ func registerProcessCleanup(t *testing.T, state instanceState) {
 
 func startTestServer(t *testing.T, binary, mode string, port int, marker string) backgroundLaunch {
 	t.Helper()
-	launch, err := startBackgroundForEngine(binary, helperArgs(mode, port, marker), "", "", port)
+	launch, err := startBackgroundForEngine(binary, helperArgs(mode, port, marker), LaunchOptions{Port: port})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -340,7 +340,7 @@ func TestStopIdentityMismatchDoesNotSignalReplacement(t *testing.T) {
 func TestFailedBackgroundLaunchAndEarlyExitCleanupState(t *testing.T) {
 	useTempHome(t)
 	port := freeTestPort(t)
-	if _, err := startBackgroundForEngine(filepath.Join(t.TempDir(), "missing"), nil, "", "", port); err == nil {
+	if _, err := startBackgroundForEngine(filepath.Join(t.TempDir(), "missing"), nil, LaunchOptions{Port: port}); err == nil {
 		t.Fatal("missing executable should fail")
 	}
 	if ref := readTestInstance(t, port); ref != nil {
@@ -563,7 +563,7 @@ func TestStopAfterSymlinkedExecutableUpdate(t *testing.T) {
 
 	port := freeTestPort(t)
 	launchBinary := filepath.Join(currentLink, "python3")
-	launch, err := startBackgroundForEngine(launchBinary, helperArgs("server", port, "splash-update"), "splash", "org/model", port)
+	launch, err := startBackgroundForEngine(launchBinary, helperArgs("server", port, "splash-update"), LaunchOptions{Engine: "splash", Model: "org/model", Port: port})
 	if err != nil {
 		t.Fatal(err)
 	}

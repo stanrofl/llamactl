@@ -13,14 +13,15 @@ import (
 )
 
 type InstanceInfo struct {
-	Port      int
-	Engine    string
-	Model     string
-	PID       int
-	Status    string
-	StatePath string
-	Legacy    bool
-	Problem   string
+	Port        int
+	Engine      string
+	Model       string
+	ContextSize int
+	PID         int
+	Status      string
+	StatePath   string
+	Legacy      bool
+	Problem     string
 }
 
 // List returns managed background instances in port order without changing state.
@@ -46,6 +47,7 @@ func List() ([]InstanceInfo, error) {
 				info.Engine = normalizedEngine(ref.state.Engine)
 				info.PID = ref.state.PID
 				info.Model = ref.state.Model
+				info.ContextSize = ref.state.ContextSize
 				info.Legacy = ref.state.Legacy
 				_, processErr := matchingProcess(ref.state)
 				switch {

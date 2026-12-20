@@ -267,7 +267,7 @@ func TestNativeDarwinStopAfterExecveAndSymlinkedUpdate(t *testing.T) {
 	t.Setenv("LLAMACTL_TEST_EXECVE_PORT", fmt.Sprintf("%d", port))
 
 	launchBinary := filepath.Join(optLink, "libexec", "python", "bin", "python3")
-	launch, err := startBackgroundForEngine(launchBinary, []string{"-test.run=^TestNativeDarwinExecveHelper$"}, "splash", "org/model", port)
+	launch, err := startBackgroundForEngine(launchBinary, []string{"-test.run=^TestNativeDarwinExecveHelper$"}, LaunchOptions{Engine: "splash", Model: "org/model", Port: port})
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -23,6 +23,7 @@ func TestListManagedInstancesByPortAndStatus(t *testing.T) {
 	running := testState(t, 9000)
 	running.Engine = "splash"
 	running.Model = "org/running-model:Q4_K_M"
+	running.ContextSize = 65536
 	stopping := testState(t, 12000)
 	stopping.Status = "stopping"
 	ownerIdentity, err := inspectProcess(os.Getpid())
@@ -57,22 +58,23 @@ func TestListManagedInstancesByPortAndStatus(t *testing.T) {
 	}
 
 	want := []struct {
-		port   int
-		engine string
-		model  string
-		status string
-		legacy bool
+		port        int
+		engine      string
+		model       string
+		contextSize int
+		status      string
+		legacy      bool
 	}{
 		{port: 6000, status: "unknown"},
 		{port: 7000, engine: "llama.cpp", status: "stale"},
 		{port: 8000, engine: "llama.cpp", status: "stale", legacy: true},
-		{port: 9000, engine: "splash", model: "org/running-model:Q4_K_M", status: "running"},
+		{port: 9000, engine: "splash", model: "org/running-model:Q4_K_M", contextSize: 65536, status: "running"},
 		{port: 12000, engine: "llama.cpp", status: "stopping"},
 	}
 	for index, expected := range want {
 		actual := instances[index]
-		if actual.Port != expected.port || actual.Engine != expected.engine || actual.Model != expected.model || actual.Status != expected.status || actual.Legacy != expected.legacy {
-			t.Errorf("instance %d = %+v, want port=%d engine=%q model=%q status=%s legacy=%t", index, actual, expected.port, expected.engine, expected.model, expected.status, expected.legacy)
+		if actual.Port != expected.port || actual.Engine != expected.engine || actual.Model != expected.model || actual.ContextSize != expected.contextSize || actual.Status != expected.status || actual.Legacy != expected.legacy {
+			t.Errorf("instance %d = %+v, want port=%d engine=%q model=%q contextSize=%d status=%s legacy=%t", index, actual, expected.port, expected.engine, expected.model, expected.contextSize, expected.status, expected.legacy)
 		}
 		if expected.status == "unknown" && actual.Problem == "" {
 			t.Errorf("unknown instance %d has no diagnostic: %+v", index, actual)

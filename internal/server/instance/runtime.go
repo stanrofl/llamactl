@@ -98,7 +98,8 @@ func LaunchBackground(binary string, args []string, opts LaunchOptions) (LaunchR
 		healthPath = "/health"
 	}
 
-	launch, err := startBackgroundForEngine(binary, args, selectedEngine, opts.Model, opts.Port)
+	opts.Engine = selectedEngine
+	launch, err := startBackgroundForEngine(binary, args, opts)
 	if err != nil {
 		return LaunchResult{}, err
 	}

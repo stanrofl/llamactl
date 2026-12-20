@@ -34,16 +34,17 @@ type processOwner struct {
 }
 
 type instanceState struct {
-	Version  int             `json:"version"`
-	Engine   string          `json:"engine,omitempty"`
-	Port     int             `json:"port"`
-	Model    string          `json:"model,omitempty"`
-	PID      int             `json:"pid"`
-	Identity processIdentity `json:"identity"`
-	Token    string          `json:"token"`
-	Status   string          `json:"status"`
-	Legacy   bool            `json:"legacy,omitempty"`
-	Stopper  *processOwner   `json:"stopper,omitempty"`
+	Version     int             `json:"version"`
+	Engine      string          `json:"engine,omitempty"`
+	Port        int             `json:"port"`
+	Model       string          `json:"model,omitempty"`
+	ContextSize int             `json:"context_size,omitempty"`
+	PID         int             `json:"pid"`
+	Identity    processIdentity `json:"identity"`
+	Token       string          `json:"token"`
+	Status      string          `json:"status"`
+	Legacy      bool            `json:"legacy,omitempty"`
+	Stopper     *processOwner   `json:"stopper,omitempty"`
 }
 
 type instanceRef struct {
@@ -118,6 +119,7 @@ func decodeState(data []byte, port int) (instanceState, error) {
 	}
 	token, err := hex.DecodeString(state.Token)
 	if state.Version != 1 || !validEngine(state.Engine) || state.Port != port || validatePort(state.Port) != nil ||
+		state.ContextSize < 0 ||
 		state.PID < 1 || !validIdentity(state.Identity) || err != nil || len(token) != 16 ||
 		(state.Status != "running" && state.Status != "stopping") ||
 		(state.Status == "stopping" && (state.Stopper == nil || state.Stopper.PID < 1 || !validIdentity(state.Stopper.Identity))) ||

@@ -175,7 +175,7 @@ func TestRunCypherPreservesExitCodeWithEphemeralStop(t *testing.T) {
 func TestBuildCypherArgsAddsChatModeForWritingProfiles(t *testing.T) {
 	got := buildCypherArgs(CypherParams{
 		Server: CLIParams{Type: "writing", Port: 8888},
-	}, "org/writer", "", false)
+	}, "org/writer", "", false, 0)
 	want := []string{
 		"--base-url", "http://localhost:8888/v1",
 		"--model", "org/writer",
@@ -190,7 +190,7 @@ func TestBuildCypherArgsAddsChatModeForWritingProfiles(t *testing.T) {
 	overridden := buildCypherArgs(CypherParams{
 		Server: CLIParams{Type: "voice", Port: 8888},
 		Args:   []string{"--mode", "agent"},
-	}, "org/voice", "", false)
+	}, "org/voice", "", false, 0)
 	wantOverridden := []string{
 		"--base-url", "http://localhost:8888/v1",
 		"--model", "org/voice",
@@ -210,7 +210,7 @@ func TestBuildCypherArgsAddsChatModeForWritingProfiles(t *testing.T) {
 		suppressed := buildCypherArgs(CypherParams{
 			Server: CLIParams{Type: "writing", Port: 8888},
 			Args:   args,
-		}, "org/writer", "", false)
+		}, "org/writer", "", false, 0)
 		for _, a := range suppressed {
 			if a == "--mode" {
 				t.Fatalf("did not expect --mode chat with %v, got %v", args, suppressed)
@@ -264,6 +264,109 @@ func TestRunCypherMetaFlagsSkipServerLifecycle(t *testing.T) {
 	})
 	if err != nil || !started {
 		t.Fatalf("expected server startup for positional task after '--', started=%t err=%v", started, err)
+	}
+}
+
+func TestBuildCypherArgsReusedContextWindowPrecedence(t *testing.T) {
+	// Reused preset server with persisted 262144 context window.
+	got := buildCypherArgs(CypherParams{
+		Server: CLIParams{Type: "agentic", Port: 8888},
+	}, "org/model", "", true, 262144)
+	want := []string{
+		"--base-url", "http://localhost:8888/v1",
+		"--model", "org/model",
+		"--context-window", "262144",
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("reused 262144 args = %v, want %v", got, want)
+	}
+
+	// Reused server configured for 32K context window.
+	got = buildCypherArgs(CypherParams{
+		Server: CLIParams{Type: "agentic", Port: 8888},
+	}, "org/model", "", true, 32768)
+	want = []string{
+		"--base-url", "http://localhost:8888/v1",
+		"--model", "org/model",
+		"--context-window", "32768",
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("reused 32768 args = %v, want %v", got, want)
+	}
+
+	// Explicit --ctx overrides persisted context window.
+	explicitCtx := 16384
+	got = buildCypherArgs(CypherParams{
+		Server: CLIParams{Type: "agentic", Port: 8888, ContextSize: &explicitCtx},
+	}, "org/model", "", true, 32768)
+	want = []string{
+		"--base-url", "http://localhost:8888/v1",
+		"--model", "org/model",
+		"--context-window", "16384",
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("explicit --ctx args = %v, want %v", got, want)
+	}
+
+	// Explicit --context-window pass-through suppresses automatic --context-window.
+	got = buildCypherArgs(CypherParams{
+		Server: CLIParams{Type: "agentic", Port: 8888},
+		Args:   []string{"--context-window", "8192"},
+	}, "org/model", "", true, 32768)
+	want = []string{
+		"--base-url", "http://localhost:8888/v1",
+		"--model", "org/model",
+		"--context-window", "8192",
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("explicit --context-window args = %v, want %v", got, want)
+	}
+
+	// Reused server without persisted context window omits --context-window.
+	got = buildCypherArgs(CypherParams{
+		Server: CLIParams{Type: "agentic", Port: 8888},
+	}, "org/model", "", true, 0)
+	want = []string{
+		"--base-url", "http://localhost:8888/v1",
+		"--model", "org/model",
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("reused unknown ctx args = %v, want %v", got, want)
+	}
+}
+
+func TestRunCypherReusesPersistedContextSize(t *testing.T) {
+	var gotArgs []string
+	deps := cypherRunnerDeps{
+		findBinary: func() (string, error) { return "cypher", nil },
+		listInstances: func() ([]InstanceInfo, error) {
+			return []InstanceInfo{
+				{Port: 8888, Engine: "llama.cpp", Model: "org/model", ContextSize: 32768, PID: 100, Status: "running"},
+			}, nil
+		},
+		checkPort:       func(int) error { t.Fatal("checkPort should not be called"); return nil },
+		lookupModel:     func(int) string { return "" },
+		startServer:     func(CLIParams) (LaunchResult, error) { t.Fatal("startServer should not be called"); return LaunchResult{}, nil },
+		stopOwnedServer: func(int, string) (bool, error) { t.Fatal("stopOwnedServer should not be called"); return false, nil },
+		execCypher: func(_ string, args []string) error {
+			gotArgs = args
+			return nil
+		},
+	}
+
+	err := runCypherWithDeps(CypherParams{
+		Server: CLIParams{Type: "agentic", Port: 8888},
+	}, deps)
+	if err != nil {
+		t.Fatalf("runCypherWithDeps returned error: %v", err)
+	}
+	wantArgs := []string{
+		"--base-url", "http://localhost:8888/v1",
+		"--model", "org/model",
+		"--context-window", "32768",
+	}
+	if !reflect.DeepEqual(gotArgs, wantArgs) {
+		t.Fatalf("gotArgs = %v, want %v", gotArgs, wantArgs)
 	}
 }
 

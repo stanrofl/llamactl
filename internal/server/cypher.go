@@ -77,9 +77,11 @@ func runCypherWithDeps(params CypherParams, deps cypherRunnerDeps) error {
 
 	instances, _ := deps.listInstances()
 	reused := false
+	reusedContextSize := 0
 	for _, inst := range instances {
 		if inst.Port == port && inst.Status == "running" {
 			reused = true
+			reusedContextSize = inst.ContextSize
 			if strings.TrimSpace(inst.Model) != "" {
 				fallbackModel = strings.TrimSpace(inst.Model)
 			}
@@ -112,7 +114,7 @@ func runCypherWithDeps(params CypherParams, deps cypherRunnerDeps) error {
 		startedByUs = true
 	}
 
-	cypherArgs := buildCypherArgs(params, deps.lookupModel(port), fallbackModel, reused)
+	cypherArgs := buildCypherArgs(params, deps.lookupModel(port), fallbackModel, reused, reusedContextSize)
 	runErr := deps.execCypher(binary, cypherArgs)
 
 	if params.Ephemeral && startedByUs {
@@ -155,7 +157,7 @@ func resolvedServerContextSize(server CLIParams) int {
 	return 0
 }
 
-func buildCypherArgs(params CypherParams, probedModel, fallbackModel string, reused bool) []string {
+func buildCypherArgs(params CypherParams, probedModel, fallbackModel string, reused bool, reusedContextSize int) []string {
 	baseURL := fmt.Sprintf("http://localhost:%d/v1", params.Server.Port)
 	args := []string{"--base-url", baseURL}
 
@@ -170,10 +172,12 @@ func buildCypherArgs(params CypherParams, probedModel, fallbackModel string, reu
 	if !hasCypherFlag(params.Args, "--context-window") {
 		if params.Server.ContextSize != nil && *params.Server.ContextSize > 0 {
 			args = append(args, "--context-window", strconv.Itoa(*params.Server.ContextSize))
-		} else if !reused {
-			if ctxSize := resolvedServerContextSize(params.Server); ctxSize > 0 {
-				args = append(args, "--context-window", strconv.Itoa(ctxSize))
+		} else if reused {
+			if reusedContextSize > 0 {
+				args = append(args, "--context-window", strconv.Itoa(reusedContextSize))
 			}
+		} else if ctxSize := resolvedServerContextSize(params.Server); ctxSize > 0 {
+			args = append(args, "--context-window", strconv.Itoa(ctxSize))
 		}
 	}
 

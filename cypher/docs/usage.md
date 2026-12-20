@@ -14,9 +14,13 @@
 | `Ctrl+O` | Toggle compact/expanded tool output and results |
 | `Ctrl+U` | Clear the input box |
 | `PgUp` / `PgDn` / Mouse Wheel | Scroll transcript |
+| Left drag / `[Copy]` | Copy visible transcript text on release / copy a code block without its borders |
+| `F2` | Toggle between Cypher mouse controls and native terminal selection, even while generating |
 | `End` | Jump back to bottom and resume auto-follow |
 | `Ctrl+C` | Cancel active turn, or quit when idle |
 | `Esc` | Quit when idle (or deny when an approval modal is open) |
+
+Drag across the transcript to copy what you see. The view stays still until you release the mouse. To use your terminal's own selection and copy shortcut instead, press `F2` (or run `/mouse` when idle). Use `PgUp` and `PgDn` while mouse capture is off; press `F2` again to restore wheel scrolling.
 
 ### Slash Commands
 

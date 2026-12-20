@@ -5,6 +5,7 @@ use std::time::Instant;
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use tui_textarea::TextArea;
 
+use super::selection::Selection;
 use crate::agent::events::{describe_call, AgentEvent};
 use crate::agent::runtime::{ApprovalDecision, ApprovalPrompt};
 use crate::config::{AgentMode, SandboxMode};
@@ -42,7 +43,7 @@ pub const SLASH_COMMANDS: &[(&str, &str)] = &[
     ("/export", "Export conversation as Markdown: /export <path>"),
     ("/copy", "Copy last reply (or '/copy code') to clipboard"),
     ("/thinking", "Toggle collapsed thinking blocks (Ctrl+T)"),
-    ("/mouse", "Toggle terminal mouse capture for text selection"),
+    ("/mouse", "Toggle native terminal selection (F2)"),
     ("/sessions", "List recent saved sessions"),
     ("/resume", "Resume a saved session: /resume [id|latest]"),
     ("/compact", "Summarize older turns in memory"),
@@ -62,6 +63,7 @@ pub enum Action {
     Submit,
     /// Answers the pending approval request.
     Answer(ApprovalDecision),
+    ToggleMouse,
     Cancel,
     Quit,
 }
@@ -140,6 +142,8 @@ pub struct App {
     pub thinking_collapsed: bool,
     pub tools_collapsed: bool,
     pub mouse_capture: bool,
+    pub(super) selection: Selection,
+    pub(super) notice: Option<(String, Instant)>,
     pub entries: VecDeque<Entry>,
     pub textarea: TextArea<'static>,
     pub active: bool,
@@ -179,6 +183,8 @@ impl App {
             thinking_collapsed: true,
             tools_collapsed: true,
             mouse_capture: true,
+            selection: Selection::default(),
+            notice: None,
             entries: VecDeque::new(),
             textarea: new_textarea(),
             active: false,
@@ -367,33 +373,8 @@ impl App {
         }
     }
 
-    pub fn last_assistant_text(&self) -> Option<&str> {
-        self.entries
-            .iter()
-            .rev()
-            .find(|entry| entry.kind == EntryKind::Assistant)
-            .map(|entry| entry.text.as_str())
-    }
-
-    pub fn last_assistant_code_block(&self) -> Option<String> {
-        let text = self.last_assistant_text()?;
-        let mut last_block = None;
-        let mut current: Option<String> = None;
-        for line in text.lines() {
-            if line.trim_start().starts_with("```") {
-                if let Some(buf) = current.take() {
-                    last_block = Some(buf);
-                } else {
-                    current = Some(String::new());
-                }
-            } else if let Some(buf) = current.as_mut() {
-                if !buf.is_empty() {
-                    buf.push('\n');
-                }
-                buf.push_str(line);
-            }
-        }
-        last_block
+    pub(super) fn notify(&mut self, text: String) {
+        self.notice = Some((text, Instant::now()));
     }
 
     pub fn live_tok_per_sec(&self) -> Option<f64> {
@@ -412,10 +393,12 @@ impl App {
     }
 
     pub fn scroll_up(&mut self, lines: usize) {
+        self.selection.cancel();
         self.scroll = self.scroll.saturating_add(lines);
     }
 
     pub fn scroll_down(&mut self, lines: usize) {
+        self.selection.cancel();
         self.scroll = self.scroll.saturating_sub(lines);
     }
 
@@ -450,6 +433,7 @@ impl App {
 
     /// Shows the approval modal for `prompt`.
     pub fn request_approval(&mut self, mut prompt: ApprovalPrompt) {
+        self.selection.cancel();
         prompt.summary = display_inline_text(&prompt.summary);
         prompt.session_pattern = display_inline_text(&prompt.session_pattern);
         prompt.detail = prompt.detail.map(display_text);
@@ -460,6 +444,10 @@ impl App {
     pub fn key(&mut self, key: KeyEvent) -> Action {
         if key.kind == KeyEventKind::Release {
             return Action::None;
+        }
+        self.selection.cancel();
+        if key.code == KeyCode::F(2) {
+            return Action::ToggleMouse;
         }
         if key.modifiers.contains(KeyModifiers::CONTROL)
             && matches!(key.code, KeyCode::Char('c' | 'C'))

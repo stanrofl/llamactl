@@ -26,6 +26,8 @@ Requires stable Rust (`edition = "2021"`), `bash` (Unix) or PowerShell 7 `pwsh` 
 
    If you are using `llamactl`, you can also launch `cypher` directly against a managed server with `llamactl cypher` (see [Usage & Options](../docs/usage.md)).
 
+In the TUI, drag to copy transcript text, click `[Copy]` on a code block, or press `F2` to use native terminal selection. `/copy` copies the full last reply and `/copy code` copies its last fenced code block.
+
 ## Documentation
 
 - [Building & Compiling](./docs/build.md) — Requirements, Cargo builds, test/lint checks, and cross-compilation aliases

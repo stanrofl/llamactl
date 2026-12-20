@@ -1,4 +1,5 @@
 pub mod app;
+mod selection;
 pub mod ui;
 
 use std::collections::BTreeMap;
@@ -15,7 +16,7 @@ use async_trait::async_trait;
 use crossterm::cursor::Show;
 use crossterm::event::{
     DisableMouseCapture, EnableMouseCapture, Event, EventStream, KeyCode, KeyEvent, KeyEventKind,
-    KeyModifiers, MouseEventKind,
+    KeyModifiers, MouseButton, MouseEventKind,
 };
 #[cfg(not(windows))]
 use crossterm::event::{
@@ -314,6 +315,7 @@ where
                     match app.key(key) {
                         Action::None => {}
                         Action::Quit => break Ok(()),
+                        Action::ToggleMouse => toggle_mouse(&mut app),
                         Action::Cancel => {
                             if let Some((token, _)) = &turn {
                                 if !token.is_cancelled() {
@@ -343,7 +345,7 @@ where
                     app.paste(&text);
                     dirty = true;
                 }
-                Some(Ok(Event::Mouse(mouse))) => {
+                Some(Ok(Event::Mouse(mouse))) if app.mouse_capture && app.approval.is_none() => {
                     match mouse.kind {
                         MouseEventKind::ScrollUp => {
                             app.scroll_up(3);
@@ -353,10 +355,19 @@ where
                             app.scroll_down(3);
                             dirty = true;
                         }
+                        MouseEventKind::Down(MouseButton::Left)
+                        | MouseEventKind::Drag(MouseButton::Left)
+                        | MouseEventKind::Up(MouseButton::Left) if app.completions().is_empty() => {
+                            if let Some(text) = app.selection.mouse(mouse) {
+                                copy_text(&mut app, &text);
+                            }
+                            dirty = true;
+                        }
                         _ => {}
                     }
                 }
                 Some(Ok(Event::Resize(_, _))) => {
+                    app.selection = Default::default();
                     if let Err(error) = terminal.autoresize() {
                         break Err(error.into());
                     }
@@ -376,6 +387,10 @@ where
                 dirty = true;
             }
             _ = ticker.tick() => {
+                if app.notice.as_ref().is_some_and(|(_, start)| start.elapsed() >= Duration::from_secs(3)) {
+                    app.notice = None;
+                    dirty = true;
+                }
                 if turn.as_ref().is_some_and(|(_, handle)| handle.is_finished()) {
                     if let Some((_, handle)) = turn.take() {
                         if let Err(error) = handle.await {
@@ -491,34 +506,14 @@ async fn submit(
                 return SubmitOutcome::None;
             }
             "/mouse" => {
-                app.mouse_capture = !app.mouse_capture;
-                if app.mouse_capture {
-                    let _ = execute!(io::stdout(), EnableMouseCapture);
-                    app.push(EntryKind::Status, "Mouse scroll capture enabled".to_owned());
-                } else {
-                    let _ = execute!(io::stdout(), DisableMouseCapture);
-                    app.push(
-                        EntryKind::Status,
-                        "Mouse capture disabled (native terminal text selection active)".to_owned(),
-                    );
-                }
+                toggle_mouse(app);
                 return SubmitOutcome::None;
             }
             "/copy" => {
                 let want_code = arg.eq_ignore_ascii_case("code");
-                let target = if want_code {
-                    app.last_assistant_code_block()
-                } else {
-                    app.last_assistant_text().map(str::to_owned)
-                };
+                let target = copy_target(&session.lock().await.history, want_code);
                 match target {
-                    Some(text) if !text.is_empty() => match copy_to_clipboard(&text) {
-                        Ok(method) => app.push(
-                            EntryKind::Status,
-                            format!("Copied {} bytes via {method}", text.len()),
-                        ),
-                        Err(err) => app.push(EntryKind::Error, format!("Copy failed: {err:#}")),
-                    },
+                    Some(text) if !text.is_empty() => copy_text(app, &text),
                     _ => app.push(
                         EntryKind::Status,
                         if want_code {
@@ -1151,6 +1146,54 @@ fn export_markdown(root: &Path, raw: &str, history: &[Message]) -> Result<PathBu
     Ok(path)
 }
 
+fn toggle_mouse(app: &mut App) {
+    let result = if app.mouse_capture {
+        execute!(io::stdout(), DisableMouseCapture)
+    } else {
+        execute!(io::stdout(), EnableMouseCapture)
+    };
+    if let Err(err) = result {
+        app.notify(format!("Cannot toggle mouse capture: {err}"));
+        return;
+    }
+    app.mouse_capture = !app.mouse_capture;
+    app.selection = Default::default();
+    for entry in &mut app.entries {
+        if entry.kind == EntryKind::Assistant {
+            entry.height = None;
+        }
+    }
+    app.notify(if app.mouse_capture {
+        "Drag to copy · Wheel to scroll".into()
+    } else {
+        "Native text selection · PgUp/PgDn to scroll · F2 to restore wheel".into()
+    });
+}
+
+fn copy_target(history: &[Message], want_code: bool) -> Option<String> {
+    // The rendered transcript splits and eventually evicts long replies.
+    let text = history.iter().rev().find_map(|message| match message {
+        Message::Assistant {
+            content: Some(text),
+            ..
+        } if !text.is_empty() => Some(text),
+        _ => None,
+    })?;
+    if want_code {
+        ui::last_code_block(text)
+    } else {
+        Some(text.clone())
+    }
+}
+
+fn copy_text(app: &mut App, text: &str) {
+    app.notify(match copy_to_clipboard(text) {
+        Ok("OSC 52") => format!("Sent {} bytes to terminal clipboard via OSC 52", text.len()),
+        Ok(method) => format!("Copied {} bytes via {method}", text.len()),
+        Err(err) => format!("Copy failed: {err:#}"),
+    });
+}
+
 fn copy_to_clipboard(text: &str) -> Result<&'static str> {
     let encoded = encode_base64(text.as_bytes());
     let mut stdout = io::stdout();
@@ -1179,10 +1222,11 @@ fn copy_to_clipboard(text: &str) -> Result<&'static str> {
             .stderr(std::process::Stdio::null())
             .spawn()
         {
-            if let Some(mut stdin) = child.stdin.take() {
-                let _ = stdin.write_all(text.as_bytes());
-            }
-            if child.wait().is_ok_and(|s| s.success()) {
+            let written = child
+                .stdin
+                .take()
+                .is_some_and(|mut stdin| stdin.write_all(text.as_bytes()).is_ok());
+            if child.wait().is_ok_and(|s| s.success()) && written {
                 return Ok(cmd);
             }
         }
@@ -1364,6 +1408,19 @@ mod tests {
             shell: None,
             pending_attachments: Vec::new(),
         }
+    }
+
+    #[test]
+    fn copies_complete_reply_and_fenced_code_across_display_limits() {
+        let code = format!("{}\n\tend", "é".repeat(140_000));
+        let reply = format!("```txt\nfirst\n```\n\n~~~rust\n{code}\n~~~\n");
+        let history = [Message::Assistant {
+            content: Some(reply.clone()),
+            reasoning_content: None,
+            tool_calls: Vec::new(),
+        }];
+        assert_eq!(copy_target(&history, false), Some(reply));
+        assert_eq!(copy_target(&history, true), Some(code));
     }
 
     #[tokio::test]

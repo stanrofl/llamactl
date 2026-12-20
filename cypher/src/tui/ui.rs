@@ -6,6 +6,7 @@ use ratatui::widgets::{Block, Borders, Clear, Paragraph, Wrap};
 use ratatui::Frame;
 
 use super::app::{App, CompletionItem, Entry, EntryKind, ToolState};
+use super::selection::COPY_BUTTON;
 use crate::agent::runtime::{ApprovalKind, ApprovalPrompt};
 use crate::config::AgentMode;
 
@@ -21,6 +22,7 @@ fn spinner_glyph(frame: usize) -> &'static str {
 struct RenderOptions {
     thinking_collapsed: bool,
     tools_collapsed: bool,
+    mouse_capture: bool,
     active: bool,
     spinner_frame: usize,
 }
@@ -28,6 +30,7 @@ struct RenderOptions {
 pub fn draw(frame: &mut Frame<'_>, app: &mut App) {
     let area = frame.area();
     if area.width < 20 || area.height < 7 {
+        app.selection = Default::default();
         frame.render_widget(
             Paragraph::new("Cypher: enlarge terminal").style(Style::default().fg(ACCENT)),
             area,
@@ -57,6 +60,7 @@ pub fn draw(frame: &mut Frame<'_>, app: &mut App) {
     let opts = RenderOptions {
         thinking_collapsed: app.thinking_collapsed,
         tools_collapsed: app.tools_collapsed,
+        mouse_capture: app.mouse_capture,
         active: app.active,
         spinner_frame: app.spinner_frame,
     };
@@ -75,6 +79,7 @@ pub fn draw(frame: &mut Frame<'_>, app: &mut App) {
     let bottom = total - app.scroll;
     let top = bottom.saturating_sub(height);
     let mut lines = Vec::new();
+    let mut blocks = Vec::new();
     let mut skip = 0;
     let mut position = 0;
     let mut prev_kind = None;
@@ -84,7 +89,21 @@ pub fn draw(frame: &mut Frame<'_>, app: &mut App) {
             if lines.is_empty() {
                 skip = top - position;
             }
-            lines.extend(entry_lines(entry, opts, prev_kind, idx == last_idx, width));
+            let mut entry_blocks = Vec::new();
+            let rendered = entry_lines(
+                entry,
+                opts,
+                prev_kind,
+                idx == last_idx,
+                width,
+                &mut entry_blocks,
+            );
+            blocks.extend(
+                entry_blocks
+                    .into_iter()
+                    .map(|(line, code)| (lines.len() + line, code)),
+            );
+            lines.extend(rendered);
         }
         position += rows;
         prev_kind = Some(entry.kind);
@@ -93,10 +112,8 @@ pub fn draw(frame: &mut Frame<'_>, app: &mut App) {
         }
     }
     let skip = u16::try_from(skip).unwrap_or(u16::MAX);
-    let transcript = Paragraph::new(Text::from(lines))
-        .wrap(Wrap { trim: false })
-        .scroll((skip, 0));
-    frame.render_widget(transcript, transcript_area);
+    app.selection
+        .render(frame, transcript_area, lines, skip, blocks);
 
     let input_title = if let Some(activity) = app.active_activity_label() {
         let spinner = spinner_glyph(app.spinner_frame);
@@ -107,19 +124,25 @@ pub fn draw(frame: &mut Frame<'_>, app: &mut App) {
                 .add_modifier(Modifier::BOLD),
         ))
     } else {
-        let mut title = match app.mode {
-            AgentMode::Agent => " Task ".to_owned(),
-            AgentMode::Chat => " Message ".to_owned(),
+        let title = match app.mode {
+            AgentMode::Agent => " Task ",
+            AgentMode::Chat => " Message ",
         };
-        if !app.mouse_capture {
-            title.push_str("[mouse off] ");
-        }
         Line::from(title)
     };
-    frame.render_widget(
-        Block::new().borders(Borders::TOP).title(input_title),
-        areas[2],
-    );
+    let mouse_hint = if app.mouse_capture {
+        " Drag to copy · F2 native "
+    } else {
+        " Native selection · F2 wheel "
+    };
+    let mut input_block = Block::new().borders(Borders::TOP);
+    if input_title.width() + mouse_hint.chars().count() < usize::from(area.width)
+        || !app.mouse_capture
+    {
+        input_block =
+            input_block.title(Line::styled(mouse_hint, Style::new().fg(ACCENT)).right_aligned());
+    }
+    frame.render_widget(input_block.title(input_title), areas[2]);
     let input_area = Rect {
         x: areas[2].x.saturating_add(1),
         y: areas[2].y.saturating_add(1),
@@ -139,6 +162,8 @@ pub fn draw(frame: &mut Frame<'_>, app: &mut App) {
             " Approval required:  [y] Allow once   [a] Allow for session   [n] Deny   [Ctrl-C] Cancel ".to_owned(),
             Color::Yellow,
         )
+    } else if let Some((notice, _)) = &app.notice {
+        (format!(" {notice}"), ACCENT)
     } else if app.scroll > 0 {
         (
             format!(
@@ -150,7 +175,7 @@ pub fn draw(frame: &mut Frame<'_>, app: &mut App) {
         )
     } else if app.active {
         (
-            " Working   Ctrl-C Cancel   Ctrl-T Thinking   Ctrl-O Tool output   PgUp/PgDn/Wheel Scroll "
+            " Working   Ctrl-C Cancel   Ctrl-T Thinking   Ctrl-O Tool output   PgUp/PgDn Scroll "
                 .to_owned(),
             MUTED,
         )
@@ -406,6 +431,7 @@ fn entry_lines(
     prev_kind: Option<EntryKind>,
     is_last: bool,
     width: u16,
+    blocks: &mut Vec<(usize, String)>,
 ) -> Vec<Line<'static>> {
     match entry.kind {
         EntryKind::User => render_user_entry(&entry.text, prev_kind, width),
@@ -424,7 +450,9 @@ fn entry_lines(
                 Line::from(spans)
             })
             .collect(),
-        EntryKind::Assistant => render_assistant_entry(&entry.text, prev_kind),
+        EntryKind::Assistant => {
+            render_assistant_entry(&entry.text, prev_kind, opts.mouse_capture, blocks)
+        }
         EntryKind::TurnFooter => vec![Line::from(Span::styled(
             format!("  ✓ {}", entry.text),
             Style::default().fg(MUTED).add_modifier(Modifier::ITALIC),
@@ -744,7 +772,12 @@ fn render_stream_entry(
         .collect()
 }
 
-fn render_assistant_entry(text: &str, prev_kind: Option<EntryKind>) -> Vec<Line<'static>> {
+fn render_assistant_entry(
+    text: &str,
+    prev_kind: Option<EntryKind>,
+    mouse_capture: bool,
+    blocks: &mut Vec<(usize, String)>,
+) -> Vec<Line<'static>> {
     let mut lines = Vec::new();
     let continuing = prev_kind == Some(EntryKind::Assistant);
     if prev_kind.is_some() && !continuing {
@@ -766,7 +799,19 @@ fn render_assistant_entry(text: &str, prev_kind: Option<EntryKind>) -> Vec<Line<
             ),
         ]));
     }
-    for mut line in markdown_lines(text) {
+    let mut body = markdown_lines(text, blocks);
+    if mouse_capture {
+        for (line, _) in blocks {
+            body[*line].spans.insert(
+                0,
+                Span::styled(format!("{COPY_BUTTON} "), Style::new().fg(ACCENT)),
+            );
+            *line += lines.len();
+        }
+    } else {
+        blocks.clear();
+    }
+    for mut line in body {
         let mut spans = Vec::with_capacity(line.spans.len() + 1);
         spans.push(Span::raw("  "));
         spans.append(&mut line.spans);
@@ -878,14 +923,46 @@ fn parse_hunk_header(line: &str) -> Option<(usize, usize)> {
     Some((old_start, new_start))
 }
 
-fn markdown_lines(markdown: &str) -> Vec<Line<'static>> {
+fn markdown_events(markdown: &str) -> impl Iterator<Item = MdEvent<'_>> {
     let options =
         Options::ENABLE_TABLES | Options::ENABLE_STRIKETHROUGH | Options::ENABLE_TASKLISTS;
-    let parser = Parser::new_ext(markdown, options);
+    Parser::new_ext(markdown, options)
+}
+
+fn read_code_block<'a>(events: &mut impl Iterator<Item = MdEvent<'a>>) -> String {
+    let mut code = String::new();
+    for event in events {
+        match event {
+            MdEvent::Text(text) => code.push_str(&text),
+            MdEvent::End(TagEnd::CodeBlock) => break,
+            _ => {}
+        }
+    }
+    if code.ends_with('\n') {
+        code.pop();
+    }
+    code
+}
+
+pub(super) fn last_code_block(markdown: &str) -> Option<String> {
+    let mut events = markdown_events(markdown);
+    let mut last = None;
+    while let Some(event) = events.next() {
+        if matches!(
+            event,
+            MdEvent::Start(Tag::CodeBlock(pulldown_cmark::CodeBlockKind::Fenced(_)))
+        ) {
+            last = Some(read_code_block(&mut events));
+        }
+    }
+    last
+}
+
+fn markdown_lines(markdown: &str, blocks: &mut Vec<(usize, String)>) -> Vec<Line<'static>> {
+    let mut parser = markdown_events(markdown);
     let mut lines: Vec<Line<'static>> = Vec::new();
     let mut current: Vec<Span<'static>> = Vec::new();
     let mut style_stack: Vec<Style> = vec![Style::default().fg(Color::Reset)];
-    let mut in_code_block = false;
     let mut in_table = false;
     let mut in_table_head = false;
     let mut table_row: Vec<String> = Vec::new();
@@ -897,7 +974,7 @@ fn markdown_lines(markdown: &str) -> Vec<Line<'static>> {
         lines.push(Line::from(std::mem::take(current)));
     };
 
-    for event in parser {
+    while let Some(event) = parser.next() {
         let base_style = *style_stack.last().unwrap_or(&Style::default());
         match event {
             MdEvent::Start(tag) => match tag {
@@ -946,7 +1023,7 @@ fn markdown_lines(markdown: &str) -> Vec<Line<'static>> {
                     if !current.is_empty() {
                         flush(&mut lines, &mut current);
                     }
-                    in_code_block = true;
+                    let header = lines.len();
                     let lang = match kind {
                         pulldown_cmark::CodeBlockKind::Fenced(lang) if !lang.is_empty() => {
                             format!("┌─ {lang} ──")
@@ -954,7 +1031,14 @@ fn markdown_lines(markdown: &str) -> Vec<Line<'static>> {
                         _ => "┌────".to_owned(),
                     };
                     lines.push(Line::from(Span::styled(lang, Style::default().fg(MUTED))));
-                    style_stack.push(Style::default().fg(Color::Gray));
+                    let code = read_code_block(&mut parser);
+                    for part in code.split('\n') {
+                        current.push(Span::styled("│ ", Style::default().fg(MUTED)));
+                        current.extend(highlight_code_line(part));
+                        flush(&mut lines, &mut current);
+                    }
+                    blocks.push((header, code));
+                    lines.push(Line::from(Span::styled("└──────", Style::new().fg(MUTED))));
                 }
                 Tag::Table(_) => {
                     if !current.is_empty() {
@@ -1011,19 +1095,6 @@ fn markdown_lines(markdown: &str) -> Vec<Line<'static>> {
                         flush(&mut lines, &mut current);
                     }
                 }
-                TagEnd::CodeBlock => {
-                    if style_stack.len() > 1 {
-                        style_stack.pop();
-                    }
-                    if !current.is_empty() {
-                        flush(&mut lines, &mut current);
-                    }
-                    lines.push(Line::from(Span::styled(
-                        "└──────",
-                        Style::default().fg(MUTED),
-                    )));
-                    in_code_block = false;
-                }
                 TagEnd::Table => {
                     in_table = false;
                 }
@@ -1071,16 +1142,6 @@ fn markdown_lines(markdown: &str) -> Vec<Line<'static>> {
             MdEvent::Text(text) => {
                 if in_table {
                     table_cell.push_str(&text);
-                } else if in_code_block {
-                    for (idx, part) in text.split('\n').enumerate() {
-                        if idx > 0 {
-                            flush(&mut lines, &mut current);
-                        }
-                        if !part.is_empty() {
-                            current.push(Span::styled("│ ", Style::default().fg(MUTED)));
-                            current.extend(highlight_code_line(part));
-                        }
-                    }
                 } else {
                     for (idx, part) in text.split('\n').enumerate() {
                         if idx > 0 {
@@ -1287,15 +1348,25 @@ fn wrapped_height(
             }
         }
     }
-    let rows = Paragraph::new(entry_lines(entry, opts, prev_kind, is_last, width))
-        .wrap(Wrap { trim: false })
-        .line_count(width);
+    let rows = Paragraph::new(entry_lines(
+        entry,
+        opts,
+        prev_kind,
+        is_last,
+        width,
+        &mut Vec::new(),
+    ))
+    .wrap(Wrap { trim: false })
+    .line_count(width);
     entry.height = Some((width, prev_kind, rows));
     rows
 }
 
 #[cfg(test)]
 mod tests {
+    use crossterm::event::{
+        KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
+    };
     use ratatui::backend::TestBackend;
     use ratatui::Terminal;
 
@@ -1310,6 +1381,58 @@ mod tests {
             .iter()
             .map(|cell| cell.symbol())
             .collect::<String>()
+    }
+
+    fn mouse(kind: MouseEventKind, column: u16, row: u16) -> MouseEvent {
+        MouseEvent {
+            kind,
+            column,
+            row,
+            modifiers: KeyModifiers::NONE,
+        }
+    }
+
+    #[test]
+    fn reverse_drag_copies_frozen_visible_text_during_streaming() {
+        let mut app = App::new("local".into(), "bash".into());
+        app.begin_turn("prompt".into());
+        app.apply(AgentEvent::AssistantDelta("one界!\ntwo".into()));
+        let mut terminal = Terminal::new(TestBackend::new(40, 12)).unwrap();
+        terminal.draw(|frame| draw(frame, &mut app)).unwrap();
+        app.selection
+            .mouse(mouse(MouseEventKind::Down(MouseButton::Left), 4, 6));
+        app.selection
+            .mouse(mouse(MouseEventKind::Drag(MouseButton::Left), 3, 5));
+        app.apply(AgentEvent::AssistantDelta("\nthree\nfour\nfive".into()));
+        terminal.draw(|frame| draw(frame, &mut app)).unwrap();
+        assert!(terminal.backend().buffer()[(3, 5)]
+            .modifier
+            .contains(Modifier::REVERSED));
+        let text = app
+            .selection
+            .mouse(mouse(MouseEventKind::Up(MouseButton::Left), 3, 5));
+        assert_eq!(text.as_deref(), Some("ne界!\n  two"));
+        assert_eq!(
+            app.key(KeyEvent::new(KeyCode::F(2), KeyModifiers::NONE)),
+            super::super::app::Action::ToggleMouse
+        );
+    }
+
+    #[test]
+    fn copy_button_targets_the_clicked_block_after_wrapping_and_scrolling() {
+        let mut app = App::new("local".into(), "bash".into());
+        app.push(EntryKind::Assistant, "A long line of text that wraps before the first code block.\n```rust\nfn one() {\n    test();\n}\n```\n```txt\nsecond\n```".into());
+        let mut terminal = Terminal::new(TestBackend::new(30, 14)).unwrap();
+        app.scroll_up(1);
+        terminal.draw(|frame| draw(frame, &mut app)).unwrap();
+        let buffer = terminal.backend().buffer();
+        let row = (2..10).find(|&y| buffer[(2, y)].symbol() == "[").unwrap();
+        app.selection
+            .mouse(mouse(MouseEventKind::Down(MouseButton::Left), 4, row));
+        let code = app
+            .selection
+            .mouse(mouse(MouseEventKind::Up(MouseButton::Left), 4, row));
+        assert_eq!(code.as_deref(), Some("fn one() {\n    test();\n}"));
     }
 
     #[test]

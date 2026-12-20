@@ -2,6 +2,7 @@ package instance
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -15,6 +16,7 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
@@ -43,7 +45,7 @@ func TestLifecycleHelperProcess(t *testing.T) {
 		os.Exit(2)
 	}
 	switch args[0] {
-	case "server", "loading", "resist":
+	case "server", "loading", "delayed", "resist":
 		if args[0] == "resist" {
 			signal.Ignore(syscall.SIGTERM)
 		}
@@ -53,10 +55,13 @@ func TestLifecycleHelperProcess(t *testing.T) {
 			os.Exit(1)
 		}
 		fmt.Println(args[2])
+		var probes atomic.Int32
 		handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			if r.URL.Path != "/health" {
+			if r.URL.Path != "/health" && r.URL.Path != "/ready" {
 				http.NotFound(w, r)
 			} else if args[0] == "loading" {
+				w.WriteHeader(http.StatusServiceUnavailable)
+			} else if args[0] == "delayed" && probes.Add(1) < 3 {
 				w.WriteHeader(http.StatusServiceUnavailable)
 			} else {
 				w.WriteHeader(http.StatusOK)
@@ -79,7 +84,7 @@ func TestLifecycleHelperProcess(t *testing.T) {
 		if err := json.NewEncoder(os.Stdout).Encode(launch.state); err != nil {
 			os.Exit(1)
 		}
-		ready, err := waitUntilReadyAt(clientURL(port), "/health", "llama-server", launch.exited, 10*time.Second)
+		ready, err := waitUntilReadyAt(context.Background(), clientURL(port), "/health", "llama-server", launch.exited, 10*time.Second)
 		if err != nil || !ready {
 			fmt.Fprintf(os.Stderr, "startup failed: ready=%t err=%v\n", ready, err)
 			os.Exit(1)
@@ -161,7 +166,7 @@ func startTestServer(t *testing.T, binary, mode string, port int, marker string)
 	}
 	registerProcessCleanup(t, launch.state)
 	if mode == "server" {
-		ready, err := waitUntilReadyAt(clientURL(port), "/health", "llama-server", launch.exited, 10*time.Second)
+		ready, err := waitUntilReadyAt(context.Background(), clientURL(port), "/health", "llama-server", launch.exited, 10*time.Second)
 		if err != nil || !ready {
 			t.Fatalf("helper did not start: ready=%t err=%v", ready, err)
 		}
@@ -299,7 +304,7 @@ func TestStopDuringStartupAndOldWaiterCannotRemoveReplacement(t *testing.T) {
 	if err := Stop(port); err != nil {
 		t.Fatal(err)
 	}
-	if ready, err := waitUntilReadyAt(clientURL(port), "/health", "llama-server", first.exited, 5*time.Second); err == nil || ready {
+	if ready, err := waitUntilReadyAt(context.Background(), clientURL(port), "/health", "llama-server", first.exited, 5*time.Second); err == nil || ready {
 		t.Fatalf("startup waiter should observe the stopped child: ready=%t err=%v", ready, err)
 	}
 	replacement := startTestServer(t, testBinary(t), "server", port, "replacement")
@@ -526,7 +531,7 @@ func TestStopForcesTerminationWhenGracefulSignalIsIgnored(t *testing.T) {
 	useTempHome(t)
 	port := freeTestPort(t)
 	launch := startTestServer(t, testBinary(t), "resist", port, "ignore-graceful-stop")
-	if ready, err := waitUntilReadyAt(clientURL(port), "/health", "llama-server", launch.exited, 10*time.Second); err != nil || !ready {
+	if ready, err := waitUntilReadyAt(context.Background(), clientURL(port), "/health", "llama-server", launch.exited, 10*time.Second); err != nil || !ready {
 		t.Fatalf("helper did not become ready: ready=%t err=%v", ready, err)
 	}
 	if err := Stop(port); err != nil {
@@ -568,7 +573,7 @@ func TestStopAfterSymlinkedExecutableUpdate(t *testing.T) {
 		t.Fatal(err)
 	}
 	registerProcessCleanup(t, launch.state)
-	ready, err := waitUntilReadyAt(clientURL(port), "/health", "splash", launch.exited, 10*time.Second)
+	ready, err := waitUntilReadyAt(context.Background(), clientURL(port), "/ready", "splash", launch.exited, 10*time.Second)
 	if err != nil || !ready {
 		t.Fatalf("helper did not become ready: ready=%t err=%v", ready, err)
 	}
@@ -590,8 +595,8 @@ func TestStopAfterSymlinkedExecutableUpdate(t *testing.T) {
 	}
 
 	instances, err := List()
-	if err != nil || len(instances) != 1 || instances[0].Status != "running" {
-		t.Fatalf("expected running splash instance after update, got %+v, err=%v", instances, err)
+	if err != nil || len(instances) != 1 || instances[0].Status != "ready" {
+		t.Fatalf("expected ready splash instance after update, got %+v, err=%v", instances, err)
 	}
 	if err := Stop(port); err != nil {
 		t.Fatalf("Stop failed after symlinked executable update: %v", err)
@@ -677,5 +682,108 @@ func TestStopIfOwnedVerifiesLaunchToken(t *testing.T) {
 
 	if _, err := StopIfOwned(port, "   "); err == nil {
 		t.Fatal("expected empty token to be rejected")
+	}
+}
+
+func TestLaunchBackgroundContextWaitsAndPreservesStateOnCancel(t *testing.T) {
+	useTempHome(t)
+	port := freeTestPort(t)
+	res, err := launchBackgroundContext(context.Background(), testBinary(t), helperArgs("delayed", port, "delayed-ready"), LaunchOptions{
+		Model: "test",
+		Port:  port,
+	})
+	if err != nil || res.Port != port || res.Token == "" {
+		t.Fatalf("expected delayed launch to succeed, got res=%+v err=%v", res, err)
+	}
+	if err := Stop(port); err != nil {
+		t.Fatal(err)
+	}
+
+	cancelPort := freeTestPort(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	go func() {
+		time.Sleep(150 * time.Millisecond)
+		cancel()
+	}()
+	canceledRes, err := launchBackgroundContext(ctx, testBinary(t), helperArgs("loading", cancelPort, "still-loading"), LaunchOptions{
+		Model: "test",
+		Port:  cancelPort,
+	})
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected context.Canceled, got %v", err)
+	}
+	if canceledRes.Port != cancelPort || canceledRes.Token == "" {
+		t.Fatalf("expected launch identity to be returned on cancel, got %+v", canceledRes)
+	}
+	ref := readTestInstance(t, cancelPort)
+	if ref == nil || ref.state.Token != canceledRes.Token {
+		t.Fatalf("expected instance state to be preserved on cancel, got %+v", ref)
+	}
+	t.Cleanup(func() {
+		_, _ = StopIfOwned(cancelPort, canceledRes.Token)
+	})
+}
+
+func TestWaitUntilInstanceReadyStates(t *testing.T) {
+	useTempHome(t)
+
+	// Transitions from 503 to 200.
+	port := freeTestPort(t)
+	delayed := startTestServer(t, testBinary(t), "delayed", port, "delayed-wait")
+	if err := waitUntilInstanceReady(context.Background(), port, delayed.state.Token, 25*time.Millisecond); err != nil {
+		t.Fatalf("expected delayed server to become ready, got %v", err)
+	}
+	if err := Stop(port); err != nil {
+		t.Fatal(err)
+	}
+
+	// Token mismatch fails fast.
+	loadingPort := freeTestPort(t)
+	loading := startTestServer(t, testBinary(t), "loading", loadingPort, "loading-wait")
+	if err := waitUntilInstanceReady(context.Background(), loadingPort, "wrong-token", 25*time.Millisecond); err == nil {
+		t.Fatal("expected token mismatch to fail")
+	}
+
+	// Context cancel fails cleanly while leaving process intact.
+	ctx, cancel := context.WithCancel(context.Background())
+	go func() {
+		time.Sleep(100 * time.Millisecond)
+		cancel()
+	}()
+	if err := waitUntilInstanceReady(ctx, loadingPort, loading.state.Token, 25*time.Millisecond); !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected context.Canceled, got %v", err)
+	}
+
+	// Stopping state fails fast.
+	ref := loading.ref()
+	ownerIdentity, err := inspectProcess(os.Getpid())
+	if err != nil {
+		t.Fatal(err)
+	}
+	ref.state.Status = "stopping"
+	ref.state.Stopper = &processOwner{PID: os.Getpid(), Identity: ownerIdentity}
+	if err := withStateLock(func(string) error { return saveState(ref) }); err != nil {
+		t.Fatal(err)
+	}
+	if err := waitUntilInstanceReady(context.Background(), loadingPort, loading.state.Token, 25*time.Millisecond); err == nil || !strings.Contains(err.Error(), "stopping") {
+		t.Fatalf("expected stopping error, got %v", err)
+	}
+
+	// Exited process fails fast.
+	if err := terminateProcess(loading.state.PID, loading.state.Identity, true); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-loading.exited:
+	case <-time.After(5 * time.Second):
+		t.Fatal("loading helper was not reaped")
+	}
+	ref.state.Status = "running"
+	ref.state.Stopper = nil
+	if err := withStateLock(func(string) error { return saveState(ref) }); err != nil {
+		t.Fatal(err)
+	}
+	if err := waitUntilInstanceReady(context.Background(), loadingPort, loading.state.Token, 25*time.Millisecond); err == nil || !strings.Contains(err.Error(), "exited") {
+		t.Fatalf("expected exited error, got %v", err)
 	}
 }

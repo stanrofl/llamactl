@@ -1,12 +1,14 @@
 package instance
 
 import (
+	"context"
 	"errors"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strconv"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -88,7 +90,7 @@ func TestWaitUntilReadySucceedsOnHealthyServer(t *testing.T) {
 	}))
 	defer server.Close()
 
-	ready, err := waitUntilReadyAt(server.URL, "/health", "llama-server", make(chan error), 5*time.Second)
+	ready, err := waitUntilReadyAt(context.Background(), server.URL, "/health", "llama-server", make(chan error), 5*time.Second)
 	if err != nil || !ready {
 		t.Fatalf("expected ready server, got ready=%t err=%v", ready, err)
 	}
@@ -107,7 +109,7 @@ func TestWaitUntilReadyAtCustomEndpoint(t *testing.T) {
 	}))
 	defer server.Close()
 
-	ready, err := waitUntilReadyAt(server.URL, "/ready", "splash", make(chan error), 100*time.Millisecond)
+	ready, err := waitUntilReadyAt(context.Background(), server.URL, "/ready", "splash", make(chan error), 100*time.Millisecond)
 	if err != nil || ready {
 		t.Fatalf("expected /ready 503 to keep waiting even when /health is 200, got ready=%t err=%v", ready, err)
 	}
@@ -117,7 +119,7 @@ func TestWaitUntilReadyReportsEarlyExit(t *testing.T) {
 	exited := make(chan error, 1)
 	exited <- errors.New("boom")
 
-	ready, err := waitUntilReadyAt("http://127.0.0.1:1", "/health", "llama-server", exited, 5*time.Second)
+	ready, err := waitUntilReadyAt(context.Background(), "http://127.0.0.1:1", "/health", "llama-server", exited, 5*time.Second)
 	if err == nil || ready {
 		t.Fatalf("expected early exit to be reported, got ready=%t err=%v", ready, err)
 	}
@@ -129,8 +131,43 @@ func TestWaitUntilReadyTimesOut(t *testing.T) {
 	}))
 	defer server.Close()
 
-	ready, err := waitUntilReadyAt(server.URL, "/health", "llama-server", make(chan error), 100*time.Millisecond)
+	ready, err := waitUntilReadyAt(context.Background(), server.URL, "/health", "llama-server", make(chan error), 100*time.Millisecond)
 	if err != nil || ready {
 		t.Fatalf("expected timeout without error, got ready=%t err=%v", ready, err)
+	}
+}
+
+func TestWaitUntilReadyUnboundedWaitsAndCancels(t *testing.T) {
+	var attempts atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if attempts.Add(1) < 3 {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer server.Close()
+
+	ready, err := waitUntilReadyAt(context.Background(), server.URL, "/health", "llama-server", make(chan error), 0)
+	if err != nil || !ready {
+		t.Fatalf("expected unbounded wait to succeed after 503s, got ready=%t err=%v", ready, err)
+	}
+	if attempts.Load() < 3 {
+		t.Fatalf("expected at least 3 health probes, got %d", attempts.Load())
+	}
+
+	alwaysLoading := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusServiceUnavailable)
+	}))
+	defer alwaysLoading.Close()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	go func() {
+		time.Sleep(150 * time.Millisecond)
+		cancel()
+	}()
+	ready, err = waitUntilReadyAt(ctx, alwaysLoading.URL, "/health", "llama-server", make(chan error), 0)
+	if ready || !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected context.Canceled, got ready=%t err=%v", ready, err)
 	}
 }

@@ -37,7 +37,7 @@ If options are provided without a profile name or `--model` (for example, `llama
 | `--template <path>` | Path to a custom Jinja chat template file |
 | `--multimodal` | Enable multimodal projection (`mmproj` / vision is disabled by default) |
 | `--disable-reasoning` | Disable model reasoning (`--reasoning off` / `--reasoning-effort none`) |
-| `--ephemeral` | Stop the server when `cypher` exits (only if started by `llamactl cypher`) |
+| `--ephemeral` | Stop the server started by this `llamactl cypher` command when it exits (verifies launch ownership so a replacement server is never stopped) |
 | `--verbose` | Run in the foreground with console output instead of background mode (cannot be combined with `cypher`) |
 
 ## Examples
@@ -82,7 +82,9 @@ Each background instance is managed by its port. Start multiple instances on dif
 
 Use `llamactl stop --port 9000` (or `llamactl --port 9000 stop`) to stop only that instance. Bare `llamactl stop` always targets port `8888`; it does not select an arbitrary instance or stop every instance. Only `--port` is accepted with `stop`.
 
-Use `llamactl list` to show tracked background instances in port order, with their engine, model identifier, PID, and `running`/`stopping`/`stale`/`unknown` status. For older live records without a stored model identifier, `list` queries the server endpoint when available. Legacy instances are marked as such. Corrupt state and process-inspection errors are displayed and cause the command to return an error rather than silently omit a record. Foreground instances started with `--verbose` remain terminal-managed and are not included in the list; they should be stopped from their terminal. Instances started outside `llamactl` are not listed.
+Use `llamactl list` to show tracked background instances in port order, with their engine, model identifier, PID, and `ready`/`not ready`/`stopping`/`stale`/`unknown` status. `ready` means the engine's readiness endpoint (`/health` for `llama.cpp`, `/ready` for `splash`) returned HTTP 200; `not ready` means the process is running but still downloading or loading the model. For older live records without a stored model identifier, `list` queries the server endpoint when available. Legacy instances are marked as such. Corrupt state and process-inspection errors are displayed and cause the command to return an error rather than silently omit a record. Foreground instances started with `--verbose` remain terminal-managed and are not included in the list; they should be stopped from their terminal. Instances started outside `llamactl` are not listed.
+
+Starting a background server waits until it reports ready, exits, or is interrupted (with no hard timeout cap so large model downloads can finish); interrupting leaves the detached server running in the background. `llamactl cypher` likewise waits for a `not ready` managed server to become ready before launching `cypher`, reuses its persisted configured context size when `--ctx` / `--context-window` is not overridden, and with `--ephemeral` verifies the original launch token before stopping the server on exit (or when interrupted during startup).
 
 Background state is stored separately for each port:
 

@@ -89,17 +89,15 @@ func run(params CLIParams) (LaunchResult, error) {
 
 	var binary string
 	var prefixArgs []string
-	var healthPath string
 	switch selectedEngine {
 	case EngineSplash:
 		binary, prefixArgs, err = CheckSplashInstalled()
-		healthPath = "/ready"
 	case EngineLlamaCPP:
 		binary, err = CheckServerInstalled()
-		healthPath = "/health"
 	default:
 		return LaunchResult{}, fmt.Errorf("unsupported engine: %s", selectedEngine)
 	}
+	healthPath := instance.HealthPathForEngine(selectedEngine)
 	if err != nil {
 		return LaunchResult{}, err
 	}
@@ -285,6 +283,11 @@ func Stop(port int) error {
 // StopIfOwned terminates the managed background instance on port only if its launch token matches token.
 func StopIfOwned(port int, token string) (bool, error) {
 	return instance.StopIfOwned(port, token)
+}
+
+// WaitUntilReady blocks until the managed background instance on port reports ready, exits, is stopped/replaced, or is interrupted.
+func WaitUntilReady(port int, token string) error {
+	return instance.WaitUntilReady(port, token)
 }
 
 type LaunchResult = instance.LaunchResult

@@ -18,12 +18,35 @@ func TestListManagedInstancesByPortAndStatus(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	readyServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/ready" {
+			w.WriteHeader(http.StatusOK)
+			return
+		}
+		http.NotFound(w, r)
+	}))
+	defer readyServer.Close()
+	_, readyPortText, err := net.SplitHostPort(readyServer.Listener.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	readyPort, err := strconv.Atoi(readyPortText)
+	if err != nil {
+		t.Fatal(err)
+	}
+
 	stale := testState(t, 7000)
 	stale.Identity.Started += "-replaced"
-	running := testState(t, 9000)
-	running.Engine = "splash"
-	running.Model = "org/running-model:Q4_K_M"
-	running.ContextSize = 65536
+	ready := testState(t, readyPort)
+	ready.Engine = "splash"
+	ready.Model = "org/running-model:Q4_K_M"
+	ready.ContextSize = 65536
+	notReadyPort := freeTestPort(t)
+	for notReadyPort == readyPort || notReadyPort == 6000 || notReadyPort == 7000 || notReadyPort == 8000 || notReadyPort == 12000 {
+		notReadyPort = freeTestPort(t)
+	}
+	notReady := testState(t, notReadyPort)
+	notReady.Model = "org/loading-model:Q4_K_M"
 	stopping := testState(t, 12000)
 	stopping.Status = "stopping"
 	ownerIdentity, err := inspectProcess(os.Getpid())
@@ -31,7 +54,7 @@ func TestListManagedInstancesByPortAndStatus(t *testing.T) {
 		t.Fatal(err)
 	}
 	stopping.Stopper = &processOwner{PID: os.Getpid(), Identity: ownerIdentity}
-	for _, state := range []instanceState{stale, running, stopping} {
+	for _, state := range []instanceState{stale, ready, notReady, stopping} {
 		path := instancePath(dir, state.Port)
 		if err := saveState(instanceRef{path: path, state: state}); err != nil {
 			t.Fatal(err)
@@ -53,8 +76,8 @@ func TestListManagedInstancesByPortAndStatus(t *testing.T) {
 	if err == nil || !strings.Contains(err.Error(), corruptPath) {
 		t.Fatalf("corrupt state should be reported: %v", err)
 	}
-	if len(instances) != 5 {
-		t.Fatalf("expected five state records, got %+v", instances)
+	if len(instances) != 6 {
+		t.Fatalf("expected six state records, got %+v", instances)
 	}
 
 	want := []struct {
@@ -68,8 +91,17 @@ func TestListManagedInstancesByPortAndStatus(t *testing.T) {
 		{port: 6000, status: "unknown"},
 		{port: 7000, engine: "llama.cpp", status: "stale"},
 		{port: 8000, engine: "llama.cpp", status: "stale", legacy: true},
-		{port: 9000, engine: "splash", model: "org/running-model:Q4_K_M", contextSize: 65536, status: "running"},
 		{port: 12000, engine: "llama.cpp", status: "stopping"},
+		{port: readyPort, engine: "splash", model: "org/running-model:Q4_K_M", contextSize: 65536, status: "ready"},
+		{port: notReadyPort, engine: "llama.cpp", model: "org/loading-model:Q4_K_M", status: "not ready"},
+	}
+	// Sort expectations by port since ephemeral ports may appear in any order relative to 12000.
+	for i := 0; i < len(want); i++ {
+		for j := i + 1; j < len(want); j++ {
+			if want[j].port < want[i].port {
+				want[i], want[j] = want[j], want[i]
+			}
+		}
 	}
 	for index, expected := range want {
 		actual := instances[index]
@@ -92,11 +124,14 @@ func TestListManagedInstancesByPortAndStatus(t *testing.T) {
 func TestListResolvesModelFromServerForOldState(t *testing.T) {
 	home := useTempHome(t)
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path != "/v1/models" {
+		switch r.URL.Path {
+		case "/health":
+			w.WriteHeader(http.StatusOK)
+		case "/v1/models":
+			_, _ = w.Write([]byte(`{"data":[{"id":"org/model:Q4_K_M"}]}`))
+		default:
 			http.NotFound(w, r)
-			return
 		}
-		_, _ = w.Write([]byte(`{"data":[{"id":"org/model:Q4_K_M"}]}`))
 	}))
 	defer server.Close()
 

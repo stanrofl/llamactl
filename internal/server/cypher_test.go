@@ -1,6 +1,7 @@
 package server
 
 import (
+	"context"
 	"errors"
 	"os"
 	"path/filepath"
@@ -83,7 +84,7 @@ func TestRunCypherReusesRunningInstanceEvenWithEphemeral(t *testing.T) {
 		findBinary: func() (string, error) { return "cypher", nil },
 		listInstances: func() ([]InstanceInfo, error) {
 			return []InstanceInfo{
-				{Port: 9000, Engine: "splash", Model: "preset/model", PID: 42, Status: "running"},
+				{Port: 9000, Engine: "splash", Model: "preset/model", PID: 42, Status: "ready"},
 			}, nil
 		},
 		checkPort:   func(int) error { t.Fatalf("checkPort should not be called when reusing managed instance"); return nil },
@@ -341,7 +342,7 @@ func TestRunCypherReusesPersistedContextSize(t *testing.T) {
 		findBinary: func() (string, error) { return "cypher", nil },
 		listInstances: func() ([]InstanceInfo, error) {
 			return []InstanceInfo{
-				{Port: 8888, Engine: "llama.cpp", Model: "org/model", ContextSize: 32768, PID: 100, Status: "running"},
+				{Port: 8888, Engine: "llama.cpp", Model: "org/model", ContextSize: 32768, PID: 100, Status: "ready"},
 			}, nil
 		},
 		checkPort:       func(int) error { t.Fatal("checkPort should not be called"); return nil },
@@ -367,6 +368,123 @@ func TestRunCypherReusesPersistedContextSize(t *testing.T) {
 	}
 	if !reflect.DeepEqual(gotArgs, wantArgs) {
 		t.Fatalf("gotArgs = %v, want %v", gotArgs, wantArgs)
+	}
+}
+
+func TestRunCypherWaitsForNotReadyInstanceBeforeExec(t *testing.T) {
+	var order []string
+	deps := cypherRunnerDeps{
+		findBinary: func() (string, error) { return "cypher", nil },
+		listInstances: func() ([]InstanceInfo, error) {
+			return []InstanceInfo{
+				{Port: 9000, Engine: "llama.cpp", Model: "org/model", ContextSize: 65536, PID: 77, Token: "wait-tok", Status: "not ready"},
+			}, nil
+		},
+		checkPort: func(int) error { t.Fatal("checkPort should not be called"); return nil },
+		waitReady: func(port int, token string) error {
+			if port != 9000 || token != "wait-tok" {
+				t.Fatalf("waitReady(%d, %q), want (9000, %q)", port, token, "wait-tok")
+			}
+			order = append(order, "wait")
+			return nil
+		},
+		lookupModel: func(int) string {
+			order = append(order, "lookup")
+			return "org/model"
+		},
+		startServer:     func(CLIParams) (LaunchResult, error) { t.Fatal("startServer should not be called"); return LaunchResult{}, nil },
+		stopOwnedServer: func(int, string) (bool, error) { t.Fatal("stopOwnedServer should not be called"); return false, nil },
+		execCypher: func(_ string, args []string) error {
+			order = append(order, "exec")
+			want := []string{
+				"--base-url", "http://localhost:9000/v1",
+				"--model", "org/model",
+				"--context-window", "65536",
+			}
+			if !reflect.DeepEqual(args, want) {
+				t.Fatalf("args = %v, want %v", args, want)
+			}
+			return nil
+		},
+	}
+
+	err := runCypherWithDeps(CypherParams{
+		Server:    CLIParams{Type: "agentic", Port: 9000},
+		Ephemeral: true,
+	}, deps)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if !reflect.DeepEqual(order, []string{"wait", "lookup", "exec"}) {
+		t.Fatalf("order = %v, want [wait lookup exec]", order)
+	}
+}
+
+func TestRunCypherNotReadyFailureAndStoppingRejectExec(t *testing.T) {
+	waitErr := errors.New("server exited before becoming ready")
+	err := runCypherWithDeps(CypherParams{
+		Server: CLIParams{Type: "agentic", Port: 9000},
+	}, cypherRunnerDeps{
+		findBinary: func() (string, error) { return "cypher", nil },
+		listInstances: func() ([]InstanceInfo, error) {
+			return []InstanceInfo{{Port: 9000, Engine: "llama.cpp", PID: 77, Token: "tok", Status: "not ready"}}, nil
+		},
+		checkPort:       func(int) error { t.Fatal("checkPort should not be called"); return nil },
+		waitReady:       func(int, string) error { return waitErr },
+		lookupModel:     func(int) string { t.Fatal("lookupModel should not be called"); return "" },
+		startServer:     func(CLIParams) (LaunchResult, error) { t.Fatal("startServer should not be called"); return LaunchResult{}, nil },
+		stopOwnedServer: func(int, string) (bool, error) { t.Fatal("stopOwnedServer should not be called"); return false, nil },
+		execCypher:      func(string, []string) error { t.Fatal("execCypher should not be called"); return nil },
+	})
+	if !errors.Is(err, waitErr) {
+		t.Fatalf("expected waitErr, got %v", err)
+	}
+
+	err = runCypherWithDeps(CypherParams{
+		Server: CLIParams{Type: "agentic", Port: 9000},
+	}, cypherRunnerDeps{
+		findBinary: func() (string, error) { return "cypher", nil },
+		listInstances: func() ([]InstanceInfo, error) {
+			return []InstanceInfo{{Port: 9000, Engine: "llama.cpp", PID: 77, Status: "stopping"}}, nil
+		},
+		checkPort:       func(int) error { t.Fatal("checkPort should not be called"); return nil },
+		waitReady:       func(int, string) error { t.Fatal("waitReady should not be called"); return nil },
+		lookupModel:     func(int) string { t.Fatal("lookupModel should not be called"); return "" },
+		startServer:     func(CLIParams) (LaunchResult, error) { t.Fatal("startServer should not be called"); return LaunchResult{}, nil },
+		stopOwnedServer: func(int, string) (bool, error) { t.Fatal("stopOwnedServer should not be called"); return false, nil },
+		execCypher:      func(string, []string) error { t.Fatal("execCypher should not be called"); return nil },
+	})
+	if err == nil || !strings.Contains(err.Error(), "stopping") {
+		t.Fatalf("expected stopping error, got %v", err)
+	}
+}
+
+func TestRunCypherEphemeralCleansUpOnStartupCancel(t *testing.T) {
+	var gotPort int
+	var gotToken string
+	err := runCypherWithDeps(CypherParams{
+		Server:    CLIParams{Type: "agentic", Port: 9100},
+		Ephemeral: true,
+	}, cypherRunnerDeps{
+		findBinary:    func() (string, error) { return "cypher", nil },
+		listInstances: func() ([]InstanceInfo, error) { return nil, nil },
+		checkPort:     func(int) error { return nil },
+		lookupModel:   func(int) string { return "" },
+		startServer: func(p CLIParams) (LaunchResult, error) {
+			return LaunchResult{Port: p.Port, Token: "cancel-tok"}, context.Canceled
+		},
+		stopOwnedServer: func(port int, token string) (bool, error) {
+			gotPort = port
+			gotToken = token
+			return true, nil
+		},
+		execCypher: func(string, []string) error { t.Fatal("execCypher should not be called"); return nil },
+	})
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected context.Canceled, got %v", err)
+	}
+	if gotPort != 9100 || gotToken != "cancel-tok" {
+		t.Fatalf("stopOwnedServer(%d, %q), want (9100, %q)", gotPort, gotToken, "cancel-tok")
 	}
 }
 
@@ -408,7 +526,7 @@ func TestRunCypherReusesInstanceWithUnrelatedCorruptStateAndOmitsDefaultCtx(t *t
 		findBinary: func() (string, error) { return "cypher", nil },
 		listInstances: func() ([]InstanceInfo, error) {
 			return []InstanceInfo{
-				{Port: 8888, Engine: "llama.cpp", Model: "voice/model", PID: 100, Status: "running"},
+				{Port: 8888, Engine: "llama.cpp", Model: "voice/model", PID: 100, Status: "ready"},
 				{Port: 9999, Status: "unknown", Problem: "corrupt state file"},
 			}, errors.New("corrupt state on port 9999")
 		},

@@ -1,12 +1,12 @@
 use std::fmt::Write as _;
 
-use anyhow::{anyhow, Result};
+use anyhow::{anyhow, bail, Result};
 use futures_util::StreamExt;
 use tokio_util::sync::CancellationToken;
 
 use super::session::{estimate_tokens, Session};
 use crate::config::AgentMode;
-use crate::llm::{CompletionDelta, CompletionRequest, LlmProvider, Message};
+use crate::llm::{CompletionDelta, CompletionRequest, FinishReason, LlmProvider, Message};
 
 const AGENT_COMPACT_SYSTEM_PROMPT: &str = "\
 You are summarizing an earlier portion of an engineering conversation so work can continue seamlessly.
@@ -219,16 +219,22 @@ async fn request_summary(
             _ = cancellation.cancelled() => return Err(anyhow!("compaction cancelled")),
             next = stream.next() => next,
         };
-        let Some(delta) = delta else { break };
+        let Some(delta) = delta else {
+            bail!("compaction stream ended without a finish event");
+        };
         match delta? {
             CompletionDelta::AssistantText(text) => summary.push_str(&text),
-            CompletionDelta::Finished(_) => break,
-            CompletionDelta::Reasoning(_)
-            | CompletionDelta::ToolCall { .. }
-            | CompletionDelta::Usage { .. } => {}
+            CompletionDelta::Finished(FinishReason::Stop) => return Ok(summary),
+            CompletionDelta::Finished(FinishReason::Length) => {
+                bail!("compaction summary truncated at the model output limit")
+            }
+            CompletionDelta::Finished(FinishReason::ToolCalls)
+            | CompletionDelta::ToolCall { .. } => {
+                bail!("unexpected tool call during compaction")
+            }
+            CompletionDelta::Reasoning(_) | CompletionDelta::Usage { .. } => {}
         }
     }
-    Ok(summary)
 }
 
 #[cfg(test)]
@@ -287,6 +293,58 @@ mod tests {
         assert!(matches!(history[split], Message::User { .. }));
         // Verify no orphan Message::Tool at start of preserved slice.
         assert!(!matches!(history[split], Message::Tool { .. }));
+    }
+
+    #[tokio::test]
+    async fn incomplete_summaries_leave_history_and_usage_untouched() {
+        for (ending, expected) in [
+            (
+                vec![CompletionDelta::Finished(FinishReason::Length)],
+                "truncated",
+            ),
+            (
+                vec![CompletionDelta::Finished(FinishReason::ToolCalls)],
+                "tool call",
+            ),
+            (vec![], "without a finish"),
+            (
+                vec![
+                    CompletionDelta::ToolCall {
+                        index: 0,
+                        id: None,
+                        name: None,
+                        arguments: None,
+                    },
+                    CompletionDelta::Finished(FinishReason::Stop),
+                ],
+                "tool call",
+            ),
+        ] {
+            let mut session = Session::new("sys", ToolRegistry::default());
+            session
+                .history
+                .extend(turn_with_tool("original", "1", "details", "done"));
+            session.history.push(Message::User {
+                content: "continue".into(),
+            });
+            session.record_usage(900, Some(8));
+            let before = session.history.clone();
+            let mut deltas = vec![CompletionDelta::AssistantText("cut off after".into())];
+            deltas.extend(ending);
+            let provider = ScriptedProvider::new(vec![response(deltas)]);
+            let err = compact_session(
+                &provider,
+                "local",
+                &mut session,
+                1000,
+                &CancellationToken::new(),
+            )
+            .await
+            .unwrap_err();
+            assert!(err.to_string().contains(expected), "{err}");
+            assert_eq!(session.history, before);
+            assert_eq!(session.current_tokens(), 908);
+        }
     }
 
     #[tokio::test]

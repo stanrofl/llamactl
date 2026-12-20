@@ -98,6 +98,7 @@ In `agent` mode (the default), `cypher` injects `<environment_context>` plus any
   - **Windows:** `%LOCALAPPDATA%\cypher\sessions` (or `%APPDATA%\cypher\sessions`)
 - **Listing & resuming:** Run `cypher --list-sessions` to inspect saved sessions, `cypher --resume` to resume the latest session, or `cypher --resume <ID|PATH>` to resume a specific session by full path, filename, ID, or unique ID prefix.
 - **Compaction:** When token usage reaches 85% of `llm.context_window` (or when you run `/compact`), `cypher` summarizes older turns in memory into a structured handoff while keeping recent turns verbatim and leaving the on-disk `.jsonl` log uncompacted.
+- **Incomplete summaries:** Only a nonempty summary that finishes normally can replace history. A truncated stream or unexpected tool call produces a warning during automatic compaction or an error for `/compact`. Existing history budget limits still apply.
 
 ---
 

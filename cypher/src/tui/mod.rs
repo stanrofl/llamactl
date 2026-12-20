@@ -1,4 +1,5 @@
 pub mod app;
+mod search;
 mod selection;
 pub mod ui;
 
@@ -484,7 +485,7 @@ async fn submit(
                 for (name, desc) in SLASH_COMMANDS {
                     text.push_str(&format!("  {name:<11} {desc}\n"));
                 }
-                text.push_str("Shortcuts:\n  Ctrl+T      Toggle thinking blocks\n  Ctrl+O      Toggle all tool output\n  F3          Browse tools: Up/Down select, Enter toggles, Esc returns\n  Tab         Complete /command or @file\n  Up/Down     Browse matches or input history\n  Esc         Dismiss completions, clear input, then quit if idle\n  Ctrl+C      Cancel turn, clear idle input, or quit if empty\n  PgUp/PgDn   Scroll one transcript page\n  Draft during a turn; press Enter when idle to send.");
+                text.push_str("Shortcuts:\n  Ctrl+F      Find in transcript: Up/Down navigate, Esc returns\n  Ctrl+T      Toggle thinking blocks\n  Ctrl+O      Toggle all tool output\n  F3          Browse tools: Up/Down select, Enter toggles, Esc returns\n  Tab         Complete /command or @file\n  Up/Down     Browse matches or input history\n  Esc         Dismiss completions, clear input, then quit if idle\n  Ctrl+C      Cancel turn, clear idle input, or quit if empty\n  PgUp/PgDn   Scroll one transcript page\n  Draft during a turn; press Enter when idle to send.");
                 app.push(EntryKind::Status, text);
                 return SubmitOutcome::None;
             }

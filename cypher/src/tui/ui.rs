@@ -24,6 +24,7 @@ fn spinner_glyph(frame: usize) -> &'static str {
 struct RenderOptions {
     thinking_collapsed: bool,
     tools_collapsed: bool,
+    reveal_output: bool,
     section: Option<ToolSection>,
     focused_tool: Option<usize>,
     mouse_capture: bool,
@@ -46,8 +47,39 @@ impl RenderOptions {
     }
 
     fn collapsed(self) -> bool {
-        self.section.map_or(self.tools_collapsed, |s| s.collapsed)
+        !self.reveal_output && self.section.map_or(self.tools_collapsed, |s| s.collapsed)
     }
+}
+
+fn update_search(app: &mut App, width: u16, mut opts: RenderOptions) {
+    let Some(search) = &mut app.search else {
+        return;
+    };
+    let changed = app
+        .entries
+        .iter()
+        .position(|entry| entry.height.is_none_or(|cached| cached.width != width))
+        .unwrap_or(app.entries.len());
+    let Some(from) = search.start_scan(changed) else {
+        return;
+    };
+    opts.reveal_output = true;
+    for (idx, entry) in app.entries.iter().enumerate().skip(from) {
+        if entry.kind == EntryKind::Thinking && opts.thinking_collapsed {
+            continue;
+        }
+        let prev = idx.checked_sub(1).map(|i| app.entries[i].kind);
+        let lines = entry_lines(
+            entry,
+            opts,
+            prev,
+            idx + 1 == app.entries.len(),
+            width,
+            &mut Vec::new(),
+        );
+        search.scan(idx, &lines);
+    }
+    search.finish_scan();
 }
 
 pub fn draw(frame: &mut Frame<'_>, app: &mut App) {
@@ -83,6 +115,7 @@ pub fn draw(frame: &mut Frame<'_>, app: &mut App) {
     let mut opts = RenderOptions {
         thinking_collapsed: app.thinking_collapsed,
         tools_collapsed: app.tools_collapsed,
+        reveal_output: false,
         section: None,
         focused_tool: app.focused_tool,
         mouse_capture: app.mouse_capture,
@@ -91,6 +124,12 @@ pub fn draw(frame: &mut Frame<'_>, app: &mut App) {
     };
     let width = transcript_area.width;
     let height = usize::from(transcript_area.height);
+    update_search(app, width, opts);
+    let hit = app.search.as_ref().and_then(|search| search.selected());
+    let jump = app.search.as_ref().is_some_and(|search| search.jump)
+        || app
+            .anchor
+            .is_some_and(|a| a.width != width || a.height != height);
     app.transcript_height = height;
     let last_idx = app.entries.len().saturating_sub(1);
     let mut prev_kind = None;
@@ -98,9 +137,23 @@ pub fn draw(frame: &mut Frame<'_>, app: &mut App) {
     let mut anchored_top = None;
     let reveal = app.reveal_tool.take();
     let mut tool_row = None;
+    let mut match_row = None;
     for (idx, entry) in app.entries.iter_mut().enumerate() {
         let kind = entry.kind;
         opts.visit(entry);
+        let target = hit.filter(|hit| hit.entry == idx);
+        opts.reveal_output = target.is_some();
+        if let Some(hit) = target.filter(|_| jump) {
+            let lines = entry_lines(
+                entry,
+                opts,
+                prev_kind,
+                idx == last_idx,
+                width,
+                &mut Vec::new(),
+            );
+            match_row = Some(total + hit.row(&lines, width));
+        }
         if entry.section.is_some_and(|s| Some(s.id) == reveal) {
             tool_row = Some(total + usize::from(tool_separator(prev_kind)));
         }
@@ -134,6 +187,10 @@ pub fn draw(frame: &mut Frame<'_>, app: &mut App) {
             new_lines = new_lines.min(app.scroll);
         }
     }
+    if let Some(row) = match_row {
+        app.scroll = max_scroll.saturating_sub(row.saturating_sub(height / 2));
+        new_lines = new_lines.min(app.scroll);
+    }
     // Only entries overlapping the visible rows are laid out again.
     let bottom = total - app.scroll;
     let top = bottom.saturating_sub(height);
@@ -162,7 +219,9 @@ pub fn draw(frame: &mut Frame<'_>, app: &mut App) {
                 }
             }
             let mut entry_blocks = Vec::new();
-            let rendered = entry_lines(
+            let target = hit.filter(|hit| hit.entry == idx);
+            opts.reveal_output = target.is_some();
+            let mut rendered = entry_lines(
                 entry,
                 opts,
                 prev_kind,
@@ -170,6 +229,9 @@ pub fn draw(frame: &mut Frame<'_>, app: &mut App) {
                 width,
                 &mut entry_blocks,
             );
+            if let Some(hit) = target {
+                hit.highlight(&mut rendered);
+            }
             if let Some(section) = opts.section {
                 let button = match entry.kind {
                     EntryKind::Tool => Some(usize::from(tool_separator(prev_kind))),
@@ -243,7 +305,7 @@ pub fn draw(frame: &mut Frame<'_>, app: &mut App) {
         width: areas[2].width.saturating_sub(2),
         height: input_rows,
     };
-    if app.approval.is_some() || app.focused_tool.is_some() {
+    if app.approval.is_some() || app.focused_tool.is_some() || app.search.is_some() {
         app.textarea.set_cursor_style(Style::default().fg(MUTED));
     } else {
         app.textarea
@@ -298,10 +360,14 @@ pub fn draw(frame: &mut Frame<'_>, app: &mut App) {
             ),
         }
     };
-    frame.render_widget(
-        Paragraph::new(footer).style(Style::default().fg(color)),
-        areas[3],
-    );
+    if let Some(search) = app.search.as_ref().filter(|_| app.approval.is_none()) {
+        search.draw(frame, areas[3]);
+    } else {
+        frame.render_widget(
+            Paragraph::new(footer).style(Style::default().fg(color)),
+            areas[3],
+        );
+    }
 
     let completions = app.completions();
     if !completions.is_empty() && app.approval.is_none() {
@@ -1702,6 +1768,86 @@ mod tests {
                 && content.contains("third")
         );
         assert!(!content.contains("line 98 "));
+    }
+
+    #[test]
+    fn transcript_find_navigates_wrapped_and_styled_matches_without_editing_the_draft() {
+        let mut app = App::new("local".into(), "bash".into());
+        app.push(
+            EntryKind::Assistant,
+            format!(
+                "{}Need**le**界 {}",
+                "before ".repeat(60),
+                "after ".repeat(60)
+            ),
+        );
+        app.push(EntryKind::Error, "failed: needle界".into());
+        app.paste("/mo");
+        let mut terminal = Terminal::new(TestBackend::new(40, 12)).unwrap();
+        app.key(KeyEvent::new(KeyCode::Char('f'), KeyModifiers::CONTROL));
+        app.paste("NEEDLE界");
+        terminal.draw(|frame| draw(frame, &mut app)).unwrap();
+        let last = screen(&terminal);
+        assert!(
+            last.contains("2/2") && last.contains("failed: needle界"),
+            "{last}"
+        );
+        assert!(app.completions().is_empty());
+        app.key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        terminal.draw(|frame| draw(frame, &mut app)).unwrap();
+        let first = screen(&terminal);
+        assert!(
+            first.contains("1/2") && first.contains("Needle界"),
+            "{first}"
+        );
+        let highlight = terminal
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .filter(|cell| cell.bg == Color::Yellow)
+            .map(|cell| cell.symbol())
+            .collect::<String>();
+        assert_eq!(highlight, "Needle界");
+        app.key(KeyEvent::new(KeyCode::Up, KeyModifiers::NONE));
+        terminal.draw(|frame| draw(frame, &mut app)).unwrap();
+        assert!(screen(&terminal).contains("2/2"));
+        app.key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        assert_eq!(app.input_text(), "/mo");
+        assert!(!app.completions().is_empty());
+    }
+
+    #[test]
+    fn find_updates_during_streaming_and_temporarily_reveals_folded_tool_results() {
+        let mut app = App::new("local".into(), "bash".into());
+        app.begin_turn("inspect".into());
+        app.push(EntryKind::Tool, "bash: cargo test".into());
+        app.push(
+            EntryKind::ToolResult,
+            "first line\nhidden example\nlast line".into(),
+        );
+        let mut terminal = Terminal::new(TestBackend::new(70, 17)).unwrap();
+        app.key(KeyEvent::new(KeyCode::Char('f'), KeyModifiers::CONTROL));
+        app.paste("missing");
+        terminal.draw(|frame| draw(frame, &mut app)).unwrap();
+        assert!(screen(&terminal).contains("No matches"));
+        app.apply(AgentEvent::AssistantDelta("missing twice: missing".into()));
+        terminal.draw(|frame| draw(frame, &mut app)).unwrap();
+        assert!(screen(&terminal).contains("2/2"));
+        app.key(KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL));
+        for ch in "cargo".chars() {
+            app.key(KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE));
+        }
+        terminal.draw(|frame| draw(frame, &mut app)).unwrap();
+        assert!(screen(&terminal).contains("1/1"));
+        app.key(KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL));
+        app.paste("hidden");
+        terminal.draw(|frame| draw(frame, &mut app)).unwrap();
+        assert!(screen(&terminal).contains("hidden example"));
+        app.key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        terminal.draw(|frame| draw(frame, &mut app)).unwrap();
+        assert!(!screen(&terminal).contains("hidden example"));
+        assert!(app.input_text().is_empty());
     }
 
     #[test]

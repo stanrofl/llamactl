@@ -6,6 +6,7 @@ use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use ratatui::text::Line;
 use tui_textarea::TextArea;
 
+use super::search::Search;
 use super::selection::Selection;
 use crate::agent::events::{describe_call, AgentEvent};
 use crate::agent::runtime::{ApprovalDecision, ApprovalPrompt};
@@ -140,7 +141,7 @@ impl Entry {
     }
 }
 
-fn new_textarea() -> TextArea<'static> {
+pub(super) fn new_textarea() -> TextArea<'static> {
     let mut textarea = TextArea::default();
     textarea.set_cursor_line_style(ratatui::style::Style::default());
     textarea
@@ -184,6 +185,7 @@ pub struct App {
     next_tool_id: usize,
     pub mouse_capture: bool,
     pub(super) selection: Selection,
+    pub(super) search: Option<Search>,
     pub(super) notice: Option<(String, Instant)>,
     pub entries: VecDeque<Entry>,
     pub textarea: TextArea<'static>,
@@ -232,6 +234,7 @@ impl App {
             next_tool_id: 0,
             mouse_capture: true,
             selection: Selection::default(),
+            search: None,
             notice: None,
             entries: VecDeque::new(),
             textarea: new_textarea(),
@@ -282,6 +285,7 @@ impl App {
 
     pub fn reload_from_history(&mut self, history: &[Message]) {
         self.leave_tools();
+        self.search = None;
         self.entries.clear();
         self.bytes = 0;
         self.follow();
@@ -349,7 +353,11 @@ impl App {
     }
 
     pub fn completions(&self) -> Vec<CompletionItem> {
-        if self.completions_dismissed || self.approval.is_some() || self.focused_tool.is_some() {
+        if self.completions_dismissed
+            || self.approval.is_some()
+            || self.focused_tool.is_some()
+            || self.search.is_some()
+        {
             return Vec::new();
         }
         let text = self.input_text();
@@ -528,6 +536,9 @@ impl App {
     }
 
     fn removed_entry(&mut self, index: usize) {
+        if let Some(search) = &mut self.search {
+            search.invalidated = true;
+        }
         if let Some(anchor) = &mut self.anchor {
             if index < anchor.entry {
                 anchor.entry -= 1;
@@ -589,6 +600,8 @@ impl App {
         {
             return if self.active {
                 Action::Cancel
+            } else if self.search.take().is_some() {
+                Action::None
             } else if !self.textarea.is_empty() {
                 self.clear_input();
                 Action::None
@@ -610,6 +623,22 @@ impl App {
                     return self.answer(ApprovalDecision::Deny)
                 }
                 _ => {}
+            }
+            return Action::None;
+        }
+        if key.modifiers == KeyModifiers::CONTROL && matches!(key.code, KeyCode::Char('f' | 'F')) {
+            if self.search.take().is_none() {
+                self.leave_tools();
+                self.search = Some(Search::new());
+            }
+            return Action::None;
+        }
+        if let Some(search) = &mut self.search {
+            match key.code {
+                KeyCode::Esc => self.search = None,
+                KeyCode::PageUp => self.scroll_up(self.transcript_height),
+                KeyCode::PageDown => self.scroll_down(self.transcript_height),
+                _ => search.key(key),
             }
             return Action::None;
         }
@@ -910,6 +939,10 @@ impl App {
         if self.approval.is_some() || self.focused_tool.is_some() {
             return;
         }
+        if let Some(search) = &mut self.search {
+            search.paste(text);
+            return;
+        }
         self.reset_completions();
         let current_len = self.input_text().len();
         let mut accepted = String::new();
@@ -929,6 +962,7 @@ impl App {
 
     pub fn clear(&mut self) {
         self.leave_tools();
+        self.search = None;
         self.entries.clear();
         self.bytes = 0;
         self.follow();

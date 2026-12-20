@@ -30,6 +30,8 @@ In the TUI, drag to copy transcript text, click `[Copy]` on a code block, or pre
 
 Scroll up to read earlier output without following incoming text. The footer shows new lines; `End` returns to live output.
 
+Use `Ctrl+F` to search messages, commands, and tool output. `Up` and `Down` navigate matches; `Esc` returns to your draft.
+
 Draft the next prompt while Cypher works and press `Enter` once it's idle. `Esc` dismisses completions before clearing the prompt; `Ctrl+C` cancels an active turn without discarding your draft.
 
 Click a tool heading to toggle its output, or press `F3` and use `Up` / `Down` and `Enter`. `Esc` returns to the prompt. `Ctrl+O` toggles all tools together.

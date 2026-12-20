@@ -11,6 +11,7 @@
 | `Tab` | Accept selected `/command` or `@file` completion |
 | `Up` / `Down` | Scroll through all matching completions (when popup open) or navigate input history |
 | `Ctrl+T` | Toggle collapsed thinking blocks |
+| `Ctrl+F` | Search the transcript; `Enter` / `Down` next, `Shift+Enter` / `Up` previous, `Esc` close |
 | `F3` | Browse individual tools: `Up` / `Down` select, `Enter` / `Space` toggle, `Esc` / `F3` return to input |
 | `Ctrl+O` | Toggle all tool sections together, replacing individual choices |
 | `Ctrl+U` | Clear the input box |
@@ -22,6 +23,8 @@
 | `Esc` | Deny a pending approval, dismiss completions, or clear the draft, in that order. Quit only when idle with empty input |
 
 You can type, paste, edit, and complete a draft while Cypher works. `Enter` during a turn keeps the draft without queuing it. Press `Enter` when idle to send. After dismissing completions, edit the prompt or press `Tab` to reopen them.
+
+`Ctrl+F` searches the retained transcript, including commands, errors, and folded tool output, without changing the draft. Type or paste a literal query; ASCII letters match regardless of case. Search starts at the newest match, highlights it, and wraps in either direction. Matching tool output is temporarily revealed. `Ctrl+U` clears the query. Expand thinking with `Ctrl+T` before searching if you want to include it.
 
 Drag across the transcript to copy what you see. The view stays still until you release the mouse. To use your terminal's own selection and copy shortcut instead, press `F2` (or run `/mouse` when idle). Use `PgUp` and `PgDn` while mouse capture is off; press `F2` again to restore wheel scrolling.
 

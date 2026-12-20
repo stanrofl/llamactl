@@ -2,7 +2,9 @@ use pulldown_cmark::{Event as MdEvent, HeadingLevel, Options, Parser, Tag, TagEn
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span, Text};
-use ratatui::widgets::{Block, Borders, Clear, Paragraph, Wrap};
+use ratatui::widgets::{
+    Block, Borders, Clear, Paragraph, Scrollbar, ScrollbarOrientation, ScrollbarState, Wrap,
+};
 use ratatui::Frame;
 
 use super::app::{
@@ -110,7 +112,11 @@ pub fn draw(frame: &mut Frame<'_>, app: &mut App) {
         areas[0],
     );
 
-    let transcript_area = areas[1];
+    // Keep wrapping and mouse coordinates stable as streaming output starts to overflow.
+    let transcript_area = Rect {
+        width: areas[1].width - 1,
+        ..areas[1]
+    };
 
     let mut opts = RenderOptions {
         thinking_collapsed: app.thinking_collapsed,
@@ -265,6 +271,19 @@ pub fn draw(frame: &mut Frame<'_>, app: &mut App) {
     let skip = u16::try_from(skip).unwrap_or(u16::MAX);
     app.selection
         .render(frame, transcript_area, lines, skip, actions);
+    if max_scroll > 0 {
+        let scrollbar = Scrollbar::new(ScrollbarOrientation::VerticalRight)
+            .begin_symbol(None)
+            .end_symbol(None)
+            .track_symbol(Some("│"))
+            .track_style(Style::new().fg(MUTED))
+            .thumb_symbol("┃")
+            .thumb_style(Style::new().fg(ACCENT));
+        let mut state = ScrollbarState::new(max_scroll + 1)
+            .viewport_content_length(height)
+            .position(top);
+        frame.render_stateful_widget(scrollbar, areas[1], &mut state);
+    }
 
     let input_title = if app.focused_tool.is_some() {
         Line::styled(
@@ -379,7 +398,7 @@ pub fn draw(frame: &mut Frame<'_>, app: &mut App) {
 
     let completions = app.completions();
     if !completions.is_empty() && app.approval.is_none() {
-        draw_completions(frame, areas[1], &completions, app.completion_index);
+        draw_completions(frame, transcript_area, &completions, app.completion_index);
     }
 
     if let Some(prompt) = app.approval.as_ref() {
@@ -1766,6 +1785,44 @@ mod tests {
             .unwrap();
         terminal.draw(|frame| draw(frame, &mut app)).unwrap();
         assert!(screen(&terminal).contains("Cypher"));
+    }
+
+    #[test]
+    fn scrollbar_tracks_wrapped_rows_and_stays_out_of_copied_text() {
+        let mut app = App::new("local".into(), "bash".into());
+        let mut terminal = Terminal::new(TestBackend::new(30, 12)).unwrap();
+        for n in 0..9 {
+            app.push(EntryKind::Status, format!("row {n} {}", "x".repeat(24)));
+        }
+        let bar = |terminal: &Terminal<TestBackend>| {
+            (2..8)
+                .map(|y| terminal.backend().buffer()[(29, y)].symbol())
+                .collect::<String>()
+        };
+        terminal.draw(|frame| draw(frame, &mut app)).unwrap();
+        assert_eq!(bar(&terminal), "││││┃┃");
+        assert!(screen(&terminal).contains("row 6 ") && !screen(&terminal).contains("row 5 "));
+        app.scroll_up(6);
+        terminal.draw(|frame| draw(frame, &mut app)).unwrap();
+        assert_eq!(bar(&terminal), "││┃┃││");
+        app.scroll_up(6);
+        terminal.draw(|frame| draw(frame, &mut app)).unwrap();
+        assert_eq!(bar(&terminal), "┃┃││││");
+        app.selection
+            .mouse(mouse(MouseEventKind::Down(MouseButton::Left), 0, 2));
+        let Some(TranscriptAction::Copy(text)) =
+            app.selection
+                .mouse(mouse(MouseEventKind::Up(MouseButton::Left), 29, 3))
+        else {
+            panic!("drag should copy the first row");
+        };
+        assert!(
+            text.contains("row 0") && !text.contains(['│', '┃']),
+            "{text}"
+        );
+        terminal.backend_mut().resize(30, 24);
+        terminal.draw(|frame| draw(frame, &mut app)).unwrap();
+        assert_eq!(bar(&terminal), "      ");
     }
 
     #[test]

@@ -28,7 +28,7 @@ You can type, paste, edit, and complete a draft while Cypher works. `Enter` duri
 
 Drag across the transcript to copy what you see. The view stays still until you release the mouse. To use your terminal's own selection and copy shortcut instead, press `F2` (or run `/mouse` when idle). Use `PgUp` and `PgDn` while mouse capture is off; press `F2` again to restore wheel scrolling.
 
-Scrolling up pins the first visible transcript row as the reply grows. The footer counts new display lines below you. Press `End` or scroll back to the bottom to follow live output again.
+When the transcript overflows, the scrollbar on the right shows your position and the fraction of wrapped output in view. Scrolling up pins the first visible transcript row as the reply grows. The footer counts new display lines below you. Press `End` or scroll back to the bottom to follow live output again.
 
 Click a tool heading (`▸` / `▾`) or its compact output summary to toggle just that call's results, stdout, stderr, and diff. Dragging still copies text. `F3` works even with native selection enabled and keeps your draft intact. Expanding a section shows the output retained in the transcript; clipped text cannot be recovered by expanding.
 

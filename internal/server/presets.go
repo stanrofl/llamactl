@@ -62,21 +62,17 @@ var modelConfigs = map[string]ModelConfig{
 		LazyMode:    "off",
 	},
 	"thinking": {
-		Model:       "AtomicChat/Qwen4-35B-A3B-Uncensored-GGUF:Q8_0",
+		Model:       "AtomicChat/Muse-Glimmer-1.5-30B-Uncensored-GGUF:Q4_K_M",
 		ContextSize: defaultContextSize,
 		Temperature: defaultTemperature,
-		TopK:        intPtr(20),
+		TopK:        intPtr(64),
 		TopP:        floatPtr(0.95),
 		MinP:        floatPtr(0.0),
-		SpecDecode:  "MTP",
-		LoadMode:    "mmap",
-		LazyMode:    "on",
-		Splash: &SplashConfig{
-			KVFormat:     "bf16",
-			CachedStates: "exact",
-			Activations:  "bf16",
-			DisableANE:   true,
-		},
+		SpecDecode:  "DFlash2",
+		SDModel:     "unsloth/Muse-Glimmer-1.5-30B-GGUF:Q4_K_M",
+		LoadMode:    "mlock",
+		LazyMode:    "off",
+		Splash:      &SplashConfig{}, // use Splash defaults on Apple Silicon
 	},
 	"writing": {
 		Model:          "llmfan46/gemma-4-Ortenzya-The-Creative-Wordsmith-31B-it-uncensored-heretic-GGUF:Q4_K_M",

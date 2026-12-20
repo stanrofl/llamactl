@@ -95,7 +95,7 @@ func TestBuildArgsUsesConfiguredLoadMode(t *testing.T) {
 	for modelType, want := range map[string]string{
 		"voice":    "mlock",
 		"agentic":  "mlock",
-		"thinking": "mmap",
+		"thinking": "mlock",
 		"writing":  "mlock",
 	} {
 		args := buildArgsForConfig(modelConfigs[modelType], 4096, 0.7, 9000, "", false, false)
@@ -109,7 +109,7 @@ func TestBuildArgsUsesConfiguredLazyMode(t *testing.T) {
 	for modelType, want := range map[string]string{
 		"voice":    "off",
 		"agentic":  "off",
-		"thinking": "on",
+		"thinking": "off",
 		"writing":  "off",
 	} {
 		args := buildArgsForConfig(modelConfigs[modelType], 4096, 0.7, 9000, "", false, false)
@@ -272,16 +272,19 @@ func TestBuildArgsSupportsLlamaCPPKVCacheOverrides(t *testing.T) {
 }
 
 func TestBuildArgsScopesSpeculativeDecodingToProfiles(t *testing.T) {
-	for _, profile := range []string{"agentic", "thinking", "voice"} {
+	for _, profile := range []string{"agentic", "voice"} {
 		mtpArgs := buildArgsForConfig(modelConfigs[profile], 4096, 0.7, 9000, "", false, false)
 		if !hasArgPair(mtpArgs, "--spec-type", "draft-mtp") || !hasArgPair(mtpArgs, "--spec-draft-n-max", "2") {
 			t.Fatalf("expected MTP flags for %s profile: %v", profile, mtpArgs)
 		}
 	}
 
-	dflash2Args := buildArgsForConfig(ModelConfig{Model: "model", SpecDecode: "DFlash2"}, 4096, 1.0, 9000, "", false, false)
-	if !hasArgPair(dflash2Args, "--spec-type", "draft-dflash2") || !hasArgPair(dflash2Args, "--spec-draft-n-max", "15") {
-		t.Fatalf("expected DFlash2 flags for DFlash2 mode: %v", dflash2Args)
+	thinkingArgs := buildArgsForConfig(modelConfigs["thinking"], 4096, 1.0, 9000, "", false, false)
+	if !hasArgPair(thinkingArgs, "--spec-type", "draft-dflash2") || !hasArgPair(thinkingArgs, "--spec-draft-n-max", "15") {
+		t.Fatalf("expected DFlash2 flags for thinking profile: %v", thinkingArgs)
+	}
+	if !hasArgPair(thinkingArgs, "--spec-draft-hf", modelConfigs["thinking"].SDModel) {
+		t.Fatalf("expected configured DFlash2 draft model for thinking profile: %v", thinkingArgs)
 	}
 
 	writingArgs := buildArgsForConfig(modelConfigs["writing"], 4096, 1.0, 9000, "", false, false)
@@ -402,7 +405,18 @@ func TestResolveEngineFallbacksAndOverrides(t *testing.T) {
 }
 
 func TestBuildSplashArgsForConfig(t *testing.T) {
-	config := modelConfigs["thinking"]
+	config := ModelConfig{
+		Model: "org/splash-model",
+		TopK:  intPtr(20),
+		TopP:  floatPtr(0.95),
+		MinP:  floatPtr(0.0),
+		Splash: &SplashConfig{
+			KVFormat:     "bf16",
+			CachedStates: "exact",
+			Activations:  "bf16",
+			DisableANE:   true,
+		},
+	}
 	args := buildSplashArgsForConfig(config, 262144, 1.0, 8888, "chat.jinja", true, false)
 
 	if len(args) == 0 || args[0] != "serve" {
@@ -425,7 +439,7 @@ func TestBuildSplashArgsForConfig(t *testing.T) {
 		}
 	}
 	if !hasArg(args, "--disable-ane") {
-		t.Errorf("expected --disable-ane in splash args for thinking: %v", args)
+		t.Errorf("expected --disable-ane in splash args: %v", args)
 	}
 	if !hasArg(args, "--language-only") {
 		t.Errorf("expected --language-only when multimodal is false: %v", args)
@@ -449,10 +463,10 @@ func TestBuildSplashArgsForConfig(t *testing.T) {
 		t.Errorf("did not expect --reasoning-effort when disableReasoning is false: %v", multimodalArgs)
 	}
 
-	defaultSplashArgs := buildSplashArgsForConfig(ModelConfig{Model: "org/model", Splash: &SplashConfig{}}, 262144, 1.0, 8888, "", false, false)
+	thinkingArgs := buildSplashArgsForConfig(modelConfigs["thinking"], 262144, 1.0, 8888, "", false, false)
 	for _, splashFlag := range []string{"--kv-format", "--cached-states", "--activations", "--disable-ane"} {
-		if hasArg(defaultSplashArgs, splashFlag) {
-			t.Errorf("did not expect %s when Splash overrides are unset: %v", splashFlag, defaultSplashArgs)
+		if hasArg(thinkingArgs, splashFlag) {
+			t.Errorf("did not expect %s when Splash overrides are unset: %v", splashFlag, thinkingArgs)
 		}
 	}
 

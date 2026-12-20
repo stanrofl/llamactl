@@ -34,6 +34,8 @@ Use `Ctrl+F` to search messages, commands, and tool output. `Up` and `Down` navi
 
 Draft the next prompt while Cypher works and press `Enter` once it's idle. `Esc` dismisses completions before clearing the prompt; `Ctrl+C` cancels an active turn without discarding your draft.
 
+Files added with `/attach` stay listed above the prompt until you send. Use `/attach` without a path to see the full list.
+
 Click a tool heading to toggle its output, or press `F3` and use `Up` / `Down` and `Enter`. `Esc` returns to the prompt. `Ctrl+O` toggles all tools together.
 
 In approval dialogs, use the arrow keys, mouse wheel, or `PgUp` / `PgDn` to review long commands and diffs before deciding.

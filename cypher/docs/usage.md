@@ -43,7 +43,7 @@ Click a tool heading (`▸` / `▾`) or its compact output summary to toggle jus
 | `/retry` | Regenerate the last assistant response |
 | `/edit` | Pull the last user prompt back into the input box for editing |
 | `/undo` | Remove the last user turn from conversation history |
-| `/attach <PATH>` | Attach a UTF-8 workspace file (up to 64 KiB) to your next message |
+| `/attach [PATH]` | Attach a UTF-8 workspace file (up to 64 KiB) to your next message, or list all pending paths with no argument |
 | `/export <PATH>` | Export the conversation to a new Markdown file in the workspace |
 | `/copy [code]` | Copy the last assistant message (or last fenced code block) to clipboard |
 | `/thinking` | Toggle collapsed thinking blocks (`Ctrl+T`) |
@@ -55,6 +55,8 @@ Click a tool heading (`▸` / `▾`) or its compact output summary to toggle jus
 | `/sandbox [MODE]` | Show the active sandbox mode or switch (`read-only`, `workspace-write`, `off`) |
 | `/clear` | Clear in-memory conversation history and start a fresh session log |
 | `/quit` | Exit the TUI |
+
+The count and names of pending attachments stay above the prompt as you type or scroll. If the list is shortened, run `/attach` to see all paths. Sending consumes the pending files. `/edit` restores the edited prompt's attachments; `/clear` and successful `/resume` discard pending attachments.
 
 ### Approval Prompts
 

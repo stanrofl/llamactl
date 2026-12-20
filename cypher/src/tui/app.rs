@@ -189,6 +189,7 @@ pub struct App {
     pub(super) notice: Option<(String, Instant)>,
     pub entries: VecDeque<Entry>,
     pub textarea: TextArea<'static>,
+    pub(super) pending_attachments: Vec<(String, String)>,
     pub active: bool,
     pub approval: Option<ApprovalPrompt>,
     pub(super) approval_view: ApprovalView,
@@ -238,6 +239,7 @@ impl App {
             notice: None,
             entries: VecDeque::new(),
             textarea: new_textarea(),
+            pending_attachments: Vec::new(),
             active: false,
             approval: None,
             approval_view: ApprovalView::default(),
@@ -963,6 +965,7 @@ impl App {
     pub fn clear(&mut self) {
         self.leave_tools();
         self.search = None;
+        self.pending_attachments.clear();
         self.entries.clear();
         self.bytes = 0;
         self.follow();

@@ -183,7 +183,6 @@ pub async fn run(agent: Agent, session: Session, opts: RunOptions) -> Result<Opt
         presets: opts.presets,
         sessions_dir: opts.sessions_dir,
         shell: opts.shell,
-        pending_attachments: Vec::new(),
     };
     drive(
         &mut terminal.0,
@@ -203,7 +202,6 @@ struct TuiState {
     presets: BTreeMap<String, PresetConfig>,
     sessions_dir: Option<PathBuf>,
     shell: Option<Arc<Shell>>,
-    pending_attachments: Vec<(String, String)>,
 }
 
 impl TuiState {
@@ -491,7 +489,6 @@ async fn submit(
             }
             "/clear" => {
                 session.lock().await.clear();
-                state.pending_attachments.clear();
                 app.current_tokens = session.lock().await.current_tokens();
                 app.clear();
                 return SubmitOutcome::None;
@@ -605,13 +602,13 @@ async fn submit(
             }
             "/attach" => {
                 if arg.is_empty() {
-                    if state.pending_attachments.is_empty() {
+                    if app.pending_attachments.is_empty() {
                         app.push(
                             EntryKind::Status,
                             "Usage: /attach <workspace-path>".to_owned(),
                         );
                     } else {
-                        let names: Vec<_> = state
+                        let names: Vec<_> = app
                             .pending_attachments
                             .iter()
                             .map(|(p, _)| p.as_str())
@@ -625,7 +622,7 @@ async fn submit(
                     match read_workspace_attachment(&state.workspace.root, arg) {
                         Ok((rel, text)) => {
                             let bytes = text.len();
-                            state.pending_attachments.push((rel.clone(), text));
+                            app.pending_attachments.push((rel.clone(), text));
                             app.push(
                                 EntryKind::Status,
                                 format!("Attached {rel} ({bytes} bytes) for next message"),
@@ -724,7 +721,7 @@ async fn submit(
                                 ),
                             ));
                         }
-                        state.pending_attachments.clear();
+                        app.pending_attachments.clear();
                         app.mode = loaded_mode;
                         app.current_tokens = loaded.current_tokens();
                         app.reload_from_history(&loaded.history);
@@ -793,7 +790,7 @@ async fn submit(
                 app.reload_from_history(&history);
                 app.current_tokens = tokens;
                 let (restored_attachments, editable_prompt) = split_attached_files(&prev_prompt);
-                state.pending_attachments = restored_attachments;
+                app.pending_attachments = restored_attachments;
                 app.set_textarea_text(&editable_prompt);
                 app.push(
                     EntryKind::Status,
@@ -930,7 +927,7 @@ async fn submit(
     }
 
     let mut effective_prompt = String::new();
-    for (rel, body) in state.pending_attachments.drain(..) {
+    for (rel, body) in app.pending_attachments.drain(..) {
         effective_prompt.push_str(&format!(
             "<attached_file path=\"{rel}\">\n{body}\n</attached_file>\n\n"
         ));
@@ -1410,7 +1407,6 @@ mod tests {
             presets: crate::config::builtin_presets(),
             sessions_dir: None,
             shell: None,
-            pending_attachments: Vec::new(),
         }
     }
 
@@ -1801,6 +1797,37 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn attachment_indicator_tracks_pending_files_across_commands_and_edit() {
+        let temp = crate::test_support::TempWorkspace::new();
+        fs::write(temp.0.join("notes.txt"), "attachment body").unwrap();
+        let (agent, session) = idle_agent();
+        let mut app = App::new("local".into(), "bash".into());
+        let mut state = test_state();
+        state.workspace.root = temp.0.clone();
+        let (events, _receiver) = mpsc::channel(8);
+        session.lock().await.push_message(Message::User {
+            content: "<attached_file path=\"old.txt\">\noriginal\n</attached_file>\n\nrevise"
+                .into(),
+        });
+        let mut terminal = Terminal::new(TestBackend::new(50, 12)).unwrap();
+        for (cmd, expected) in [
+            ("/attach notes.txt", "1 attached: notes.txt"),
+            ("/attach missing", "1 attached: notes.txt"),
+            ("/help", "1 attached: notes.txt"),
+            ("/edit", "1 attached: old.txt"),
+            ("/clear", ""),
+        ] {
+            app.set_textarea_text(cmd);
+            super::submit(&mut app, &agent, &session, &events, &mut state).await;
+            terminal.draw(|frame| ui::draw(frame, &mut app)).unwrap();
+            let row: String = (0..50)
+                .map(|x| terminal.backend().buffer()[(x, 9)].symbol())
+                .collect();
+            assert_eq!(row.trim(), expected, "{cmd}");
+        }
+    }
+
+    #[tokio::test]
     async fn chat_and_writing_commands_retry_edit_undo_attach_export_and_presets() {
         let temp = crate::test_support::TempWorkspace::new();
         fs::write(temp.0.join("notes.txt"), "reference text").unwrap();
@@ -1850,6 +1877,7 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(app.mode, AgentMode::Chat);
+        assert!(app.pending_attachments.is_empty());
         let exported = fs::read_to_string(temp.0.join("out.md")).unwrap();
         assert!(exported.contains("draft 2"));
 
@@ -1857,7 +1885,7 @@ mod tests {
         assert_eq!(requests.len(), 3);
         assert!(matches!(
             &requests[2].messages[1],
-            Message::User { content } if content.ends_with("write intro again")
+            Message::User { content } if content.contains("reference text") && content.ends_with("write intro again")
         ));
         assert!(matches!(
             &requests[0].messages[1],
@@ -1943,7 +1971,6 @@ mod tests {
             presets: crate::config::builtin_presets(),
             sessions_dir: Some(sessions_dir),
             shell: Some(initial_shell.clone()),
-            pending_attachments: Vec::new(),
         };
 
         let (sender, driver) =

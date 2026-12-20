@@ -93,7 +93,7 @@ pub fn draw(frame: &mut Frame<'_>, app: &mut App) {
         return;
     }
 
-    let max_input_rows = usize::from((area.height / 3).clamp(5, 14));
+    let max_input_rows = usize::from((area.height / 3).clamp(5, 14).min(area.height - 6));
     let input_rows =
         u16::try_from(app.textarea.lines().len().clamp(1, max_input_rows)).unwrap_or(5);
     let areas = Layout::vertical([
@@ -299,9 +299,17 @@ pub fn draw(frame: &mut Frame<'_>, app: &mut App) {
             input_block.title(Line::styled(mouse_hint, Style::new().fg(ACCENT)).right_aligned());
     }
     frame.render_widget(input_block.title(input_title), areas[2]);
+    let attached = !app.pending_attachments.is_empty();
+    if attached {
+        draw_attachments(
+            frame,
+            Rect::new(areas[2].x, areas[2].y + 1, areas[2].width, 1),
+            app,
+        );
+    }
     let input_area = Rect {
         x: areas[2].x.saturating_add(1),
-        y: areas[2].y.saturating_add(1),
+        y: areas[2].y + 1 + u16::from(attached),
         width: areas[2].width.saturating_sub(2),
         height: input_rows,
     };
@@ -377,6 +385,31 @@ pub fn draw(frame: &mut Frame<'_>, app: &mut App) {
     if let Some(prompt) = app.approval.as_ref() {
         draw_approval_modal(frame, area, prompt, &mut app.approval_view);
     }
+}
+
+fn draw_attachments(frame: &mut Frame<'_>, area: Rect, app: &App) {
+    let mut line = Line::from(Span::styled(
+        format!(" {} attached: ", app.pending_attachments.len()),
+        Style::new().fg(ACCENT),
+    ));
+    for (index, (path, _)) in app.pending_attachments.iter().enumerate() {
+        if index > 0 {
+            line.push_span(Span::styled(" · ", Style::new().fg(MUTED)));
+        }
+        line.push_span(super::app::display_inline_text(path));
+        if line.width() > usize::from(area.width) {
+            frame.render_widget(
+                line,
+                Rect {
+                    width: area.width - 1,
+                    ..area
+                },
+            );
+            frame.render_widget(Line::raw("…").right_aligned(), area);
+            return;
+        }
+    }
+    frame.render_widget(line, area);
 }
 
 fn build_header(app: &App) -> Line<'static> {
@@ -1768,6 +1801,30 @@ mod tests {
                 && content.contains("third")
         );
         assert!(!content.contains("line 98 "));
+    }
+
+    #[test]
+    fn pending_attachment_names_fit_above_a_multiline_draft() {
+        let mut app = App::new("local".into(), "bash".into());
+        app.pending_attachments = vec![
+            ("a.txt".into(), "private body".into()),
+            ("資料/long-name.md".into(), "private body".into()),
+        ];
+        app.paste("first\nsecond");
+        let mut terminal = Terminal::new(TestBackend::new(60, 12)).unwrap();
+        terminal.draw(|frame| draw(frame, &mut app)).unwrap();
+        let full = screen(&terminal);
+        assert!(full.contains("2 attached: a.txt · 資") && full.contains("long-name.md"));
+        assert!(
+            full.contains("first") && full.contains("second") && !full.contains("private body")
+        );
+        terminal.backend_mut().resize(20, 7);
+        terminal.draw(|frame| draw(frame, &mut app)).unwrap();
+        let small = screen(&terminal);
+        assert!(
+            small.contains("2 attached: a.txt") && small.contains("…") && small.contains("second"),
+            "{small}"
+        );
     }
 
     #[test]

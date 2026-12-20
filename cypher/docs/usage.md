@@ -2,6 +2,8 @@
 
 ## Interactive TUI
 
+Sent prompts sit in right-aligned boxes, with the text inside aligned left to preserve indentation. Boxes fit the prompt up to 80% of the transcript width and can use the full width in narrow terminals. Replies use the left edge. `Ctrl+F` and Cypher's drag-to-copy use the prompt text without borders, alignment padding, or extra line breaks from wrapping.
+
 ### Keybindings
 
 | Key | Action |

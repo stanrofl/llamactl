@@ -14,10 +14,22 @@ pub(super) enum TranscriptAction {
     ToggleTool(usize),
 }
 
+#[derive(Clone, Copy)]
+pub(super) enum CopyRow {
+    Plain,
+    Border,
+    Prompt {
+        start: u16,
+        end: u16,
+        continuation: bool,
+    },
+}
+
 #[derive(Default)]
 pub(super) struct Selection {
     area: Rect,
     paragraph: Paragraph<'static>,
+    copy_rows: Vec<CopyRow>,
     buttons: Vec<(Rect, TranscriptAction)>,
     drag: Option<(Position, Position)>,
 }
@@ -44,6 +56,7 @@ impl Selection {
         lines: Vec<Line<'static>>,
         skip: u16,
         actions: Vec<(usize, TranscriptAction)>,
+        copy_rows: Vec<CopyRow>,
     ) {
         if self.area != area {
             self.cancel();
@@ -51,6 +64,7 @@ impl Selection {
         // Keep the exact frame the user pressed on, even as new tokens arrive.
         if self.drag.is_none() {
             self.area = area;
+            self.copy_rows = copy_rows;
             self.buttons.clear();
             let mut row = 0;
             let mut from = 0;
@@ -66,7 +80,7 @@ impl Selection {
                         break;
                     }
                     let (x, width) = match action {
-                        TranscriptAction::Copy(_) => (area.x + 2, COPY_BUTTON.len() as u16),
+                        TranscriptAction::Copy(_) => (area.x, COPY_BUTTON.len() as u16),
                         TranscriptAction::ToggleTool(_) => (area.x, area.width),
                     };
                     self.buttons
@@ -79,7 +93,7 @@ impl Selection {
         }
         frame.render_widget(&self.paragraph, area);
         if let Some((start, end)) = self.drag {
-            for row in self.rows(start, end) {
+            for (row, _) in self.rows(start, end) {
                 frame
                     .buffer_mut()
                     .set_style(row, Style::new().add_modifier(Modifier::REVERSED));
@@ -87,24 +101,33 @@ impl Selection {
         }
     }
 
-    fn rows(&self, a: Position, b: Position) -> impl Iterator<Item = Rect> + '_ {
+    fn rows(&self, a: Position, b: Position) -> impl Iterator<Item = (Rect, CopyRow)> + '_ {
         let (start, end) = if (a.y, a.x) <= (b.y, b.x) {
             (a, b)
         } else {
             (b, a)
         };
-        (start.y..=end.y).map(move |y| {
-            let left = if y == start.y {
+        (start.y..=end.y).filter_map(move |y| {
+            let mut left = if y == start.y {
                 start.x
             } else {
                 self.area.left()
             };
-            let right = if y == end.y {
+            let mut right = if y == end.y {
                 end.x + 1
             } else {
                 self.area.right()
             };
-            Rect::new(left, y, right - left, 1)
+            let kind = self.copy_rows[usize::from(y - self.area.y)];
+            match kind {
+                CopyRow::Border => return None,
+                CopyRow::Prompt { start, end, .. } => {
+                    left = left.max(self.area.x + start);
+                    right = right.min(self.area.x + end);
+                }
+                CopyRow::Plain => {}
+            }
+            Some((Rect::new(left, y, right.checked_sub(left)?, 1), kind))
         })
     }
 
@@ -134,7 +157,18 @@ impl Selection {
                 let mut buffer = Buffer::empty(self.area);
                 (&self.paragraph).render(self.area, &mut buffer);
                 let mut text = String::new();
-                for row in self.rows(start, pos) {
+                for (index, (row, kind)) in self.rows(start, pos).enumerate() {
+                    if index != 0
+                        && !matches!(
+                            kind,
+                            CopyRow::Prompt {
+                                continuation: true,
+                                ..
+                            }
+                        )
+                    {
+                        text.push('\n');
+                    }
                     let mut line = String::new();
                     let mut x = self.area.left();
                     while x < row.right() {
@@ -145,10 +179,12 @@ impl Selection {
                             line.push_str(symbol);
                         }
                     }
-                    text.push_str(line.trim_end());
-                    text.push('\n');
+                    if matches!(kind, CopyRow::Plain) {
+                        text.push_str(line.trim_end());
+                    } else {
+                        text.push_str(&line);
+                    }
                 }
-                text.pop();
                 (!text.trim().is_empty()).then_some(TranscriptAction::Copy(text))
             }
             _ => None,

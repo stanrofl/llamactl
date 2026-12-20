@@ -12,16 +12,18 @@ use super::app::{display_inline_text, new_textarea};
 
 pub(super) struct Hit {
     pub entry: usize,
-    line: usize,
-    bytes: Range<usize>,
+    pub line: usize,
+    pub bytes: Range<usize>,
 }
 
 impl Hit {
     pub fn highlight(&self, lines: &mut [Line<'static>]) {
-        let Some(line) = lines.get_mut(self.line) else {
-            return;
-        };
-        let mut offset = 0;
+        if let Some(line) = lines.get_mut(self.line) {
+            self.highlight_line(line, 0);
+        }
+    }
+
+    pub fn highlight_line(&self, line: &mut Line<'static>, mut offset: usize) {
         for span in std::mem::take(&mut line.spans) {
             let text = span.content.as_ref();
             let start = self.bytes.start.saturating_sub(offset).min(text.len());

@@ -26,7 +26,9 @@ Requires stable Rust (`edition = "2021"`), `bash` (Unix) or PowerShell 7 `pwsh` 
 
    If you are using `llamactl`, you can also launch `cypher` directly against a managed server with `llamactl cypher` (see [Usage & Options](../docs/usage.md)).
 
-In the TUI, drag to copy transcript text, click `[Copy]` on a code block, or press `F2` to use native terminal selection. `/copy` copies the full last reply and `/copy code` copies its last fenced code block.
+In the TUI, your prompts appear in right-aligned boxes. Cypher's replies start at the left edge, with tool calls indented underneath.
+
+Drag to copy transcript text, click `[Copy]` on a code block, or press `F2` to use native terminal selection. `/copy` copies the full last reply and `/copy code` copies its last fenced code block.
 
 Scroll up to read earlier output without following incoming text. A scrollbar shows your position in longer transcripts. The footer shows new lines; `End` returns to live output.
 

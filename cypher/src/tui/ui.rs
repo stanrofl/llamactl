@@ -10,11 +10,12 @@ use ratatui::Frame;
 use super::app::{
     App, ApprovalView, CompletionItem, Entry, EntryKind, ScrollAnchor, ToolSection, ToolState,
 };
-use super::selection::{TranscriptAction, COPY_BUTTON};
+use super::prompt::Prompt;
+use super::selection::{CopyRow, TranscriptAction, COPY_BUTTON};
 use crate::agent::runtime::{ApprovalKind, ApprovalPrompt};
 use crate::config::AgentMode;
 
-const ACCENT: Color = Color::Cyan;
+pub(super) const ACCENT: Color = Color::Cyan;
 const MUTED: Color = Color::DarkGray;
 const SPINNER: &[&str] = &["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
 
@@ -76,7 +77,6 @@ fn update_search(app: &mut App, width: u16, mut opts: RenderOptions) {
             opts,
             prev,
             idx + 1 == app.entries.len(),
-            width,
             &mut Vec::new(),
         );
         search.scan(idx, &lines);
@@ -135,7 +135,7 @@ pub fn draw(frame: &mut Frame<'_>, app: &mut App) {
     let jump = app.search.as_ref().is_some_and(|search| search.jump)
         || app
             .anchor
-            .is_some_and(|a| a.width != width || a.height != height);
+            .is_none_or(|a| a.width != width || a.height != height);
     app.transcript_height = height;
     let last_idx = app.entries.len().saturating_sub(1);
     let mut prev_kind = None;
@@ -150,15 +150,13 @@ pub fn draw(frame: &mut Frame<'_>, app: &mut App) {
         let target = hit.filter(|hit| hit.entry == idx);
         opts.reveal_output = target.is_some();
         if let Some(hit) = target.filter(|_| jump) {
-            let lines = entry_lines(
-                entry,
-                opts,
-                prev_kind,
-                idx == last_idx,
-                width,
-                &mut Vec::new(),
-            );
-            match_row = Some(total + hit.row(&lines, width));
+            let row = if kind == EntryKind::User {
+                Prompt::new(&entry.text, width, prev_kind.is_some()).hit_row(hit)
+            } else {
+                let lines = entry_lines(entry, opts, prev_kind, idx == last_idx, &mut Vec::new());
+                hit.row(&lines, width)
+            };
+            match_row = Some(total + row);
         }
         if entry.section.is_some_and(|s| Some(s.id) == reveal) {
             tool_row = Some(total + usize::from(tool_separator(prev_kind)));
@@ -202,6 +200,7 @@ pub fn draw(frame: &mut Frame<'_>, app: &mut App) {
     let top = bottom.saturating_sub(height);
     let mut lines = Vec::new();
     let mut actions = Vec::new();
+    let mut copy_rows = vec![CopyRow::Plain; height];
     let mut skip = 0;
     let mut position = 0;
     let mut prev_kind = None;
@@ -227,17 +226,27 @@ pub fn draw(frame: &mut Frame<'_>, app: &mut App) {
             let mut entry_blocks = Vec::new();
             let target = hit.filter(|hit| hit.entry == idx);
             opts.reveal_output = target.is_some();
-            let mut rendered = entry_lines(
-                entry,
-                opts,
-                prev_kind,
-                idx == last_idx,
-                width,
-                &mut entry_blocks,
-            );
-            if let Some(hit) = target {
-                hit.highlight(&mut rendered);
-            }
+            let rendered = if entry.kind == EntryKind::User {
+                let prompt = Prompt::new(&entry.text, width, prev_kind.is_some());
+                // Prompt rows are already wrapped, so only materialize the visible slice.
+                if position < top {
+                    skip = 0;
+                }
+                (position.max(top)..(position + rows).min(bottom))
+                    .map(|row| {
+                        let (line, copy) = prompt.render_row(row - position, target);
+                        copy_rows[row - top] = copy;
+                        line
+                    })
+                    .collect()
+            } else {
+                let mut rendered =
+                    entry_lines(entry, opts, prev_kind, idx == last_idx, &mut entry_blocks);
+                if let Some(hit) = target {
+                    hit.highlight(&mut rendered);
+                }
+                rendered
+            };
             if let Some(section) = opts.section {
                 let button = match entry.kind {
                     EntryKind::Tool => Some(usize::from(tool_separator(prev_kind))),
@@ -270,7 +279,7 @@ pub fn draw(frame: &mut Frame<'_>, app: &mut App) {
     }
     let skip = u16::try_from(skip).unwrap_or(u16::MAX);
     app.selection
-        .render(frame, transcript_area, lines, skip, actions);
+        .render(frame, transcript_area, lines, skip, actions, copy_rows);
     if max_scroll > 0 {
         let scrollbar = Scrollbar::new(ScrollbarOrientation::VerticalRight)
             .begin_symbol(None)
@@ -712,11 +721,15 @@ fn entry_lines(
     opts: RenderOptions,
     prev_kind: Option<EntryKind>,
     is_last: bool,
-    width: u16,
     blocks: &mut Vec<(usize, String)>,
 ) -> Vec<Line<'static>> {
     match entry.kind {
-        EntryKind::User => render_user_entry(&entry.text, prev_kind, width),
+        // Search the logical prompt, without its frame or visual line breaks.
+        EntryKind::User => entry
+            .text
+            .split('\n')
+            .map(|line| Line::raw(line.to_owned()))
+            .collect(),
         EntryKind::Thinking => render_thinking_entry(&entry.text, opts, is_last),
         EntryKind::Tool => render_tool_entry(entry, opts, prev_kind),
         EntryKind::ToolResult => render_tool_result_entry(&entry.text, opts),
@@ -775,61 +788,6 @@ fn entry_lines(
             render_prefixed_lines(first, Color::Red, cont, Color::Red, &entry.text)
         }
     }
-}
-
-fn render_user_entry(text: &str, prev_kind: Option<EntryKind>, width: u16) -> Vec<Line<'static>> {
-    let mut lines = Vec::new();
-    if prev_kind.is_some() {
-        lines.push(Line::raw(""));
-        lines.push(Line::from(Span::styled(
-            "─".repeat(usize::from(width.max(1))),
-            Style::default().fg(MUTED),
-        )));
-    }
-    let raw_lines: Vec<&str> = if text.is_empty() {
-        vec![""]
-    } else {
-        text.lines().collect()
-    };
-    for (idx, line) in raw_lines.into_iter().enumerate() {
-        if idx == 0 {
-            lines.push(Line::from(vec![
-                Span::styled(
-                    "┃ ",
-                    Style::default().fg(ACCENT).add_modifier(Modifier::BOLD),
-                ),
-                Span::styled(
-                    "YOU",
-                    Style::default()
-                        .fg(Color::Black)
-                        .bg(ACCENT)
-                        .add_modifier(Modifier::BOLD),
-                ),
-                Span::raw(" "),
-                Span::styled(
-                    line.to_owned(),
-                    Style::default()
-                        .fg(Color::Reset)
-                        .add_modifier(Modifier::BOLD),
-                ),
-            ]));
-        } else {
-            lines.push(Line::from(vec![
-                Span::styled(
-                    "┃ ",
-                    Style::default().fg(ACCENT).add_modifier(Modifier::BOLD),
-                ),
-                Span::raw("    "),
-                Span::styled(
-                    line.to_owned(),
-                    Style::default()
-                        .fg(Color::Reset)
-                        .add_modifier(Modifier::BOLD),
-                ),
-            ]));
-        }
-    }
-    lines
 }
 
 fn render_thinking_entry(text: &str, opts: RenderOptions, is_last: bool) -> Vec<Line<'static>> {
@@ -1091,22 +1049,6 @@ fn render_assistant_entry(
     if prev_kind.is_some() && !continuing {
         lines.push(Line::raw(""));
     }
-    if !continuing {
-        lines.push(Line::from(vec![
-            Span::styled(
-                "◆ ",
-                Style::default()
-                    .fg(Color::Green)
-                    .add_modifier(Modifier::BOLD),
-            ),
-            Span::styled(
-                "Cypher",
-                Style::default()
-                    .fg(Color::Green)
-                    .add_modifier(Modifier::BOLD),
-            ),
-        ]));
-    }
     let mut body = markdown_lines(text, blocks);
     if mouse_capture {
         for (line, _) in blocks {
@@ -1119,12 +1061,7 @@ fn render_assistant_entry(
     } else {
         blocks.clear();
     }
-    for mut line in body {
-        let mut spans = Vec::with_capacity(line.spans.len() + 1);
-        spans.push(Span::raw("  "));
-        spans.append(&mut line.spans);
-        lines.push(Line::from(spans));
-    }
+    lines.extend(body);
     lines
 }
 
@@ -1663,16 +1600,19 @@ fn wrapped_height(
             return cached.rows;
         }
     }
-    let rows = Paragraph::new(entry_lines(
-        entry,
-        opts,
-        prev_kind,
-        is_last,
-        width,
-        &mut Vec::new(),
-    ))
-    .wrap(Wrap { trim: false })
-    .line_count(width);
+    let rows = if entry.kind == EntryKind::User {
+        Prompt::new(&entry.text, width, prev_kind.is_some()).height()
+    } else {
+        Paragraph::new(entry_lines(
+            entry,
+            opts,
+            prev_kind,
+            is_last,
+            &mut Vec::new(),
+        ))
+        .wrap(Wrap { trim: false })
+        .line_count(width)
+    };
     entry.height = Some(super::app::EntryHeight {
         width,
         prev_kind,
@@ -1721,18 +1661,18 @@ mod tests {
         let mut terminal = Terminal::new(TestBackend::new(40, 12)).unwrap();
         terminal.draw(|frame| draw(frame, &mut app)).unwrap();
         app.selection
-            .mouse(mouse(MouseEventKind::Down(MouseButton::Left), 4, 6));
+            .mouse(mouse(MouseEventKind::Down(MouseButton::Left), 2, 7));
         app.selection
-            .mouse(mouse(MouseEventKind::Drag(MouseButton::Left), 3, 5));
+            .mouse(mouse(MouseEventKind::Drag(MouseButton::Left), 1, 6));
         app.apply(AgentEvent::AssistantDelta("\nthree\nfour\nfive".into()));
         terminal.draw(|frame| draw(frame, &mut app)).unwrap();
-        assert!(terminal.backend().buffer()[(3, 5)]
+        assert!(terminal.backend().buffer()[(1, 6)]
             .modifier
             .contains(Modifier::REVERSED));
         let text = app
             .selection
-            .mouse(mouse(MouseEventKind::Up(MouseButton::Left), 3, 5));
-        assert_eq!(text, Some(TranscriptAction::Copy("ne界!\n  two".into())));
+            .mouse(mouse(MouseEventKind::Up(MouseButton::Left), 1, 6));
+        assert_eq!(text, Some(TranscriptAction::Copy("ne界!\ntwo".into())));
         assert_eq!(
             app.key(KeyEvent::new(KeyCode::F(2), KeyModifiers::NONE)),
             super::super::app::Action::ToggleMouse
@@ -1747,12 +1687,12 @@ mod tests {
         app.scroll_up(1);
         terminal.draw(|frame| draw(frame, &mut app)).unwrap();
         let buffer = terminal.backend().buffer();
-        let row = (2..10).find(|&y| buffer[(2, y)].symbol() == "[").unwrap();
+        let row = (2..10).find(|&y| buffer[(0, y)].symbol() == "[").unwrap();
         app.selection
-            .mouse(mouse(MouseEventKind::Down(MouseButton::Left), 4, row));
+            .mouse(mouse(MouseEventKind::Down(MouseButton::Left), 0, row));
         let code = app
             .selection
-            .mouse(mouse(MouseEventKind::Up(MouseButton::Left), 4, row));
+            .mouse(mouse(MouseEventKind::Up(MouseButton::Left), 0, row));
         assert_eq!(
             code,
             Some(TranscriptAction::Copy("fn one() {\n    test();\n}".into()))
@@ -1853,11 +1793,11 @@ mod tests {
         terminal.draw(|frame| draw(frame, &mut app)).unwrap();
         let content = screen(&terminal);
         assert!(
-            content.contains("line 99 ")
-                && content.contains("◆ Cypher")
+            content.contains("line 98 ")
+                && content.contains("line 99 ")
                 && content.contains("third")
         );
-        assert!(!content.contains("line 98 "));
+        assert!(!content.contains("line 97 "));
     }
 
     #[test]
@@ -2134,15 +2074,101 @@ mod tests {
         assert!(!content.contains("internal chain of thought"));
         assert!(content.contains("ColA │ ColB"));
         assert!(content.contains("one │ two"));
+    }
 
-        // On wide terminals, chat mode remains left-aligned rather than centered.
+    #[test]
+    fn prompts_fit_their_contents_on_the_right_and_replies_start_at_the_left() {
         let mut wide = App::new("writer-model".into(), "bash".into()).with_mode(AgentMode::Chat);
-        wide.push(EntryKind::User, "hello left".into());
+        wide.push(EntryKind::User, "hello\n  world".into());
+        wide.push(EntryKind::Assistant, "reply".into());
         let mut wide_term = Terminal::new(TestBackend::new(140, 12)).unwrap();
         wide_term.draw(|frame| draw(frame, &mut wide)).unwrap();
         let buf = wide_term.backend().buffer();
-        let row2: String = (0..18).map(|x| buf[(x, 2)].symbol().to_owned()).collect();
-        assert!(row2.starts_with("┃ YOU hello left"), "row2 was {row2:?}");
+        let row = |y| (0..139).map(|x| buf[(x, y)].symbol()).collect::<String>();
+        assert_eq!(row(2).trim_start(), "╭─────────╮");
+        assert_eq!(row(3).trim_start(), "│ hello   │");
+        assert_eq!(row(4).trim_start(), "│   world │");
+        assert_eq!(row(5).trim_start(), "╰─────────╯");
+        assert_eq!(buf[(128, 3)].fg, Color::Cyan);
+        assert!(row(6).trim().is_empty());
+        assert!(row(7).starts_with("reply"));
+    }
+
+    #[test]
+    fn prompt_wraps_to_the_available_width_and_copies_without_layout_characters() {
+        let mut app = App::new("local".into(), "bash".into());
+        let prompt = format!("{}\n  let 界 = 1;\n\n│ literal │", "x".repeat(80));
+        app.push(EntryKind::User, prompt.clone());
+        let mut terminal = Terminal::new(TestBackend::new(81, 24)).unwrap();
+        terminal.draw(|frame| draw(frame, &mut app)).unwrap();
+        let buf = terminal.backend().buffer();
+        assert_eq!(buf[(16, 2)].symbol(), "╭");
+        assert_eq!(buf[(79, 2)].symbol(), "╮");
+        assert_eq!(buf[(18, 4)].symbol(), "x");
+        assert_eq!(buf[(79, 5)].symbol(), "│");
+        app.selection
+            .mouse(mouse(MouseEventKind::Down(MouseButton::Left), 0, 2));
+        let copied = app
+            .selection
+            .mouse(mouse(MouseEventKind::Up(MouseButton::Left), 79, 8));
+        assert_eq!(copied, Some(TranscriptAction::Copy(prompt.clone())));
+
+        terminal.backend_mut().resize(20, 24);
+        terminal.draw(|frame| draw(frame, &mut app)).unwrap();
+        let buf = terminal.backend().buffer();
+        assert_eq!(buf[(0, 2)].symbol(), "╭");
+        assert_eq!(buf[(18, 2)].symbol(), "╮");
+        app.selection
+            .mouse(mouse(MouseEventKind::Down(MouseButton::Left), 18, 12));
+        let reverse = app
+            .selection
+            .mouse(mouse(MouseEventKind::Up(MouseButton::Left), 0, 2));
+        assert_eq!(reverse, Some(TranscriptAction::Copy(prompt)));
+    }
+
+    #[test]
+    fn search_finds_prompt_text_across_a_wrap_without_matching_the_frame() {
+        let mut app = App::new("local".into(), "bash".into());
+        app.push(EntryKind::Status, "previous turn".into());
+        app.push(
+            EntryKind::User,
+            format!("{}alpha beta gamma\n{}", "a\n".repeat(20), "b\n".repeat(20)),
+        );
+        let mut terminal = Terminal::new(TestBackend::new(20, 12)).unwrap();
+        app.key(KeyEvent::new(KeyCode::Char('f'), KeyModifiers::CONTROL));
+        app.paste("beta gamma");
+        terminal.draw(|frame| draw(frame, &mut app)).unwrap();
+        let highlight = terminal
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .filter(|cell| cell.bg == Color::Yellow)
+            .map(|cell| cell.symbol())
+            .collect::<String>();
+        assert_eq!(highlight, "beta gamma");
+        assert!(screen(&terminal).contains("1/1"));
+        app.key(KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL));
+        app.paste("╭");
+        terminal.draw(|frame| draw(frame, &mut app)).unwrap();
+        assert!(screen(&terminal).contains("No matches"));
+    }
+
+    #[test]
+    fn narrowing_a_short_transcript_keeps_the_selected_prompt_match_in_view() {
+        let mut app = App::new("local".into(), "bash".into());
+        app.push(
+            EntryKind::User,
+            format!("find this {}", "more text ".repeat(40)),
+        );
+        let mut terminal = Terminal::new(TestBackend::new(120, 22)).unwrap();
+        app.key(KeyEvent::new(KeyCode::Char('f'), KeyModifiers::CONTROL));
+        app.paste("find");
+        terminal.draw(|frame| draw(frame, &mut app)).unwrap();
+        assert!(screen(&terminal).contains("find this"));
+        terminal.backend_mut().resize(20, 12);
+        terminal.draw(|frame| draw(frame, &mut app)).unwrap();
+        assert!(screen(&terminal).contains("find this"));
     }
 
     #[test]
@@ -2180,13 +2206,16 @@ mod tests {
 
         terminal.draw(|frame| draw(frame, &mut app)).unwrap();
         let settled = screen(&terminal);
-        assert!(settled.contains("YOU fix add"), "{settled}");
+        assert!(settled.contains("│ fix add │"), "{settled}");
         assert!(settled.contains("✓ Read src/lib.rs"), "{settled}");
         assert!(
             settled.contains("2 lines read") && settled.contains("Changes +1 -1"),
             "{settled}"
         );
-        assert!(settled.contains("◆ Cypher"), "{settled}");
+        assert!(
+            settled.contains("Fixed it.") && !settled.contains("◆ Cypher"),
+            "{settled}"
+        );
         assert!(settled.contains("└──────"), "{settled}");
         assert!(settled.contains("✓ Turn complete"), "{settled}");
 

@@ -1,4 +1,5 @@
 pub mod app;
+mod prompt;
 mod search;
 mod selection;
 pub mod ui;

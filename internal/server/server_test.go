@@ -272,16 +272,16 @@ func TestBuildArgsSupportsLlamaCPPKVCacheOverrides(t *testing.T) {
 }
 
 func TestBuildArgsScopesSpeculativeDecodingToProfiles(t *testing.T) {
-	for _, profile := range []string{"agentic", "voice"} {
+	for _, profile := range []string{"agentic", "thinking", "voice"} {
 		mtpArgs := buildArgsForConfig(modelConfigs[profile], 4096, 0.7, 9000, "", false, false)
 		if !hasArgPair(mtpArgs, "--spec-type", "draft-mtp") || !hasArgPair(mtpArgs, "--spec-draft-n-max", "2") {
 			t.Fatalf("expected MTP flags for %s profile: %v", profile, mtpArgs)
 		}
 	}
 
-	thinkingArgs := buildArgsForConfig(modelConfigs["thinking"], 4096, 1.0, 9000, "", false, false)
-	if !hasArgPair(thinkingArgs, "--spec-type", "draft-dflash2") || !hasArgPair(thinkingArgs, "--spec-draft-n-max", "15") {
-		t.Fatalf("expected DFlash2 flags for thinking profile: %v", thinkingArgs)
+	dflash2Args := buildArgsForConfig(ModelConfig{Model: "model", SpecDecode: "DFlash2"}, 4096, 1.0, 9000, "", false, false)
+	if !hasArgPair(dflash2Args, "--spec-type", "draft-dflash2") || !hasArgPair(dflash2Args, "--spec-draft-n-max", "15") {
+		t.Fatalf("expected DFlash2 flags for DFlash2 mode: %v", dflash2Args)
 	}
 
 	writingArgs := buildArgsForConfig(modelConfigs["writing"], 4096, 1.0, 9000, "", false, false)
@@ -330,7 +330,7 @@ func TestPrintRuntimeInfoIncludesVersionAndFlags(t *testing.T) {
 func TestPresetEngineAssignments(t *testing.T) {
 	wantPreferSplash := map[string]bool{
 		"agentic":  false,
-		"thinking": false,
+		"thinking": true,
 		"voice":    false,
 		"writing":  false,
 	}
@@ -460,10 +460,10 @@ func TestBuildSplashArgsForConfig(t *testing.T) {
 		t.Errorf("did not expect --reasoning-effort when disableReasoning is false: %v", multimodalArgs)
 	}
 
-	defaultSplashArgs := buildSplashArgsForConfig(ModelConfig{Model: "org/model", Splash: &SplashConfig{}}, 262144, 1.0, 8888, "", false, false)
+	thinkingArgs := buildSplashArgsForConfig(modelConfigs["thinking"], 262144, 1.0, 8888, "", false, false)
 	for _, splashFlag := range []string{"--kv-format", "--cached-states", "--activations", "--disable-ane"} {
-		if hasArg(defaultSplashArgs, splashFlag) {
-			t.Errorf("did not expect %s when Splash overrides are unset: %v", splashFlag, defaultSplashArgs)
+		if hasArg(thinkingArgs, splashFlag) {
+			t.Errorf("did not expect %s when Splash overrides are unset: %v", splashFlag, thinkingArgs)
 		}
 	}
 

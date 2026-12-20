@@ -62,15 +62,16 @@ var modelConfigs = map[string]ModelConfig{
 		LazyMode:    "off",
 	},
 	"thinking": {
-		Model:       "unsloth/Muse-Glimmer-1.5-30B-GGUF:UD-Q4_K_XL",
+		Model:       "huihui-ai/Huihui-Qwen3.8-27B-abliterated-GGUF:UD-Q8_K_XL",
 		ContextSize: defaultContextSize,
 		Temperature: defaultTemperature,
-		TopK:        intPtr(64),
-		TopP:        floatPtr(0.95),
-		MinP:        floatPtr(0.0),
-		SpecDecode:  "DFlash2",
+		TopK:        intPtr(0),
+		TopP:        floatPtr(1.0),
+		MinP:        floatPtr(0.06),
+		SpecDecode:  "MTP",
 		LoadMode:    "mlock",
 		LazyMode:    "off",
+		Splash:      &SplashConfig{}, // use Splash defaults on Apple Silicon
 	},
 	"writing": {
 		Model:          "llmfan46/gemma-4-Ortenzya-The-Creative-Wordsmith-31B-it-uncensored-heretic-GGUF:Q4_K_M",

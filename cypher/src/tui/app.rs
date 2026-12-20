@@ -91,13 +91,28 @@ pub enum ToolState {
     Failed,
 }
 
+#[derive(Clone, Copy)]
+pub(super) struct ToolSection {
+    pub id: usize,
+    pub collapsed: bool,
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct EntryHeight {
+    pub width: u16,
+    pub prev_kind: Option<EntryKind>,
+    pub compact: bool,
+    pub live: bool,
+    pub rows: usize,
+}
+
 pub struct Entry {
     pub kind: EntryKind,
     pub text: String,
     pub tool_state: Option<ToolState>,
     pub duration_ms: Option<u64>,
-    /// Wrapped line count at `(width, prev_kind)`, cleared when `text` or layout state changes.
-    pub(super) height: Option<(u16, Option<EntryKind>, usize)>,
+    pub(super) section: Option<ToolSection>,
+    pub(super) height: Option<EntryHeight>,
 }
 
 impl Entry {
@@ -107,17 +122,15 @@ impl Entry {
             text,
             tool_state: None,
             duration_ms: None,
+            section: None,
             height: None,
         }
     }
 
     fn tool(text: String, state: ToolState) -> Self {
         Self {
-            kind: EntryKind::Tool,
-            text,
             tool_state: Some(state),
-            duration_ms: None,
-            height: None,
+            ..Self::new(EntryKind::Tool, text)
         }
     }
 
@@ -166,6 +179,9 @@ pub struct App {
     pub current_tokens: usize,
     pub thinking_collapsed: bool,
     pub tools_collapsed: bool,
+    pub(super) focused_tool: Option<usize>,
+    pub(super) reveal_tool: Option<usize>,
+    next_tool_id: usize,
     pub mouse_capture: bool,
     pub(super) selection: Selection,
     pub(super) notice: Option<(String, Instant)>,
@@ -211,6 +227,9 @@ impl App {
             current_tokens: 0,
             thinking_collapsed: true,
             tools_collapsed: true,
+            focused_tool: None,
+            reveal_tool: None,
+            next_tool_id: 0,
             mouse_capture: true,
             selection: Selection::default(),
             notice: None,
@@ -262,6 +281,7 @@ impl App {
     }
 
     pub fn reload_from_history(&mut self, history: &[Message]) {
+        self.leave_tools();
         self.entries.clear();
         self.bytes = 0;
         self.follow();
@@ -269,7 +289,8 @@ impl App {
     }
 
     pub fn load_history(&mut self, history: &[Message]) {
-        for message in history {
+        let mut messages = history.iter().peekable();
+        while let Some(message) = messages.next() {
             match message {
                 Message::System { .. } => {}
                 Message::User { content } => self.push(EntryKind::User, content.clone()),
@@ -282,20 +303,34 @@ impl App {
                         self.push(EntryKind::Assistant, text.to_owned());
                     }
                     for call in tool_calls {
-                        self.push_entry(Entry::tool(describe_call(call), ToolState::Succeeded));
+                        // A single assistant message can contain several sequential calls.
+                        let result = messages.next_if(|next| {
+                            matches!(next, Message::Tool { tool_call_id, .. } if tool_call_id == &call.id)
+                        });
+                        let failed = matches!(result, Some(Message::Tool { content, .. }) if content.starts_with("Error:"));
+                        let state = if failed {
+                            ToolState::Failed
+                        } else {
+                            ToolState::Succeeded
+                        };
+                        self.push_entry(Entry::tool(describe_call(call), state));
+                        if let Some(Message::Tool { content, .. }) = result {
+                            self.load_tool_result(content);
+                        }
                     }
                 }
-                Message::Tool { content, .. } => {
-                    let line = content.lines().next().unwrap_or_default().to_owned();
-                    let kind = if content.starts_with("Error:") {
-                        EntryKind::Error
-                    } else {
-                        EntryKind::ToolResult
-                    };
-                    self.push(kind, line);
-                }
+                Message::Tool { content, .. } => self.load_tool_result(content),
             }
         }
+    }
+
+    fn load_tool_result(&mut self, content: &str) {
+        let kind = if content.starts_with("Error:") {
+            EntryKind::Error
+        } else {
+            EntryKind::ToolResult
+        };
+        self.push(kind, content.to_owned());
     }
 
     pub fn set_textarea_text(&mut self, text: &str) {
@@ -314,7 +349,7 @@ impl App {
     }
 
     pub fn completions(&self) -> Vec<CompletionItem> {
-        if self.completions_dismissed || self.approval.is_some() {
+        if self.completions_dismissed || self.approval.is_some() || self.focused_tool.is_some() {
             return Vec::new();
         }
         let text = self.input_text();
@@ -359,13 +394,57 @@ impl App {
     pub fn toggle_tools_collapsed(&mut self) {
         self.tools_collapsed = !self.tools_collapsed;
         for entry in &mut self.entries {
-            if matches!(
-                entry.kind,
-                EntryKind::Stdout | EntryKind::Stderr | EntryKind::ToolResult
-            ) {
-                entry.height = None;
+            if let Some(section) = &mut entry.section {
+                section.collapsed = self.tools_collapsed;
             }
         }
+        self.reveal_tool = self.focused_tool;
+    }
+
+    pub(super) fn toggle_tool(&mut self, id: usize) {
+        let Some(section) = self
+            .entries
+            .iter_mut()
+            .filter_map(|entry| entry.section.as_mut())
+            .find(|section| section.id == id)
+        else {
+            self.notify("Tool no longer in transcript".into());
+            return;
+        };
+        section.collapsed = !section.collapsed;
+        if self.focused_tool.is_some() {
+            self.focused_tool = Some(id);
+        }
+        self.reveal_tool = Some(id);
+    }
+
+    fn leave_tools(&mut self) {
+        self.focused_tool = None;
+        self.reveal_tool = None;
+    }
+
+    fn focus_tool(&mut self, next: bool) {
+        let mut ids = self
+            .entries
+            .iter()
+            .filter_map(|entry| entry.section.map(|s| s.id));
+        let target = match self.focused_tool {
+            None => self
+                .selection
+                .last_visible_tool()
+                .filter(|id| ids.clone().any(|current| current == *id))
+                .or_else(|| ids.next_back()),
+            Some(current) if next => ids.clone().find(|&id| id > current).or_else(|| ids.next()),
+            Some(current) => ids
+                .clone()
+                .rfind(|&id| id < current)
+                .or_else(|| ids.next_back()),
+        };
+        if target.is_none() {
+            self.notify("No tools in transcript".into());
+        }
+        self.focused_tool = target;
+        self.reveal_tool = target;
     }
 
     pub fn advance_spinner(&mut self) {
@@ -544,6 +623,27 @@ impl App {
             && matches!(key.code, KeyCode::Char('o' | 'O'))
         {
             self.toggle_tools_collapsed();
+            return Action::None;
+        }
+        if key.code == KeyCode::F(3) {
+            if self.focused_tool.is_some() {
+                self.leave_tools();
+            } else {
+                self.focus_tool(false);
+            }
+            return Action::None;
+        }
+        if let Some(id) = self.focused_tool {
+            match key.code {
+                KeyCode::Esc => self.leave_tools(),
+                KeyCode::Up => self.focus_tool(false),
+                KeyCode::Down => self.focus_tool(true),
+                KeyCode::Enter | KeyCode::Char(' ') => self.toggle_tool(id),
+                KeyCode::PageUp => self.scroll_up(self.transcript_height),
+                KeyCode::PageDown => self.scroll_down(self.transcript_height),
+                KeyCode::End => self.follow(),
+                _ => {}
+            }
             return Action::None;
         }
         let completion_count = if matches!(key.code, KeyCode::Up | KeyCode::Down | KeyCode::Esc) {
@@ -807,7 +907,7 @@ impl App {
     }
 
     pub fn paste(&mut self, text: &str) {
-        if self.approval.is_some() {
+        if self.approval.is_some() || self.focused_tool.is_some() {
             return;
         }
         self.reset_completions();
@@ -828,6 +928,7 @@ impl App {
     }
 
     pub fn clear(&mut self) {
+        self.leave_tools();
         self.entries.clear();
         self.bytes = 0;
         self.follow();
@@ -1006,6 +1107,14 @@ impl App {
     }
 
     fn push_entry(&mut self, mut entry: Entry) {
+        if entry.kind == EntryKind::Tool {
+            // Transcript indices shift during eviction and model call IDs can repeat across turns.
+            entry.section = Some(ToolSection {
+                id: self.next_tool_id,
+                collapsed: self.tools_collapsed,
+            });
+            self.next_tool_id += 1;
+        }
         entry.text = display_text(entry.text);
         self.bytes += entry.text.len();
         self.entries.push_back(entry);
@@ -1101,6 +1210,12 @@ impl App {
     fn trim(&mut self) {
         while self.entries.len() > MAX_ENTRIES || self.bytes > MAX_TRANSCRIPT_BYTES {
             if let Some(entry) = self.entries.pop_front() {
+                if entry
+                    .section
+                    .is_some_and(|s| self.focused_tool == Some(s.id))
+                {
+                    self.leave_tools();
+                }
                 self.bytes -= entry.text.len();
                 self.removed_entry(0);
             }

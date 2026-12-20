@@ -37,6 +37,7 @@ use tokio::time::MissedTickBehavior;
 use tokio_util::sync::CancellationToken;
 
 use self::app::{Action, App, EntryKind, SLASH_COMMANDS};
+use self::selection::TranscriptAction;
 use crate::agent::compact;
 use crate::agent::events::{AgentError, AgentEvent};
 use crate::agent::runtime::{Agent, ApprovalDecision, ApprovalPrompt, Approver, TurnOutcome};
@@ -358,8 +359,10 @@ where
                         MouseEventKind::Down(MouseButton::Left)
                         | MouseEventKind::Drag(MouseButton::Left)
                         | MouseEventKind::Up(MouseButton::Left) if app.approval.is_none() && app.completions().is_empty() => {
-                            if let Some(text) = app.selection.mouse(mouse) {
-                                copy_text(&mut app, &text);
+                            match app.selection.mouse(mouse) {
+                                Some(TranscriptAction::Copy(text)) => copy_text(&mut app, &text),
+                                Some(TranscriptAction::ToggleTool(id)) => app.toggle_tool(id),
+                                None => {}
                             }
                             dirty = true;
                         }
@@ -481,7 +484,7 @@ async fn submit(
                 for (name, desc) in SLASH_COMMANDS {
                     text.push_str(&format!("  {name:<11} {desc}\n"));
                 }
-                text.push_str("Shortcuts:\n  Ctrl+T      Toggle thinking blocks\n  Ctrl+O      Toggle tool stdout/stderr\n  Tab         Complete /command or @file\n  Up/Down     Browse matches or input history\n  Esc         Dismiss completions, clear input, then quit if idle\n  Ctrl+C      Cancel turn, clear idle input, or quit if empty\n  PgUp/PgDn   Scroll one transcript page\n  Draft during a turn; press Enter when idle to send.");
+                text.push_str("Shortcuts:\n  Ctrl+T      Toggle thinking blocks\n  Ctrl+O      Toggle all tool output\n  F3          Browse tools: Up/Down select, Enter toggles, Esc returns\n  Tab         Complete /command or @file\n  Up/Down     Browse matches or input history\n  Esc         Dismiss completions, clear input, then quit if idle\n  Ctrl+C      Cancel turn, clear idle input, or quit if empty\n  PgUp/PgDn   Scroll one transcript page\n  Draft during a turn; press Enter when idle to send.");
                 app.push(EntryKind::Status, text);
                 return SubmitOutcome::None;
             }

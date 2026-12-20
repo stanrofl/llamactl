@@ -11,7 +11,8 @@
 | `Tab` | Accept selected `/command` or `@file` completion |
 | `Up` / `Down` | Scroll through all matching completions (when popup open) or navigate input history |
 | `Ctrl+T` | Toggle collapsed thinking blocks |
-| `Ctrl+O` | Toggle compact/expanded tool output and results |
+| `F3` | Browse individual tools: `Up` / `Down` select, `Enter` / `Space` toggle, `Esc` / `F3` return to input |
+| `Ctrl+O` | Toggle all tool sections together, replacing individual choices |
 | `Ctrl+U` | Clear the input box |
 | `PgUp` / `PgDn` / Mouse Wheel | Scroll by one visible transcript page / three lines with the wheel |
 | Left drag / `[Copy]` | Copy visible transcript text on release / copy a code block without its borders |
@@ -25,6 +26,8 @@ You can type, paste, edit, and complete a draft while Cypher works. `Enter` duri
 Drag across the transcript to copy what you see. The view stays still until you release the mouse. To use your terminal's own selection and copy shortcut instead, press `F2` (or run `/mouse` when idle). Use `PgUp` and `PgDn` while mouse capture is off; press `F2` again to restore wheel scrolling.
 
 Scrolling up pins the first visible transcript row as the reply grows. The footer counts new display lines below you. Press `End` or scroll back to the bottom to follow live output again.
+
+Click a tool heading (`▸` / `▾`) or its compact output summary to toggle just that call's results, stdout, stderr, and diff. Dragging still copies text. `F3` works even with native selection enabled and keeps your draft intact. Expanding a section shows the output retained in the transcript; clipped text cannot be recovered by expanding.
 
 ### Slash Commands
 

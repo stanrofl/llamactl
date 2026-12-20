@@ -32,6 +32,8 @@ Scroll up to read earlier output without following incoming text. The footer sho
 
 Draft the next prompt while Cypher works and press `Enter` once it's idle. `Esc` dismisses completions before clearing the prompt; `Ctrl+C` cancels an active turn without discarding your draft.
 
+Click a tool heading to toggle its output, or press `F3` and use `Up` / `Down` and `Enter`. `Esc` returns to the prompt. `Ctrl+O` toggles all tools together.
+
 In approval dialogs, use the arrow keys, mouse wheel, or `PgUp` / `PgDn` to review long commands and diffs before deciding.
 
 ## Documentation

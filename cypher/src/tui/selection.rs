@@ -8,11 +8,17 @@ use ratatui::Frame;
 
 pub(super) const COPY_BUTTON: &str = "[Copy]";
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum TranscriptAction {
+    Copy(String),
+    ToggleTool(usize),
+}
+
 #[derive(Default)]
 pub(super) struct Selection {
     area: Rect,
     paragraph: Paragraph<'static>,
-    buttons: Vec<(Rect, String)>,
+    buttons: Vec<(Rect, TranscriptAction)>,
     drag: Option<(Position, Position)>,
 }
 
@@ -21,13 +27,23 @@ impl Selection {
         self.drag = None;
     }
 
+    pub fn last_visible_tool(&self) -> Option<usize> {
+        self.buttons
+            .iter()
+            .rev()
+            .find_map(|(_, action)| match action {
+                TranscriptAction::ToggleTool(id) => Some(*id),
+                TranscriptAction::Copy(_) => None,
+            })
+    }
+
     pub fn render(
         &mut self,
         frame: &mut Frame<'_>,
         area: Rect,
         lines: Vec<Line<'static>>,
         skip: u16,
-        blocks: Vec<(usize, String)>,
+        actions: Vec<(usize, TranscriptAction)>,
     ) {
         if self.area != area {
             self.cancel();
@@ -38,7 +54,7 @@ impl Selection {
             self.buttons.clear();
             let mut row = 0;
             let mut from = 0;
-            for (line, code) in blocks {
+            for (line, action) in actions {
                 for prior in &lines[from..line] {
                     row += Paragraph::new(prior.clone())
                         .wrap(Wrap { trim: false })
@@ -49,10 +65,12 @@ impl Selection {
                     if y >= usize::from(area.height) {
                         break;
                     }
-                    self.buttons.push((
-                        Rect::new(area.x + 2, area.y + y as u16, COPY_BUTTON.len() as u16, 1),
-                        code,
-                    ));
+                    let (x, width) = match action {
+                        TranscriptAction::Copy(_) => (area.x + 2, COPY_BUTTON.len() as u16),
+                        TranscriptAction::ToggleTool(_) => (area.x, area.width),
+                    };
+                    self.buttons
+                        .push((Rect::new(x, area.y + y as u16, width, 1), action));
                 }
             }
             self.paragraph = Paragraph::new(lines)
@@ -90,7 +108,7 @@ impl Selection {
         })
     }
 
-    pub fn mouse(&mut self, event: MouseEvent) -> Option<String> {
+    pub fn mouse(&mut self, event: MouseEvent) -> Option<TranscriptAction> {
         let mut pos = Position::new(event.column, event.row);
         if event.kind == MouseEventKind::Down(MouseButton::Left) {
             self.drag = self.area.contains(pos).then_some((pos, pos));
@@ -111,7 +129,7 @@ impl Selection {
                         .buttons
                         .iter()
                         .find(|(button, _)| button.contains(pos))
-                        .map(|(_, code)| code.clone());
+                        .map(|(_, action)| action.clone());
                 }
                 let mut buffer = Buffer::empty(self.area);
                 (&self.paragraph).render(self.area, &mut buffer);
@@ -131,7 +149,7 @@ impl Selection {
                     text.push('\n');
                 }
                 text.pop();
-                (!text.trim().is_empty()).then_some(text)
+                (!text.trim().is_empty()).then_some(TranscriptAction::Copy(text))
             }
             _ => None,
         }

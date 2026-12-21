@@ -13,7 +13,7 @@ import (
 	"llamactl/internal/terminal"
 )
 
-const llamaCppRepositoryURL = "https://github.com/ggml-org/llama.cpp.git"
+const llamaCppRepositoryURL = "https://github.com/ggerganov/llama.cpp.git"
 const llamaCppBranch = "master"
 
 type sourceBuildPlan struct {

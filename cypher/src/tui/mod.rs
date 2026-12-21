@@ -508,14 +508,6 @@ async fn submit(
             "/quit" => return SubmitOutcome::Quit,
             "/thinking" => {
                 app.toggle_thinking();
-                app.push(
-                    EntryKind::Status,
-                    if app.thinking_collapsed {
-                        "Thinking blocks collapsed".to_owned()
-                    } else {
-                        "Thinking blocks expanded".to_owned()
-                    },
-                );
                 return SubmitOutcome::None;
             }
             "/mouse" => {
@@ -527,14 +519,11 @@ async fn submit(
                 let target = copy_target(&session.lock().await.history, want_code);
                 match target {
                     Some(text) if !text.is_empty() => copy_text(app, &text),
-                    _ => app.push(
-                        EntryKind::Status,
-                        if want_code {
-                            "No assistant code block to copy".to_owned()
-                        } else {
-                            "No assistant message to copy".to_owned()
-                        },
-                    ),
+                    _ => app.notify(if want_code {
+                        "No assistant code block to copy".into()
+                    } else {
+                        "No assistant message to copy".into()
+                    }),
                 }
                 return SubmitOutcome::None;
             }
@@ -637,10 +626,7 @@ async fn submit(
                         Ok((rel, text)) => {
                             let bytes = text.len();
                             app.pending_attachments.push((rel.clone(), text));
-                            app.push(
-                                EntryKind::Status,
-                                format!("Attached {rel} ({bytes} bytes) for next message"),
-                            );
+                            app.notify(format!("Attached {rel} ({bytes} bytes) for next message"));
                         }
                         Err(err) => app.push(EntryKind::Error, format!("Attach failed: {err:#}")),
                     }
@@ -769,7 +755,7 @@ async fn submit(
                     }
                 };
                 let Some(prev_prompt) = prev_prompt else {
-                    app.push(EntryKind::Status, "Nothing to retry".to_owned());
+                    app.notify("Nothing to retry".into());
                     return SubmitOutcome::None;
                 };
                 let (history, tokens) = {
@@ -790,10 +776,7 @@ async fn submit(
                     locked.rewind_last_user_turn()
                 };
                 let Some(prev_prompt) = prev_prompt else {
-                    app.push(
-                        EntryKind::Status,
-                        "No previous user prompt to edit".to_owned(),
-                    );
+                    app.notify("No previous user prompt to edit".into());
                     return SubmitOutcome::None;
                 };
                 let (history, tokens) = {
@@ -807,10 +790,7 @@ async fn submit(
                     .map(|ctx| ctx.attachments)
                     .unwrap_or_default();
                 app.set_input_text(&prev_prompt.content);
-                app.push(
-                    EntryKind::Status,
-                    "Loaded previous prompt into input".to_owned(),
-                );
+                app.notify("Loaded previous prompt into input".into());
                 {
                     let mut locked = session.lock().await;
                     sync_session_persistence(app, &mut locked);
@@ -823,7 +803,7 @@ async fn submit(
                     locked.rewind_last_user_turn()
                 };
                 if undone.is_none() {
-                    app.push(EntryKind::Status, "Nothing to undo".to_owned());
+                    app.notify("Nothing to undo".into());
                     return SubmitOutcome::None;
                 }
                 let (history, tokens) = {
@@ -832,7 +812,7 @@ async fn submit(
                 };
                 app.reload_from_history(&history);
                 app.current_tokens = tokens;
-                app.push(EntryKind::Status, "Removed last turn".to_owned());
+                app.notify("Removed last turn".into());
                 {
                     let mut locked = session.lock().await;
                     sync_session_persistence(app, &mut locked);
@@ -1688,8 +1668,84 @@ mod tests {
             .unwrap()
             .unwrap();
         assert!(session.lock().await.history.is_empty());
-        assert_eq!(app.entries.len(), 1);
-        assert_eq!(app.entries[0].text, "Conversation cleared");
+        assert!(app.entries.is_empty());
+        assert!(app
+            .notice
+            .as_ref()
+            .is_some_and(|(msg, _)| msg == "Conversation cleared"));
+    }
+
+    #[tokio::test]
+    async fn ephemeral_commands_use_transient_notices_while_config_changes_stay_in_transcript() {
+        let temp = crate::test_support::TempWorkspace::new();
+        fs::write(temp.0.join("notes.txt"), "hello").unwrap();
+        let (agent, session) = idle_agent();
+        let mut app = App::new("local".into(), "bash".into());
+        let mut state = test_state();
+        state.workspace.root = temp.0.clone();
+        let (events, _receiver) = mpsc::channel(8);
+
+        for (cmd, expected) in [
+            ("/thinking", "Thinking blocks expanded"),
+            ("/copy", "No assistant message to copy"),
+            ("/attach notes.txt", "Attached notes.txt (5 bytes)"),
+            ("/retry", "Nothing to retry"),
+            ("/edit", "No previous user prompt to edit"),
+            ("/undo", "Nothing to undo"),
+            ("/clear", "Conversation cleared"),
+        ] {
+            app.set_input_text(cmd);
+            super::submit(&mut app, &agent, &session, &events, &mut state).await;
+            assert!(
+                app.entries.is_empty(),
+                "{cmd} should not add transcript entries"
+            );
+            assert!(
+                app.notice
+                    .as_ref()
+                    .is_some_and(|(msg, _)| msg.contains(expected)),
+                "{cmd}: got {:?}",
+                app.notice
+            );
+        }
+
+        // /edit and /undo with a turn present also notify instead of pushing status entries.
+        session
+            .lock()
+            .await
+            .push_message(Message::User("hi".into()));
+        app.set_input_text("/edit");
+        super::submit(&mut app, &agent, &session, &events, &mut state).await;
+        assert!(app.entries.is_empty());
+        assert!(app
+            .notice
+            .as_ref()
+            .is_some_and(|(msg, _)| msg == "Loaded previous prompt into input"));
+
+        session
+            .lock()
+            .await
+            .push_message(Message::User("again".into()));
+        app.set_input_text("/undo");
+        super::submit(&mut app, &agent, &session, &events, &mut state).await;
+        assert!(app.entries.is_empty());
+        assert!(app
+            .notice
+            .as_ref()
+            .is_some_and(|(msg, _)| msg == "Removed last turn"));
+
+        // Persistent context/settings changes stay in the transcript.
+        for (cmd, expected) in [
+            ("/model other", "Model switched to other"),
+            ("/sandbox read-only", "Sandbox mode set to read-only"),
+        ] {
+            app.set_input_text(cmd);
+            super::submit(&mut app, &agent, &session, &events, &mut state).await;
+            assert!(app
+                .entries
+                .iter()
+                .any(|e| e.kind == EntryKind::Status && e.text.contains(expected)));
+        }
     }
 
     struct GuardedTool(AtomicUsize);

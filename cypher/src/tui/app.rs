@@ -395,6 +395,11 @@ impl App {
                 entry.height = None;
             }
         }
+        self.notify(if self.thinking_collapsed {
+            "Thinking blocks collapsed".into()
+        } else {
+            "Thinking blocks expanded".into()
+        });
     }
 
     pub fn toggle_tools_collapsed(&mut self) {
@@ -405,6 +410,11 @@ impl App {
             }
         }
         self.reveal_tool = self.focused_tool;
+        self.notify(if self.tools_collapsed {
+            "Tool output collapsed".into()
+        } else {
+            "Tool output expanded".into()
+        });
     }
 
     pub(super) fn toggle_tool(&mut self, id: usize) {
@@ -948,7 +958,7 @@ impl App {
         self.entries.clear();
         self.bytes = 0;
         self.follow();
-        self.push(EntryKind::Status, "Conversation cleared".to_owned());
+        self.notify("Conversation cleared".into());
     }
 
     pub fn apply(&mut self, event: AgentEvent) {

@@ -9,17 +9,19 @@ A CLI tool for installing, updating, and running [llama.cpp](https://github.com/
 
 See [Build & Install](./docs/build.md#prerequisites) for full platform and Splash requirements.
 
-1. **Build `llamactl` and `cypher`:**
+1. **Build and install `llamactl` and `cypher`:**
 
    ```sh
-   # macOS and Linux (pass --release to install both into $HOME/bin)
-   ./build.sh
+   # macOS and Linux (installs both into $HOME/bin; omit --release to build in the repo root)
+   ./build.sh --release
    ```
 
    ```powershell
-   # Windows PowerShell (pass -Release to install both into %LOCALAPPDATA%\Programs\llamactl)
-   .\build.ps1
+   # Windows PowerShell (installs both into %LOCALAPPDATA%\Programs\llamactl; omit -Release to build in the repo root)
+   .\build.ps1 -Release
    ```
+
+   Both scripts print a hint if the release install directory is not yet on your `PATH`. If you omit `--release` / `-Release`, invoke `./llamactl` or `.\llamactl.exe` directly from the repository root.
 
 2. **Install the inference engines:**
 

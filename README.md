@@ -14,7 +14,7 @@ Requires Go 1.21+, Rust (stable, `edition = "2021"`), Git, CMake, a C/C++ toolch
    ```
 
    ```powershell
-   # Windows PowerShell (pass -Release to install both into $HOME/bin)
+   # Windows PowerShell (pass -Release to install both into %LOCALAPPDATA%\Programs\llamactl)
    .\build.ps1
    ```
 

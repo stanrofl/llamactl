@@ -11,13 +11,13 @@
 
 ## Build `llamactl` & `cypher`
 
-Both scripts compile `llamactl` and a release `cypher` binary together. Pass `--release` / `-Release` to install both into `$HOME/bin` for production use.
+Both scripts compile `llamactl` and a release `cypher` binary together. Pass `--release` (Unix) or `-Release` (Windows) to install both into the per-user release directory (`$HOME/bin` on macOS/Linux, `%LOCALAPPDATA%\Programs\llamactl` on Windows). If that directory is not yet on your `PATH`, the script prints the command to add it.
 
 **macOS and Linux:**
 
 ```sh
 ./build.sh
-# Or build and install for production to $HOME/bin:
+# Or build and install to $HOME/bin:
 ./build.sh --release
 ```
 
@@ -25,7 +25,7 @@ Both scripts compile `llamactl` and a release `cypher` binary together. Pass `--
 
 ```powershell
 .\build.ps1
-# Or build and install for production to $HOME/bin:
+# Or build and install to %LOCALAPPDATA%\Programs\llamactl:
 .\build.ps1 -Release
 ```
 

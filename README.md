@@ -1,6 +1,6 @@
 # llamactl
 
-A CLI tool for installing, updating, and running [llama.cpp](https://github.com/ggerganov/llama.cpp) (`llama-server`) and [Splash](https://github.com/incoai/splash) (`splash`) with preset model profiles or custom Hugging Face models, and launching [`cypher`](./cypher/README.md) against managed servers.
+A CLI tool for installing, updating, and running [llama.cpp](https://github.com/ggerganov/llama.cpp) (`llama-server`) and [Splash](https://github.com/incoai/splash) (`splash`, Apple Silicon only) with preset model profiles or custom Hugging Face models, and launching [`cypher`](./cypher/README.md) against managed servers.
 
 ## Quickstart
 
@@ -24,9 +24,10 @@ See [Build & Install](./docs/build.md#prerequisites) for full platform and Splas
 
    Both scripts print a hint if the release install directory is not yet on your `PATH`. If you omit `--release` / `-Release`, invoke `./llamactl` or `.\llamactl.exe` directly from the repository root.
 
-2. **Install the inference engines:**
+2. **Install the inference engine(s):**
 
    ```sh
+   # Installs llama.cpp (and Splash on Apple Silicon)
    llamactl install
    ```
 

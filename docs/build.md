@@ -8,6 +8,11 @@
 - **Rust toolchain** (stable Rust, `edition = "2021"`, via [rustup](https://rustup.rs/), to build `cypher`)
 - **Windows linker:** Visual Studio C++ build tools (required by Cargo when building `cypher` on Windows)
 
+### Running `cypher` (agent mode)
+
+- **macOS / Linux:** `bash`
+- **Windows:** PowerShell 7 (`pwsh`) on `PATH` (Windows PowerShell 5.1 works for `build.ps1`, but not for `cypher`'s shell tool)
+
 ### Installing `llama.cpp` (`llamactl install`)
 
 - **Git**, **CMake**, and a **C/C++ toolchain** (Xcode Command Line Tools on macOS, Visual Studio C++ build tools on Windows, GCC/Clang on Linux)

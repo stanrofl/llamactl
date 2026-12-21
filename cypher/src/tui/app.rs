@@ -4,8 +4,8 @@ use std::time::Instant;
 
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use ratatui::text::Line;
-use tui_textarea::TextArea;
 
+use super::input::Input;
 use super::search::Search;
 use super::selection::Selection;
 use crate::agent::events::{describe_call, AgentEvent};
@@ -142,12 +142,6 @@ impl Entry {
     }
 }
 
-pub(super) fn new_textarea() -> TextArea<'static> {
-    let mut textarea = TextArea::default();
-    textarea.set_cursor_line_style(ratatui::style::Style::default());
-    textarea
-}
-
 #[derive(Clone, Copy)]
 pub(super) struct ScrollAnchor {
     pub entry: usize,
@@ -190,7 +184,7 @@ pub struct App {
     pub(super) search: Option<Search>,
     pub(super) notice: Option<(String, Instant)>,
     pub entries: VecDeque<Entry>,
-    pub textarea: TextArea<'static>,
+    pub(super) input: Input,
     pub(super) pending_attachments: Vec<(String, String)>,
     pub active: bool,
     pub approval: Option<ApprovalPrompt>,
@@ -241,7 +235,7 @@ impl App {
             search: None,
             notice: None,
             entries: VecDeque::new(),
-            textarea: new_textarea(),
+            input: Input::new(),
             pending_attachments: Vec::new(),
             active: false,
             approval: None,
@@ -342,9 +336,8 @@ impl App {
         self.push(kind, content.to_owned());
     }
 
-    pub fn set_textarea_text(&mut self, text: &str) {
-        self.textarea = new_textarea();
-        self.textarea.insert_str(text);
+    pub fn set_input_text(&mut self, text: &str) {
+        self.input.set_text(text);
         self.reset_completions();
     }
 
@@ -378,7 +371,7 @@ impl App {
                 .collect();
         }
         if self.mode == AgentMode::Agent {
-            if let Some(token) = at_token_at_cursor(&self.textarea) {
+            if let Some(token) = at_token_at_cursor(&self.input) {
                 let query = token[1..].to_ascii_lowercase();
                 return self
                     .workspace_files
@@ -513,7 +506,7 @@ impl App {
     }
 
     pub fn input_text(&self) -> String {
-        self.textarea.lines().join("\n")
+        self.input.text().to_owned()
     }
 
     pub fn scroll_up(&mut self, lines: usize) {
@@ -607,7 +600,7 @@ impl App {
                 Action::Cancel
             } else if self.search.take().is_some() {
                 Action::None
-            } else if !self.textarea.is_empty() {
+            } else if !self.input.is_empty() {
                 self.clear_input();
                 Action::None
             } else {
@@ -690,7 +683,7 @@ impl App {
                 self.completions_dismissed = true;
                 Action::None
             }
-            KeyCode::Esc if !self.textarea.is_empty() => {
+            KeyCode::Esc if !self.input.is_empty() => {
                 self.clear_input();
                 Action::None
             }
@@ -730,15 +723,16 @@ impl App {
                 self.completion_index = (current + 1) % completion_count;
                 Action::None
             }
-            KeyCode::Up if self.textarea.cursor().0 == 0 => {
-                self.history_prev();
+            KeyCode::Up => {
+                if !self.input.move_up() {
+                    self.history_prev();
+                }
                 Action::None
             }
-            KeyCode::Down
-                if self.history_cursor.is_some()
-                    && self.textarea.cursor().0 + 1 >= self.textarea.lines().len() =>
-            {
-                self.history_next();
+            KeyCode::Down => {
+                if !self.input.move_down() && self.history_cursor.is_some() {
+                    self.history_next();
+                }
                 Action::None
             }
             KeyCode::Enter
@@ -780,7 +774,7 @@ impl App {
                     && key.modifiers.contains(KeyModifiers::ALT) =>
             {
                 if self.input_text().len() + character.len_utf8() <= MAX_INPUT_BYTES {
-                    self.textarea.insert_char(character);
+                    self.input.insert_char(character);
                     self.reset_completions();
                 }
                 Action::None
@@ -794,13 +788,13 @@ impl App {
                     && !key.modifiers.contains(KeyModifiers::ALT) =>
             {
                 if self.input_text().len() + character.len_utf8() <= MAX_INPUT_BYTES {
-                    self.textarea.insert_char(character);
+                    self.input.insert_char(character);
                     self.reset_completions();
                 }
                 Action::None
             }
             _ => {
-                self.textarea.input(key);
+                self.input.handle_key(key);
                 self.reset_completions();
                 Action::None
             }
@@ -815,23 +809,15 @@ impl App {
 
     fn insert_newline(&mut self) {
         if self.input_text().len() < MAX_INPUT_BYTES {
-            self.textarea.insert_newline();
+            self.input.insert_newline();
             self.reset_completions();
         }
     }
 
     fn take_trailing_backslash_before_cursor(&mut self) -> bool {
-        let (row, col) = self.textarea.cursor();
-        let Some(line) = self.textarea.lines().get(row) else {
-            return false;
-        };
-        let byte_idx = line
-            .char_indices()
-            .nth(col)
-            .map_or(line.len(), |(idx, _)| idx);
-        let before = &line[..byte_idx];
+        let before = self.input.line_before_cursor();
         if before.ends_with('\\') && !before.ends_with("\\\\") {
-            self.textarea.delete_char();
+            self.input.backspace();
             true
         } else {
             false
@@ -862,27 +848,17 @@ impl App {
             } else {
                 ""
             };
-            self.set_textarea_text(&format!("{}{suffix}", item.insertion));
+            self.set_input_text(&format!("{}{suffix}", item.insertion));
             self.completions_dismissed = true;
             return;
         }
         // Replace the `@...` token immediately before the cursor.
-        let (row, col) = self.textarea.cursor();
-        let mut lines: Vec<String> = self.textarea.lines().to_vec();
-        if let Some(line) = lines.get_mut(row) {
-            let char_idx: usize = line
-                .char_indices()
-                .nth(col)
-                .map_or(line.len(), |(idx, _)| idx);
-            let prefix_len = item.replace_prefix.len();
-            if char_idx >= prefix_len {
-                let start = char_idx - prefix_len;
-                if line.is_char_boundary(start) && line[start..char_idx] == item.replace_prefix {
-                    line.replace_range(start..char_idx, &format!("{} ", item.insertion));
-                    let new_text = lines.join("\n");
-                    self.set_textarea_text(&new_text);
-                }
-            }
+        let before = self.input.line_before_cursor();
+        if before.ends_with(&item.replace_prefix) {
+            let replacement = format!("{} ", item.insertion);
+            self.input
+                .replace_before_cursor(item.replace_prefix.len(), &replacement);
+            self.reset_completions();
         }
     }
 
@@ -900,7 +876,7 @@ impl App {
         };
         self.history_cursor = Some(next_idx);
         let value = self.input_history[next_idx].clone();
-        self.set_textarea_text(&value);
+        self.set_input_text(&value);
     }
 
     fn history_next(&mut self) {
@@ -910,12 +886,12 @@ impl App {
         if idx + 1 >= self.input_history.len() {
             self.history_cursor = None;
             let draft = std::mem::take(&mut self.history_draft);
-            self.set_textarea_text(&draft);
+            self.set_input_text(&draft);
         } else {
             let next_idx = idx + 1;
             self.history_cursor = Some(next_idx);
             let value = self.input_history[next_idx].clone();
-            self.set_textarea_text(&value);
+            self.set_input_text(&value);
         }
     }
 
@@ -937,7 +913,7 @@ impl App {
         self.history_cursor = None;
         self.history_draft.clear();
         self.reset_completions();
-        self.textarea = new_textarea();
+        self.input.clear();
     }
 
     pub fn paste(&mut self, text: &str) {
@@ -962,7 +938,7 @@ impl App {
             }
             accepted.push(character);
         }
-        self.textarea.insert_str(&accepted);
+        self.input.insert_str(&accepted);
     }
 
     pub fn clear(&mut self) {
@@ -1273,14 +1249,8 @@ fn entry_limit(kind: EntryKind) -> usize {
     }
 }
 
-fn at_token_at_cursor(textarea: &TextArea<'static>) -> Option<String> {
-    let (row, col) = textarea.cursor();
-    let line = textarea.lines().get(row)?;
-    let byte_idx = line
-        .char_indices()
-        .nth(col)
-        .map_or(line.len(), |(idx, _)| idx);
-    let before = &line[..byte_idx];
+fn at_token_at_cursor(input: &Input) -> Option<String> {
+    let before = input.line_before_cursor();
     let token_start = before
         .char_indices()
         .rev()
@@ -1779,14 +1749,12 @@ mod tests {
         assert_eq!(app.input_text(), "\n\n\n\n\n");
 
         // Typing `hello\` + plain Enter strips the single backslash and inserts a newline.
-        app.set_textarea_text("hello\\");
-        app.textarea.move_cursor(tui_textarea::CursorMove::End);
+        app.set_input_text("hello\\");
         assert_eq!(app.key(key(KeyCode::Enter)), Action::None);
         assert_eq!(app.input_text(), "hello\n");
 
         // Double backslash `hello\\` + plain Enter submits normally.
-        app.set_textarea_text("hello\\\\");
-        app.textarea.move_cursor(tui_textarea::CursorMove::End);
+        app.set_input_text("hello\\\\");
         assert_eq!(app.key(key(KeyCode::Enter)), Action::Submit);
     }
 
@@ -1795,20 +1763,17 @@ mod tests {
         let mut app = App::new("local".into(), "bash".into());
         app.workspace_files = vec!["src/lib.rs".into(), "Cargo.toml".into()];
 
-        app.set_textarea_text("hello\u{00A0}");
-        app.textarea.move_cursor(tui_textarea::CursorMove::End);
+        app.set_input_text("hello\u{00A0}");
         assert!(app.completions().is_empty());
 
-        app.set_textarea_text("hello\u{00A0}@src");
-        app.textarea.move_cursor(tui_textarea::CursorMove::End);
+        app.set_input_text("hello\u{00A0}@src");
         let items = app.completions();
         assert_eq!(items.len(), 1);
         assert_eq!(items[0].insertion, "@src/lib.rs");
         app.key(key(KeyCode::Tab));
         assert_eq!(app.input_text(), "hello\u{00A0}@src/lib.rs ");
 
-        app.set_textarea_text("检查\u{3000}@Cargo");
-        app.textarea.move_cursor(tui_textarea::CursorMove::End);
+        app.set_input_text("检查\u{3000}@Cargo");
         let items = app.completions();
         assert_eq!(items.len(), 1);
         assert_eq!(items[0].insertion, "@Cargo.toml");

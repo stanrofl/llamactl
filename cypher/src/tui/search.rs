@@ -6,9 +6,9 @@ use ratatui::style::{Color, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Paragraph, Wrap};
 use ratatui::Frame;
-use tui_textarea::TextArea;
 
-use super::app::{display_inline_text, new_textarea};
+use super::app::display_inline_text;
+use super::input::Input;
 
 pub(super) struct Hit {
     pub entry: usize,
@@ -63,7 +63,7 @@ impl Hit {
 }
 
 pub(super) struct Search {
-    field: TextArea<'static>,
+    field: Input,
     query: String,
     hits: Vec<Hit>,
     selected: Option<usize>,
@@ -75,7 +75,7 @@ pub(super) struct Search {
 impl Search {
     pub fn new() -> Self {
         Self {
-            field: new_textarea(),
+            field: Input::new(),
             query: String::new(),
             hits: Vec::new(),
             selected: None,
@@ -92,7 +92,7 @@ impl Search {
             KeyCode::Enter if key.modifiers.contains(KeyModifiers::SHIFT) => self.movement -= 1,
             KeyCode::Enter => self.movement += 1,
             KeyCode::Char('u' | 'U') if key.modifiers.contains(KeyModifiers::CONTROL) => {
-                self.field = new_textarea();
+                self.field.clear();
             }
             KeyCode::Char(c)
                 if !c.is_control()
@@ -107,18 +107,18 @@ impl Search {
             | KeyCode::End
             | KeyCode::Backspace
             | KeyCode::Delete => {
-                self.field.input(key);
+                self.field.handle_key(key);
             }
             _ => {}
         }
     }
 
     pub fn paste(&mut self, text: &str) {
-        self.field.insert_str(display_inline_text(text));
+        self.field.insert_str(&display_inline_text(text));
     }
 
     pub fn start_scan(&mut self, changed_from: usize) -> Option<usize> {
-        let query = self.field.lines()[0].to_ascii_lowercase();
+        let query = self.field.text().to_ascii_lowercase();
         if query != self.query {
             self.query = query;
             self.invalidated = true;
@@ -171,7 +171,7 @@ impl Search {
         self.selected.map(|idx| &self.hits[idx])
     }
 
-    pub fn draw(&self, frame: &mut Frame<'_>, area: Rect) {
+    pub fn draw(&mut self, frame: &mut Frame<'_>, area: Rect) {
         let label = " Find: ";
         let mut status = match self.selected {
             Some(idx) => format!(" {}/{} ", idx + 1, self.hits.len()),
@@ -188,9 +188,11 @@ impl Search {
             .saturating_sub(label.len() as u16 + status.width() as u16);
         frame.render_widget(Line::raw(label), area);
         frame.render_widget(status, area);
-        frame.render_widget(
-            &self.field,
+        let cursor_style = Style::default().add_modifier(ratatui::style::Modifier::REVERSED);
+        self.field.render_single_line(
+            frame,
             Rect::new(area.x + label.len() as u16, area.y, width, 1),
+            cursor_style,
         );
     }
 }

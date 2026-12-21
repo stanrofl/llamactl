@@ -97,8 +97,13 @@ pub fn draw(frame: &mut Frame<'_>, app: &mut App) {
     }
 
     let max_input_rows = usize::from((area.height / 3).clamp(5, 14).min(area.height - 6));
-    let input_rows =
-        u16::try_from(app.textarea.lines().len().clamp(1, max_input_rows)).unwrap_or(5);
+    let input_width = area.width.saturating_sub(2).max(1);
+    let input_rows = u16::try_from(
+        app.input
+            .visual_line_count(input_width)
+            .clamp(1, max_input_rows),
+    )
+    .unwrap_or(5);
     let areas = Layout::vertical([
         Constraint::Length(2),
         Constraint::Min(1),
@@ -342,13 +347,13 @@ pub fn draw(frame: &mut Frame<'_>, app: &mut App) {
         width: areas[2].width.saturating_sub(2),
         height: input_rows,
     };
-    if app.approval.is_some() || app.focused_tool.is_some() || app.search.is_some() {
-        app.textarea.set_cursor_style(Style::default().fg(MUTED));
-    } else {
-        app.textarea
-            .set_cursor_style(Style::default().add_modifier(Modifier::REVERSED));
-    }
-    frame.render_widget(&app.textarea, input_area);
+    let cursor_style =
+        if app.approval.is_some() || app.focused_tool.is_some() || app.search.is_some() {
+            Style::default().fg(MUTED)
+        } else {
+            Style::default().add_modifier(Modifier::REVERSED)
+        };
+    app.input.render(frame, input_area, cursor_style);
 
     let (footer, color) = if app.approval.is_some() {
         (
@@ -369,7 +374,7 @@ pub fn draw(frame: &mut Frame<'_>, app: &mut App) {
                 app.scroll,
                 if app.active {
                     "Cancel"
-                } else if app.textarea.is_empty() {
+                } else if app.input.is_empty() {
                     "Quit"
                 } else {
                     "Clear"
@@ -397,8 +402,15 @@ pub fn draw(frame: &mut Frame<'_>, app: &mut App) {
             ),
         }
     };
-    if let Some(search) = app.search.as_ref().filter(|_| app.approval.is_none()) {
-        search.draw(frame, areas[3]);
+    if app.approval.is_none() {
+        if let Some(search) = app.search.as_mut() {
+            search.draw(frame, areas[3]);
+        } else {
+            frame.render_widget(
+                Paragraph::new(footer).style(Style::default().fg(color)),
+                areas[3],
+            );
+        }
     } else {
         frame.render_widget(
             Paragraph::new(footer).style(Style::default().fg(color)),
@@ -2510,5 +2522,43 @@ mod tests {
             rendered.contains("! Session persistence failed"),
             "{rendered}"
         );
+    }
+
+    #[test]
+    fn prompt_input_soft_wraps_scrolls_and_navigates_before_history() {
+        let mut app = App::new("local".into(), "bash".into());
+        app.paste("previous");
+        assert_eq!(
+            app.key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)),
+            super::super::app::Action::Submit
+        );
+        let _ = app.take_input();
+
+        // Width 20 -> input_width 18, height 15 -> max_input_rows 5.
+        let mut terminal = Terminal::new(TestBackend::new(20, 15)).unwrap();
+        let long_prompt = "alpha beta gamma delta epsilon zeta eta theta iota kappa lambda mu";
+        app.paste(long_prompt);
+        terminal.draw(|frame| draw(frame, &mut app)).unwrap();
+        let rendered = screen(&terminal);
+        assert!(rendered.contains("alpha beta"), "{rendered}");
+        assert!(
+            rendered.contains("lambda") && rendered.contains("mu"),
+            "{rendered}"
+        );
+
+        // Overlong prompt exceeds max_input_rows (5) and scrolls vertically keeping tail visible.
+        app.paste(" one two three four five six seven eight nine ten eleven twelve");
+        terminal.draw(|frame| draw(frame, &mut app)).unwrap();
+        let scrolled = screen(&terminal);
+        assert!(scrolled.contains("twelve"), "{scrolled}");
+        assert!(!scrolled.contains("alpha beta"), "{scrolled}");
+
+        // Up moves within wrapped visual rows before pulling input history.
+        app.set_input_text("first second third fourth");
+        terminal.draw(|frame| draw(frame, &mut app)).unwrap();
+        app.key(KeyEvent::new(KeyCode::Up, KeyModifiers::NONE));
+        assert_eq!(app.input_text(), "first second third fourth");
+        app.key(KeyEvent::new(KeyCode::Up, KeyModifiers::NONE));
+        assert_eq!(app.input_text(), "previous");
     }
 }

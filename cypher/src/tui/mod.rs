@@ -1,4 +1,5 @@
 pub mod app;
+mod input;
 mod prompt;
 mod search;
 mod selection;
@@ -805,7 +806,7 @@ async fn submit(
                     .context
                     .map(|ctx| ctx.attachments)
                     .unwrap_or_default();
-                app.set_textarea_text(&prev_prompt.content);
+                app.set_input_text(&prev_prompt.content);
                 app.push(
                     EntryKind::Status,
                     "Loaded previous prompt into input".to_owned(),
@@ -1826,7 +1827,7 @@ mod tests {
             ("/edit", "1 attached: old.txt"),
             ("/clear", ""),
         ] {
-            app.set_textarea_text(cmd);
+            app.set_input_text(cmd);
             super::submit(&mut app, &agent, &session, &events, &mut state).await;
             terminal.draw(|frame| ui::draw(frame, &mut app)).unwrap();
             let row: String = (0..50)

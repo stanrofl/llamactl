@@ -1,5 +1,5 @@
 use std::collections::VecDeque;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
@@ -10,6 +10,7 @@ use super::search::Search;
 use super::selection::Selection;
 use crate::agent::events::{describe_call, AgentEvent};
 use crate::agent::runtime::{ApprovalDecision, ApprovalPrompt};
+use crate::agent::session::SessionSummary;
 use crate::config::{AgentMode, SandboxMode};
 use crate::llm::Message;
 use crate::tools::OutputStream;
@@ -171,6 +172,8 @@ pub struct App {
     pub model: String,
     pub shell: String,
     pub sandbox_mode: SandboxMode,
+    pub workspace_root: Option<PathBuf>,
+    pub recent_sessions: Vec<SessionSummary>,
     pub persistence_failed: bool,
     pub context_window: usize,
     pub current_tokens: usize,
@@ -222,6 +225,8 @@ impl App {
             model,
             shell,
             sandbox_mode: SandboxMode::WorkspaceWrite,
+            workspace_root: None,
+            recent_sessions: Vec::new(),
             persistence_failed: false,
             context_window: 0,
             current_tokens: 0,

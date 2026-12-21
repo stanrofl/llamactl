@@ -280,6 +280,8 @@ where
         .with_mode(mode)
         .with_sandbox_mode(sandbox_mode)
         .with_context_window(agent.context_window().unwrap_or(0));
+    app.workspace_root = Some(state.workspace.root.clone());
+    refresh_recent_sessions(&mut app, state);
     app.current_tokens = current_tokens;
     app.persistence_failed = persistence_failed;
     if !history_snapshot.is_empty() {
@@ -503,6 +505,7 @@ async fn submit(
                 app.current_tokens = locked.current_tokens();
                 app.clear();
                 sync_session_persistence(app, &mut locked);
+                refresh_recent_sessions(app, state);
                 return SubmitOutcome::None;
             }
             "/quit" => return SubmitOutcome::Quit,
@@ -817,6 +820,9 @@ async fn submit(
                     let mut locked = session.lock().await;
                     sync_session_persistence(app, &mut locked);
                 }
+                if app.entries.is_empty() {
+                    refresh_recent_sessions(app, state);
+                }
                 return SubmitOutcome::None;
             }
             "/compact" => {
@@ -967,6 +973,27 @@ fn start_turn(
         }
     });
     SubmitOutcome::Turn((token, handle))
+}
+
+fn refresh_recent_sessions(app: &mut App, state: &TuiState) {
+    const LIMIT: usize = 5;
+    let Some(dir) = state.sessions_dir.as_ref() else {
+        app.recent_sessions.clear();
+        return;
+    };
+    let all = list_sessions(dir).unwrap_or_default();
+    let ws = state.workspace.root.display().to_string();
+    let matching: Vec<_> = all
+        .iter()
+        .filter(|s| s.workspace.as_deref() == Some(ws.as_str()))
+        .take(LIMIT)
+        .cloned()
+        .collect();
+    app.recent_sessions = if matching.is_empty() {
+        all.into_iter().take(LIMIT).collect()
+    } else {
+        matching
+    };
 }
 
 fn sync_session_persistence(app: &mut App, session: &mut Session) {
@@ -2282,5 +2309,77 @@ mod tests {
             .unwrap()
             .unwrap();
         assert!(!app3.persistence_failed);
+    }
+
+    #[tokio::test]
+    async fn empty_state_prefers_current_workspace_sessions_and_refreshes_on_clear() {
+        let temp = crate::test_support::TempWorkspace::new();
+        let other = crate::test_support::TempWorkspace::new();
+        let sessions_dir = temp.0.join("sessions");
+
+        let mut other_session = Session::new("sys", ToolRegistry::default()).with_persistence(
+            sessions_dir.clone(),
+            Some(other.0.clone()),
+            Some("local".into()),
+        );
+        other_session.push_message(Message::User("other workspace task".into()));
+
+        let mut ws_session = Session::new("sys", ToolRegistry::default()).with_persistence(
+            sessions_dir.clone(),
+            Some(temp.0.clone()),
+            Some("local".into()),
+        );
+        ws_session.push_message(Message::User("current workspace task".into()));
+
+        let (agent, session) = idle_agent();
+        let mut state = test_state();
+        state.workspace.root = temp.0.clone();
+        state.sessions_dir = Some(sessions_dir.clone());
+        let (sender, driver) =
+            spawn_driver_with_state(agent, session.clone(), no_approvals(), state);
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        send_key(&sender, KeyCode::Esc);
+
+        let app = tokio::time::timeout(Duration::from_secs(3), driver)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_eq!(app.workspace_root.as_deref(), Some(temp.0.as_path()));
+        assert_eq!(app.recent_sessions.len(), 1);
+        assert_eq!(app.recent_sessions[0].preview, "current workspace task");
+
+        // Running /clear refreshes recent_sessions so newly persisted turns appear immediately.
+        let mut live_session = Session::new("sys", ToolRegistry::default()).with_persistence(
+            sessions_dir.clone(),
+            Some(temp.0.clone()),
+            Some("local".into()),
+        );
+        live_session.push_message(Message::User("just finished task".into()));
+        let (agent2, _) = idle_agent();
+        let mut state2 = test_state();
+        state2.workspace.root = temp.0.clone();
+        state2.sessions_dir = Some(sessions_dir);
+        let (sender2, driver2) = spawn_driver_with_state(
+            agent2,
+            Arc::new(Mutex::new(live_session)),
+            no_approvals(),
+            state2,
+        );
+        submit(&sender2, "/clear");
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        send_key(&sender2, KeyCode::Esc);
+
+        let app2 = tokio::time::timeout(Duration::from_secs(3), driver2)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert!(app2.entries.is_empty());
+        assert_eq!(app2.recent_sessions.len(), 2);
+        assert!(app2
+            .recent_sessions
+            .iter()
+            .any(|s| s.preview == "just finished task"));
     }
 }

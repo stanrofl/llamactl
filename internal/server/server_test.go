@@ -4,14 +4,15 @@ import (
 	"io"
 	"os"
 	"reflect"
-	"runtime"
 	"strconv"
 	"strings"
 	"testing"
+
+	"llamactl/internal/llamacpp"
 )
 
 func TestBuildArgsBindsToAllInterfaces(t *testing.T) {
-	args := buildArgsForConfig(ModelConfig{Model: "model", TopP: floatPtr(1.0)}, 4096, 0.7, 8888, "", false, false)
+	args := buildArgsForConfig(ModelConfig{Model: "model", TopP: floatPtr(1.0)}, 4096, 0.7, 8888, "", false, false, "")
 	if !hasArgPair(args, "--host", "0.0.0.0") {
 		t.Fatalf("expected --host 0.0.0.0 in args: %v", args)
 	}
@@ -30,39 +31,66 @@ func TestBuildArgsCanDisableReasoning(t *testing.T) {
 	t.Fatalf("expected reasoning-off arguments: %v", args)
 }
 
-func TestDeviceForOS(t *testing.T) {
+func TestDeviceForBackend(t *testing.T) {
 	tests := map[string]string{
-		"darwin":  "MTL0",
-		"linux":   "CUDA0",
-		"windows": "CUDA0",
+		llamacpp.BackendMetal:  "MTL0",
+		llamacpp.BackendCUDA:   "CUDA0",
+		llamacpp.BackendVulkan: "Vulkan0",
+		llamacpp.BackendCPU:    "",
+		"":                     "",
 	}
-	for goos, want := range tests {
-		if got := deviceForOS(goos); got != want {
-			t.Errorf("deviceForOS(%q) = %q, want %q", goos, got, want)
+	for backend, want := range tests {
+		if got := deviceForBackend(backend); got != want {
+			t.Errorf("deviceForBackend(%q) = %q, want %q", backend, got, want)
 		}
 	}
 }
 
-func TestBuildArgsUsesHostDevice(t *testing.T) {
+func TestBuildArgsUsesBackendDeviceAndGPULayers(t *testing.T) {
 	commonArgs := buildArgsWithReasoning("", false)
 	if hasArg(commonArgs, "--device") {
-		t.Fatalf("did not expect host device in common flags: %v", commonArgs)
+		t.Fatalf("did not expect device in common flags: %v", commonArgs)
 	}
 
-	args := buildArgsForModel("model", "", false)
-	if !hasArgPair(args, "--device", deviceForOS(runtime.GOOS)) {
-		t.Fatalf("expected device %q in args: %v", deviceForOS(runtime.GOOS), args)
+	for backend, wantDevice := range map[string]string{
+		llamacpp.BackendMetal:  "MTL0",
+		llamacpp.BackendCUDA:   "CUDA0",
+		llamacpp.BackendVulkan: "Vulkan0",
+	} {
+		args := buildArgsForModel("model", "", false, backend)
+		if !hasArgPair(args, "--device", wantDevice) {
+			t.Fatalf("expected device %q for backend %q in args: %v", wantDevice, backend, args)
+		}
+		if !hasArgPair(args, "--gpu-layers", "all") {
+			t.Fatalf("expected --gpu-layers all for backend %q in args: %v", backend, args)
+		}
+	}
+
+	cpuArgs := buildArgsForModel("model", "", false, llamacpp.BackendCPU)
+	if hasArg(cpuArgs, "--device") {
+		t.Fatalf("did not expect --device for cpu backend: %v", cpuArgs)
+	}
+	if hasArg(cpuArgs, "--gpu-layers") {
+		t.Fatalf("did not expect --gpu-layers for cpu backend: %v", cpuArgs)
+	}
+
+	unknownArgs := buildArgsForModel("model", "", false, "")
+	if hasArg(unknownArgs, "--device") {
+		t.Fatalf("did not expect --device for unknown backend: %v", unknownArgs)
+	}
+	if !hasArgPair(unknownArgs, "--gpu-layers", "all") {
+		t.Fatalf("expected --gpu-layers all for unknown backend: %v", unknownArgs)
 	}
 }
 
 func TestBuildArgsUsesRuntimeReasoningOverride(t *testing.T) {
 	config := ModelConfig{Model: "model", TopP: floatPtr(1.0)}
-	args := buildArgsForConfig(config, 4096, 0.7, 9000, "", false, false)
+	args := buildArgsForConfig(config, 4096, 0.7, 9000, "", false, false, "")
 	if hasArg(args, "--reasoning") {
 		t.Fatalf("did not expect reasoning argument by default: %v", args)
 	}
 
-	args = buildArgsForConfig(config, 4096, 0.7, 9000, "", true, false)
+	args = buildArgsForConfig(config, 4096, 0.7, 9000, "", true, false, "")
 	if !hasArgPair(args, "--reasoning", "off") {
 		t.Fatalf("expected reasoning-off argument when disabled at runtime: %v", args)
 	}
@@ -70,7 +98,7 @@ func TestBuildArgsUsesRuntimeReasoningOverride(t *testing.T) {
 
 func TestBuildArgsDoesNotDuplicateReasoningOverride(t *testing.T) {
 	config := ModelConfig{Model: "model", TopP: floatPtr(1.0)}
-	args := buildArgsForConfig(config, 4096, 0.7, 9000, "", true, false)
+	args := buildArgsForConfig(config, 4096, 0.7, 9000, "", true, false, "")
 	count := 0
 	for _, arg := range args {
 		if arg == "--reasoning" {
@@ -84,7 +112,7 @@ func TestBuildArgsDoesNotDuplicateReasoningOverride(t *testing.T) {
 
 func TestBuildArgsDefaultsReasoningOnForAllProfiles(t *testing.T) {
 	for _, modelType := range []string{"agentic", "thinking", "voice", "writing"} {
-		args := buildArgsForConfig(modelConfigs[modelType], 4096, 0.7, 9000, "", false, false)
+		args := buildArgsForConfig(modelConfigs[modelType], 4096, 0.7, 9000, "", false, false, "")
 		if hasArg(args, "--reasoning") {
 			t.Fatalf("did not expect reasoning override by default for %s: %v", modelType, args)
 		}
@@ -98,7 +126,7 @@ func TestBuildArgsUsesConfiguredLoadMode(t *testing.T) {
 		"thinking": "mlock",
 		"writing":  "mlock",
 	} {
-		args := buildArgsForConfig(modelConfigs[modelType], 4096, 0.7, 9000, "", false, false)
+		args := buildArgsForConfig(modelConfigs[modelType], 4096, 0.7, 9000, "", false, false, "")
 		if !hasArgPair(args, "--load-mode", want) {
 			t.Errorf("expected --load-mode %s for %s profile: %v", want, modelType, args)
 		}
@@ -112,7 +140,7 @@ func TestBuildArgsUsesConfiguredLazyMode(t *testing.T) {
 		"thinking": "off",
 		"writing":  "off",
 	} {
-		args := buildArgsForConfig(modelConfigs[modelType], 4096, 0.7, 9000, "", false, false)
+		args := buildArgsForConfig(modelConfigs[modelType], 4096, 0.7, 9000, "", false, false, "")
 		if !hasArgPair(args, "--lazy-mode", want) {
 			t.Errorf("expected --lazy-mode %s for %s profile: %v", want, modelType, args)
 		}
@@ -137,7 +165,7 @@ func TestSupportedModelTypesAreStable(t *testing.T) {
 }
 
 func TestBuildArgsIncludesPort(t *testing.T) {
-	args := buildArgsForConfig(ModelConfig{Model: "model", TopP: floatPtr(1.0)}, 4096, 0.7, 9000, "", false, false)
+	args := buildArgsForConfig(ModelConfig{Model: "model", TopP: floatPtr(1.0)}, 4096, 0.7, 9000, "", false, false, "")
 	if !hasArgPair(args, "--port", strconv.Itoa(9000)) {
 		t.Fatalf("expected port argument: %v", args)
 	}
@@ -153,7 +181,7 @@ func TestBuildArgsIncludesModelConfigFlags(t *testing.T) {
 		DryBase:   0.5,
 		DryMulti:  1.2,
 	}
-	args := buildArgsForConfig(config, 32768, 1.0, 9000, "", false, false)
+	args := buildArgsForConfig(config, 32768, 1.0, 9000, "", false, false, "")
 
 	expected := map[string]string{
 		"--ctx-size":       "32768",
@@ -176,7 +204,7 @@ func TestBuildArgsIncludesModelConfigFlags(t *testing.T) {
 
 func TestBuildArgsUsesConfiguredModel(t *testing.T) {
 	config := ModelConfig{Model: "org/custom-model", TopP: floatPtr(1.0)}
-	args := buildArgsForConfig(config, 4096, 0.7, 9000, "", false, false)
+	args := buildArgsForConfig(config, 4096, 0.7, 9000, "", false, false, "")
 
 	if !hasArgPair(args, "-hf", "org/custom-model") {
 		t.Fatalf("expected configured model in args: %v", args)
@@ -189,7 +217,7 @@ func TestBuildArgsUsesConfiguredSpecDraftModel(t *testing.T) {
 		SpecDecode: "DFlash",
 		SDModel:    "org/draft-model",
 	}
-	args := buildArgsForConfig(config, 4096, 1.0, 9000, "", false, false)
+	args := buildArgsForConfig(config, 4096, 1.0, 9000, "", false, false, "")
 
 	if !hasArgPair(args, "--spec-type", "draft-dflash") || !hasArgPair(args, "--spec-draft-n-max", "15") {
 		t.Fatalf("expected DFlash speculative decoding flags in args: %v", args)
@@ -200,7 +228,7 @@ func TestBuildArgsUsesConfiguredSpecDraftModel(t *testing.T) {
 }
 
 func TestBuildArgsForCustomModelUsesGenericDefaults(t *testing.T) {
-	args := buildArgsForCustomModel("bartowski/Ling-3.0-tiny-GGUF:Q8_0", nil, nil, 9000, "", false, false)
+	args := buildArgsForCustomModel("bartowski/Ling-3.0-tiny-GGUF:Q8_0", nil, nil, 9000, "", false, false, "")
 
 	if !hasArgPair(args, "-hf", "bartowski/Ling-3.0-tiny-GGUF:Q8_0") {
 		t.Fatalf("expected custom model in args: %v", args)
@@ -221,7 +249,7 @@ func TestBuildArgsForCustomModelUsesGenericDefaults(t *testing.T) {
 func TestBuildArgsForCustomModelUsesExplicitOverrides(t *testing.T) {
 	ctxSize := 8192
 	temp := 0.7
-	args := buildArgsForCustomModel("org/model", &ctxSize, &temp, 9000, "", false, false)
+	args := buildArgsForCustomModel("org/model", &ctxSize, &temp, 9000, "", false, false, "")
 
 	if !hasArgPair(args, "--ctx-size", "8192") || !hasArgPair(args, "--temp", "0.7") {
 		t.Fatalf("expected explicit custom model overrides in args: %v", args)
@@ -231,11 +259,11 @@ func TestBuildArgsForCustomModelUsesExplicitOverrides(t *testing.T) {
 func TestBuildArgsControlsMultimodalAtRuntime(t *testing.T) {
 	for _, modelType := range []string{"agentic", "thinking", "voice", "writing"} {
 		config := modelConfigs[modelType]
-		args := buildArgsForConfig(config, 4096, 0.7, 9000, "", false, false)
+		args := buildArgsForConfig(config, 4096, 0.7, 9000, "", false, false, "")
 		if !hasArg(args, "--no-mmproj") {
 			t.Fatalf("expected multimodal to be disabled by default for %s: %v", modelType, args)
 		}
-		args = buildArgsForConfig(config, 4096, 0.7, 9000, "", false, true)
+		args = buildArgsForConfig(config, 4096, 0.7, 9000, "", false, true, "")
 		if hasArg(args, "--no-mmproj") {
 			t.Fatalf("did not expect --no-mmproj when multimodal is enabled for %s: %v", modelType, args)
 		}
@@ -244,7 +272,7 @@ func TestBuildArgsControlsMultimodalAtRuntime(t *testing.T) {
 
 func TestBuildArgsOmitsUnsetOptionalModelConfigFlags(t *testing.T) {
 	config := ModelConfig{Model: "model"}
-	args := buildArgsForConfig(config, 4096, 0.7, 9000, "", false, false)
+	args := buildArgsForConfig(config, 4096, 0.7, 9000, "", false, false, "")
 
 	for _, flag := range []string{"--load-mode", "--top-k", "--top-p", "--min-p", "--repeat-penalty", "--dry-base", "--dry-multiplier", "--lazy-mode", "--spec-draft-hf"} {
 		for _, arg := range args {
@@ -256,7 +284,7 @@ func TestBuildArgsOmitsUnsetOptionalModelConfigFlags(t *testing.T) {
 }
 
 func TestBuildArgsSupportsLlamaCPPKVCacheOverrides(t *testing.T) {
-	defaultArgs := buildArgsForConfig(ModelConfig{Model: "model"}, 4096, 0.7, 9000, "", false, false)
+	defaultArgs := buildArgsForConfig(ModelConfig{Model: "model"}, 4096, 0.7, 9000, "", false, false, "")
 	if !hasArgPair(defaultArgs, "--cache-type-k", "q8_0") || !hasArgPair(defaultArgs, "--cache-type-v", "q8_0") {
 		t.Fatalf("expected default q8_0 KV cache args: %v", defaultArgs)
 	}
@@ -265,7 +293,7 @@ func TestBuildArgsSupportsLlamaCPPKVCacheOverrides(t *testing.T) {
 		Model:      "model",
 		CacheTypeK: "bf16",
 		CacheTypeV: "bf16",
-	}, 4096, 0.7, 9000, "", false, false)
+	}, 4096, 0.7, 9000, "", false, false, "")
 	if !hasArgPair(bf16Args, "--cache-type-k", "bf16") || !hasArgPair(bf16Args, "--cache-type-v", "bf16") {
 		t.Fatalf("expected bf16 KV cache override args: %v", bf16Args)
 	}
@@ -273,13 +301,13 @@ func TestBuildArgsSupportsLlamaCPPKVCacheOverrides(t *testing.T) {
 
 func TestBuildArgsScopesSpeculativeDecodingToProfiles(t *testing.T) {
 	for _, profile := range []string{"agentic", "voice"} {
-		mtpArgs := buildArgsForConfig(modelConfigs[profile], 4096, 0.7, 9000, "", false, false)
+		mtpArgs := buildArgsForConfig(modelConfigs[profile], 4096, 0.7, 9000, "", false, false, "")
 		if !hasArgPair(mtpArgs, "--spec-type", "draft-mtp") || !hasArgPair(mtpArgs, "--spec-draft-n-max", "2") {
 			t.Fatalf("expected MTP flags for %s profile: %v", profile, mtpArgs)
 		}
 	}
 
-	thinkingArgs := buildArgsForConfig(modelConfigs["thinking"], 4096, 1.0, 9000, "", false, false)
+	thinkingArgs := buildArgsForConfig(modelConfigs["thinking"], 4096, 1.0, 9000, "", false, false, "")
 	if !hasArgPair(thinkingArgs, "--spec-type", "draft-dflash2") || !hasArgPair(thinkingArgs, "--spec-draft-n-max", "15") {
 		t.Fatalf("expected DFlash2 flags for thinking profile: %v", thinkingArgs)
 	}
@@ -287,7 +315,7 @@ func TestBuildArgsScopesSpeculativeDecodingToProfiles(t *testing.T) {
 		t.Fatalf("expected configured DFlash2 draft model for thinking profile: %v", thinkingArgs)
 	}
 
-	writingArgs := buildArgsForConfig(modelConfigs["writing"], 4096, 1.0, 9000, "", false, false)
+	writingArgs := buildArgsForConfig(modelConfigs["writing"], 4096, 1.0, 9000, "", false, false, "")
 	for _, flag := range []string{"--spec-type", "--spec-draft-n-max", "--spec-draft-hf"} {
 		for _, arg := range writingArgs {
 			if arg == flag {
@@ -296,7 +324,7 @@ func TestBuildArgsScopesSpeculativeDecodingToProfiles(t *testing.T) {
 		}
 	}
 
-	unsupportedArgs := buildArgsForConfig(ModelConfig{Model: "model", SpecDecode: "unsupported"}, 4096, 0.7, 9000, "", false, false)
+	unsupportedArgs := buildArgsForConfig(ModelConfig{Model: "model", SpecDecode: "unsupported"}, 4096, 0.7, 9000, "", false, false, "")
 	for _, flag := range []string{"--spec-type", "--spec-draft-n-max"} {
 		if hasArg(unsupportedArgs, flag) {
 			t.Fatalf("did not expect speculative decoding flag %s for unsupported mode: %v", flag, unsupportedArgs)
@@ -502,18 +530,30 @@ func TestBuildSplashArgsForCustomModel(t *testing.T) {
 	}
 }
 
-func TestInstallAndUpdateRejectInvalidEngineAndBuildForSplash(t *testing.T) {
-	if err := Install("bogus"); err == nil {
+func TestInstallAndUpdateRejectInvalidEngineBackendAndBuildForSplash(t *testing.T) {
+	if err := Install("bogus", ""); err == nil {
 		t.Fatal("expected invalid install engine to fail")
 	}
-	if err := Update("bogus", "", nil); err == nil {
+	if err := Install(EngineLlamaCPP, "bogus"); err == nil {
+		t.Fatal("expected invalid install backend to fail")
+	}
+	if err := Install(EngineSplash, llamacpp.BackendCPU); err == nil || !strings.Contains(err.Error(), EngineLlamaCPP) {
+		t.Fatalf("expected --backend with splash install to fail, got %v", err)
+	}
+	if err := Update("bogus", "", "", nil); err == nil {
 		t.Fatal("expected invalid update engine to fail")
 	}
+	if err := Update(EngineLlamaCPP, "bogus", "", nil); err == nil {
+		t.Fatal("expected invalid update backend to fail")
+	}
+	if err := Update(EngineSplash, llamacpp.BackendCUDA, "", nil); err == nil || !strings.Contains(err.Error(), EngineLlamaCPP) {
+		t.Fatalf("expected --backend with splash update to fail, got %v", err)
+	}
 	build := 123
-	if err := Update(EngineSplash, "", &build); err == nil || !strings.Contains(err.Error(), "llama.cpp") {
+	if err := Update(EngineSplash, "", "", &build); err == nil || !strings.Contains(err.Error(), "llama.cpp") {
 		t.Fatalf("expected --build with splash update to fail, got %v", err)
 	}
-	if err := Update("all", "abc123", nil); err == nil {
+	if err := Update("all", "", "abc123", nil); err == nil {
 		t.Fatal("expected --commit with --engine all to fail")
 	}
 }

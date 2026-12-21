@@ -2,30 +2,32 @@ package server
 
 import (
 	"fmt"
-	"runtime"
 	"strconv"
 
+	"llamactl/internal/llamacpp"
 	"llamactl/internal/terminal"
 )
 
 const defaultLlamaCacheType = "q8_0"
 
-func deviceForOS(goos string) string {
-	switch goos {
-	case "darwin":
+func deviceForBackend(backend string) string {
+	switch backend {
+	case llamacpp.BackendMetal:
 		return "MTL0"
-	case "windows", "linux":
+	case llamacpp.BackendCUDA:
 		return "CUDA0"
+	case llamacpp.BackendVulkan:
+		return "Vulkan0"
 	default:
-		return "VULKAN0"
+		return ""
 	}
 }
 
 func buildArgsWithReasoning(template string, disableReasoning bool) []string {
-	return buildArgsWithCacheAndReasoning(template, disableReasoning, defaultLlamaCacheType, defaultLlamaCacheType)
+	return buildArgsWithCacheAndReasoning(template, disableReasoning, defaultLlamaCacheType, defaultLlamaCacheType, "")
 }
 
-func buildArgsWithCacheAndReasoning(template string, disableReasoning bool, cacheTypeK, cacheTypeV string) []string {
+func buildArgsWithCacheAndReasoning(template string, disableReasoning bool, cacheTypeK, cacheTypeV, backend string) []string {
 	if cacheTypeK == "" {
 		cacheTypeK = defaultLlamaCacheType
 	}
@@ -36,7 +38,11 @@ func buildArgsWithCacheAndReasoning(template string, disableReasoning bool, cach
 	args := []string{
 		"--batch-size", "512",
 		"--ubatch-size", "512",
-		"--gpu-layers", "all",
+	}
+	if backend != llamacpp.BackendCPU {
+		args = append(args, "--gpu-layers", "all")
+	}
+	args = append(args,
 		"--flash-attn", "on",
 		"--host", "0.0.0.0",
 		"--cache-type-k", cacheTypeK,
@@ -44,7 +50,7 @@ func buildArgsWithCacheAndReasoning(template string, disableReasoning bool, cach
 		"--no-warmup",
 		"--parallel", "1",
 		"--fit", "off",
-	}
+	)
 
 	if disableReasoning {
 		args = append(args, "--reasoning", "off")
@@ -58,18 +64,21 @@ func buildArgsWithCacheAndReasoning(template string, disableReasoning bool, cach
 	return args
 }
 
-func buildArgsForModel(model, template string, disableReasoning bool) []string {
-	return buildArgsForModelWithCache(model, template, disableReasoning, defaultLlamaCacheType, defaultLlamaCacheType)
+func buildArgsForModel(model, template string, disableReasoning bool, backend string) []string {
+	return buildArgsForModelWithCache(model, template, disableReasoning, defaultLlamaCacheType, defaultLlamaCacheType, backend)
 }
 
-func buildArgsForModelWithCache(model, template string, disableReasoning bool, cacheTypeK, cacheTypeV string) []string {
+func buildArgsForModelWithCache(model, template string, disableReasoning bool, cacheTypeK, cacheTypeV, backend string) []string {
 	args := []string{"-hf", model}
-	args = append(args, buildArgsWithCacheAndReasoning(template, disableReasoning, cacheTypeK, cacheTypeV)...)
-	return append(args, "--device", deviceForOS(runtime.GOOS))
+	args = append(args, buildArgsWithCacheAndReasoning(template, disableReasoning, cacheTypeK, cacheTypeV, backend)...)
+	if device := deviceForBackend(backend); device != "" {
+		args = append(args, "--device", device)
+	}
+	return args
 }
 
-func buildArgsForCustomModel(model string, ctxSize *int, temp *float64, port int, template string, disableReasoning, multimodal bool) []string {
-	args := buildArgsForModel(model, template, disableReasoning)
+func buildArgsForCustomModel(model string, ctxSize *int, temp *float64, port int, template string, disableReasoning, multimodal bool, backend string) []string {
+	args := buildArgsForModel(model, template, disableReasoning, backend)
 	args = append(args, "--load-mode", "mlock")
 	if !multimodal {
 		args = append(args, "--no-mmproj")
@@ -83,8 +92,8 @@ func buildArgsForCustomModel(model string, ctxSize *int, temp *float64, port int
 	return append(args, "--port", strconv.Itoa(port))
 }
 
-func buildArgsForConfig(config ModelConfig, ctxSize int, temp float64, port int, template string, disableReasoning, multimodal bool) []string {
-	args := buildArgsForModelWithCache(config.Model, template, disableReasoning, config.CacheTypeK, config.CacheTypeV)
+func buildArgsForConfig(config ModelConfig, ctxSize int, temp float64, port int, template string, disableReasoning, multimodal bool, backend string) []string {
+	args := buildArgsForModelWithCache(config.Model, template, disableReasoning, config.CacheTypeK, config.CacheTypeV, backend)
 	if config.LoadMode != "" {
 		args = append(args, "--load-mode", config.LoadMode)
 	}

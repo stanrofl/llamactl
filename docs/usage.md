@@ -6,8 +6,8 @@ llamactl --model <org/model[:quant]> [options]
 llamactl cypher [<profile>] [options] [-- <cypher-args...>]
 llamactl stop [--port <number>]
 llamactl list
-llamactl install [--engine <llama.cpp|splash|all>]
-llamactl update [--engine <llama.cpp|splash|all>] [--commit <sha> | --build <number>]
+llamactl install [--engine <llama.cpp|splash|all>] [--backend <auto|metal|vulkan|cuda|cpu>]
+llamactl update [--engine <llama.cpp|splash|all>] [--backend <auto|metal|vulkan|cuda|cpu>] [--commit <sha> | --build <number>]
 llamactl help
 llamactl version
 ```
@@ -30,6 +30,7 @@ If options are provided without a profile name or `--model` (for example, `llama
 | Option | Description |
 | :--- | :--- |
 | `--engine <name>` | Override the inference engine (`llama.cpp` or `splash`; `install`/`update` also accept `all`) |
+| `--backend <name>` | `llama.cpp` build backend for `install`/`update` (`auto`, `metal`, `vulkan`, `cuda`, `cpu`; default: `auto` on `install`, preserved from `CMakeCache.txt` on `update`) |
 | `--model <name>` | Hugging Face model (`org/repo` or `org/repo:quant`) using generic server defaults |
 | `--port <number>` | Port to start or stop (default: `8888`, servers listen on `0.0.0.0`) |
 | `--ctx <number>` | Override context size |

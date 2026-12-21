@@ -21,16 +21,33 @@ type sourceBuildPlan struct {
 	buildArgs     []string
 }
 
-func sourceBuildPlanForOS(goos string, paths llamaPaths) (sourceBuildPlan, error) {
-	backendFlag := ""
+func cmakeBoolFlag(enabled bool) string {
+	if enabled {
+		return "ON"
+	}
+	return "OFF"
+}
+
+func sourceBuildPlanForBackend(goos, backend string, paths llamaPaths) (sourceBuildPlan, error) {
 	switch goos {
-	case "darwin":
-		backendFlag = "-DGGML_METAL=ON"
-	case "windows", "linux":
-		backendFlag = "-DGGML_CUDA=ON"
+	case "darwin", "linux", "windows":
 	default:
 		return sourceBuildPlan{}, fmt.Errorf("building llama.cpp is not supported on %s", goos)
 	}
+	switch backend {
+	case BackendMetal:
+		if goos != "darwin" {
+			return sourceBuildPlan{}, fmt.Errorf("backend %q is only supported on macOS, not %s", backend, goos)
+		}
+	case BackendVulkan, BackendCUDA:
+		if goos != "linux" && goos != "windows" {
+			return sourceBuildPlan{}, fmt.Errorf("backend %q is only supported on Linux and Windows, not %s", backend, goos)
+		}
+	case BackendCPU:
+	default:
+		return sourceBuildPlan{}, fmt.Errorf("unsupported llama.cpp backend %q", backend)
+	}
+
 	return sourceBuildPlan{
 		configureArgs: []string{
 			"-U", "OPENSSL_INCLUDE_DIR",
@@ -44,7 +61,9 @@ func sourceBuildPlanForOS(goos string, paths llamaPaths) (sourceBuildPlan, error
 			"-DLLAMA_OPENSSL=ON",
 			"-DCMAKE_RUNTIME_OUTPUT_DIRECTORY=" + paths.binDir,
 			"-DCMAKE_RUNTIME_OUTPUT_DIRECTORY_RELEASE=" + paths.binDir,
-			backendFlag,
+			"-DGGML_METAL=" + cmakeBoolFlag(backend == BackendMetal),
+			"-DGGML_CUDA=" + cmakeBoolFlag(backend == BackendCUDA),
+			"-DGGML_VULKAN=" + cmakeBoolFlag(backend == BackendVulkan),
 		},
 		buildArgs: []string{
 			"--build", paths.buildDir,
@@ -81,12 +100,12 @@ func checkOpenSSLDevelopmentFiles(runner executil.CommandRunner) error {
 	return nil
 }
 
-func buildLlamaServer(paths llamaPaths, goos string, runner executil.CommandRunner) error {
-	plan, err := sourceBuildPlanForOS(goos, paths)
+func buildLlamaServer(paths llamaPaths, goos, backend string, runner executil.CommandRunner) error {
+	plan, err := sourceBuildPlanForBackend(goos, backend, paths)
 	if err != nil {
 		return err
 	}
-	fmt.Printf("%sConfiguring llama.cpp for %s...%s\n", terminal.ColorBlue, goos, terminal.ColorReset)
+	fmt.Printf("%sConfiguring llama.cpp for %s (backend: %s)...%s\n", terminal.ColorBlue, goos, backend, terminal.ColorReset)
 	if err := executil.RunCommand(runner, "cmake", plan.configureArgs...); err != nil {
 		return fmt.Errorf("configure llama.cpp: %w", err)
 	}
@@ -100,16 +119,17 @@ func buildLlamaServer(paths llamaPaths, goos string, runner executil.CommandRunn
 }
 
 // Install clones llama.cpp into the managed workspace and builds llama-server.
-func Install() error {
+func Install(backend string) error {
 	paths, err := currentLlamaPaths()
 	if err != nil {
 		return err
 	}
-	return installLlamaCPP(paths, runtime.GOOS, executil.ExecuteCommand)
+	return installLlamaCPP(paths, runtime.GOOS, runtime.GOARCH, backend, executil.ExecuteCommand, defaultBackendDetector(executil.ExecuteCommandOutput))
 }
 
-func installLlamaCPP(paths llamaPaths, goos string, runner executil.CommandRunner) error {
-	if _, err := sourceBuildPlanForOS(goos, paths); err != nil {
+func installLlamaCPP(paths llamaPaths, goos, goarch, backend string, runner executil.CommandRunner, detector backendDetector) error {
+	selectedBackend, err := resolveBackend(goos, goarch, backend, detector)
+	if err != nil {
 		return err
 	}
 	if err := checkOpenSSLDevelopmentFiles(runner); err != nil {
@@ -133,23 +153,23 @@ func installLlamaCPP(paths llamaPaths, goos string, runner executil.CommandRunne
 	if err := executil.RunCommand(runner, "git", "-C", paths.repoDir, "switch", llamaCppBranch); err != nil {
 		return fmt.Errorf("switch llama.cpp to %s: %w", llamaCppBranch, err)
 	}
-	if err := buildLlamaServer(paths, goos, runner); err != nil {
+	if err := buildLlamaServer(paths, goos, selectedBackend, runner); err != nil {
 		return err
 	}
-	fmt.Printf("%sllama.cpp installed successfully.%s\n", terminal.ColorGreen, terminal.ColorReset)
+	fmt.Printf("%sllama.cpp installed successfully (backend: %s).%s\n", terminal.ColorGreen, selectedBackend, terminal.ColorReset)
 	return nil
 }
 
 // Update rebuilds llama-server from master or the requested commit/build number.
-func Update(commit string, buildNumber *int) error {
+func Update(backend, commit string, buildNumber *int) error {
 	paths, err := currentLlamaPaths()
 	if err != nil {
 		return err
 	}
-	return updateLlamaCPPWithTarget(paths, runtime.GOOS, commit, buildNumber, executil.ExecuteCommand, executil.ExecuteCommandOutput)
+	return updateLlamaCPPWithTarget(paths, runtime.GOOS, runtime.GOARCH, backend, commit, buildNumber, executil.ExecuteCommand, executil.ExecuteCommandOutput, defaultBackendDetector(executil.ExecuteCommandOutput))
 }
 
-func updateLlamaCPPWithTarget(paths llamaPaths, goos, commit string, buildNumber *int, runner executil.CommandRunner, outputRunner executil.CommandOutputRunner) error {
+func updateLlamaCPPWithTarget(paths llamaPaths, goos, goarch, backend, commit string, buildNumber *int, runner executil.CommandRunner, outputRunner executil.CommandOutputRunner, detector backendDetector) error {
 	commit = strings.TrimSpace(commit)
 	if commit != "" && buildNumber != nil {
 		return errors.New("update accepts either a commit hash or a build number, not both")
@@ -158,8 +178,10 @@ func updateLlamaCPPWithTarget(paths llamaPaths, goos, commit string, buildNumber
 		return errors.New("llama.cpp build number must be greater than zero")
 	}
 
-	if _, err := sourceBuildPlanForOS(goos, paths); err != nil {
-		return err
+	switch goos {
+	case "darwin", "linux", "windows":
+	default:
+		return fmt.Errorf("building llama.cpp is not supported on %s", goos)
 	}
 	if err := validateLlamaCheckout(paths.repoDir); err != nil {
 		return fmt.Errorf("llama.cpp is not installed; run 'llamactl install': %w", err)
@@ -168,6 +190,19 @@ func updateLlamaCPPWithTarget(paths llamaPaths, goos, commit string, buildNumber
 		return fmt.Errorf("llama-server is not installed at %s; run 'llamactl install': %w", paths.serverBinary, err)
 	}
 	if err := checkOpenSSLDevelopmentFiles(runner); err != nil {
+		return err
+	}
+
+	requestedBackend := strings.TrimSpace(backend)
+	if requestedBackend == "" {
+		if cached := readCachedBackend(paths.buildDir); cached != "" {
+			requestedBackend = cached
+		} else {
+			requestedBackend = BackendAuto
+		}
+	}
+	selectedBackend, err := resolveBackend(goos, goarch, requestedBackend, detector)
+	if err != nil {
 		return err
 	}
 
@@ -204,10 +239,10 @@ func updateLlamaCPPWithTarget(paths llamaPaths, goos, commit string, buildNumber
 			return fmt.Errorf("check out llama.cpp commit %s: %w", resolvedCommit, err)
 		}
 	}
-	if err := buildLlamaServer(paths, goos, runner); err != nil {
+	if err := buildLlamaServer(paths, goos, selectedBackend, runner); err != nil {
 		return err
 	}
-	fmt.Printf("%sllama.cpp update complete.%s\n", terminal.ColorGreen, terminal.ColorReset)
+	fmt.Printf("%sllama.cpp update complete (backend: %s).%s\n", terminal.ColorGreen, selectedBackend, terminal.ColorReset)
 	return nil
 }
 

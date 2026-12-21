@@ -43,6 +43,16 @@ func SupportedEngines() []string {
 	return engine.Supported()
 }
 
+// SupportedLlamaBackends returns the supported llama.cpp backend selectors in stable order.
+func SupportedLlamaBackends() []string {
+	return llamacpp.SupportedBackends()
+}
+
+// IsSupportedLlamaBackend reports whether name is a recognized llama.cpp backend selector.
+func IsSupportedLlamaBackend(name string) bool {
+	return llamacpp.IsSupportedBackend(name)
+}
+
 func isSplashHost(goos, goarch string) bool {
 	return goos == "darwin" && goarch == "arm64"
 }
@@ -132,10 +142,11 @@ func run(params CLIParams) (LaunchResult, error) {
 			args = buildSplashArgsForConfig(config, ctxSize, temp, params.Port, template, params.DisableReasoning, params.Multimodal)
 		}
 	case EngineLlamaCPP:
+		backend := llamacpp.InstalledBackend()
 		if customModel != "" {
-			args = buildArgsForCustomModel(config.Model, params.ContextSize, params.Temperature, params.Port, template, params.DisableReasoning, params.Multimodal)
+			args = buildArgsForCustomModel(config.Model, params.ContextSize, params.Temperature, params.Port, template, params.DisableReasoning, params.Multimodal, backend)
 		} else {
-			args = buildArgsForConfig(config, ctxSize, temp, params.Port, template, params.DisableReasoning, params.Multimodal)
+			args = buildArgsForConfig(config, ctxSize, temp, params.Port, template, params.DisableReasoning, params.Multimodal, backend)
 		}
 	}
 	printEngineRuntimeInfo(selectedEngine, params.Version, args)
@@ -206,11 +217,20 @@ func CheckPortAvailable(port int) error {
 }
 
 // Install clones and builds the requested inference engine ("", "all", "llama.cpp", or "splash").
-func Install(engine string) error {
+func Install(engine, backend string) error {
 	engine = strings.TrimSpace(engine)
+	backend = strings.TrimSpace(backend)
+	if backend != "" {
+		if !llamacpp.IsSupportedBackend(backend) {
+			return fmt.Errorf("invalid backend %q. Must be one of: %s", backend, strings.Join(llamacpp.SupportedBackends(), ", "))
+		}
+		if engine == EngineSplash {
+			return fmt.Errorf("--backend is only supported with %s", EngineLlamaCPP)
+		}
+	}
 	switch engine {
 	case "", "all":
-		if err := llamacpp.Install(); err != nil {
+		if err := llamacpp.Install(backend); err != nil {
 			return err
 		}
 		if splash.IsSupportedPlatform() {
@@ -218,7 +238,7 @@ func Install(engine string) error {
 		}
 		return nil
 	case EngineLlamaCPP:
-		return llamacpp.Install()
+		return llamacpp.Install(backend)
 	case EngineSplash:
 		return splash.Install()
 	default:
@@ -227,22 +247,31 @@ func Install(engine string) error {
 }
 
 // Update rebuilds the requested inference engine from its default branch or selected revision.
-func Update(engine, commit string, buildNumber *int) error {
+func Update(engine, backend, commit string, buildNumber *int) error {
 	engine = strings.TrimSpace(engine)
+	backend = strings.TrimSpace(backend)
 	commit = strings.TrimSpace(commit)
+	if backend != "" {
+		if !llamacpp.IsSupportedBackend(backend) {
+			return fmt.Errorf("invalid backend %q. Must be one of: %s", backend, strings.Join(llamacpp.SupportedBackends(), ", "))
+		}
+		if engine == EngineSplash {
+			return fmt.Errorf("--backend is only supported with %s", EngineLlamaCPP)
+		}
+	}
 
 	switch engine {
 	case "":
-		if commit != "" || buildNumber != nil {
-			return llamacpp.Update(commit, buildNumber)
+		if backend != "" || commit != "" || buildNumber != nil {
+			return llamacpp.Update(backend, commit, buildNumber)
 		}
 		llamaInstalled := llamacpp.IsInstalled()
 		splashInstalled := splash.IsInstalled()
 		if !llamaInstalled && !splashInstalled {
-			return llamacpp.Update("", nil)
+			return llamacpp.Update("", "", nil)
 		}
 		if llamaInstalled {
-			if err := llamacpp.Update("", nil); err != nil {
+			if err := llamacpp.Update("", "", nil); err != nil {
 				return err
 			}
 		}
@@ -256,7 +285,7 @@ func Update(engine, commit string, buildNumber *int) error {
 		if commit != "" || buildNumber != nil {
 			return fmt.Errorf("--commit and --build require --engine %s or --engine %s", EngineLlamaCPP, EngineSplash)
 		}
-		if err := llamacpp.Update("", nil); err != nil {
+		if err := llamacpp.Update(backend, "", nil); err != nil {
 			return err
 		}
 		if splash.IsInstalled() {
@@ -264,7 +293,7 @@ func Update(engine, commit string, buildNumber *int) error {
 		}
 		return nil
 	case EngineLlamaCPP:
-		return llamacpp.Update(commit, buildNumber)
+		return llamacpp.Update(backend, commit, buildNumber)
 	case EngineSplash:
 		if buildNumber != nil {
 			return fmt.Errorf("--build is only supported when updating %s", EngineLlamaCPP)

@@ -4,7 +4,10 @@ A CLI tool for installing, updating, and running [llama.cpp](https://github.com/
 
 ## Quickstart
 
-Requires Go 1.21+, Rust (stable, `edition = "2021"`), Git, CMake, a C/C++ toolchain, Metal or CUDA, and OpenSSL 3.0+ (see [Build & Install](./docs/build.md#prerequisites) for full platform and Splash requirements).
+- **Building `llamactl` & `cypher`:** Go 1.21+ and stable Rust (`edition = "2021"`). On Windows, MSVC C++ build tools are also required by Rust's linker.
+- **Installing `llama.cpp` (`llamactl install`):** Git, CMake, a C/C++ toolchain, and OpenSSL 3.0+ development files. The GPU backend is auto-detected (Metal on Apple Silicon, Vulkan on Windows/Linux when a GPU and Vulkan SDK are present, CPU fallback otherwise; pass `--backend cuda` for NVIDIA CUDA).
+
+See [Build & Install](./docs/build.md#prerequisites) for full platform and Splash requirements.
 
 1. **Build `llamactl` and `cypher`:**
 

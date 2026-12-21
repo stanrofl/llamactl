@@ -138,6 +138,7 @@ func TestParseArgsUpdateTarget(t *testing.T) {
 	tests := []struct {
 		args     []string
 		engine   string
+		backend  string
 		commit   string
 		build    int
 		buildSet bool
@@ -146,6 +147,10 @@ func TestParseArgsUpdateTarget(t *testing.T) {
 		{args: []string{"update", "--commit=7aca0d2"}, commit: "7aca0d2"},
 		{args: []string{"update", "--build", "11913"}, build: 11913, buildSet: true},
 		{args: []string{"update", "--build=11913"}, build: 11913, buildSet: true},
+		{args: []string{"update", "--backend", "cuda"}, backend: "cuda"},
+		{args: []string{"update", "--backend=vulkan"}, backend: "vulkan"},
+		{args: []string{"update", "--engine", "llama.cpp", "--backend", "cpu"}, engine: "llama.cpp", backend: "cpu"},
+		{args: []string{"update", "--engine", "all", "--backend", "auto"}, engine: "all", backend: "auto"},
 		{args: []string{"update", "--engine", "splash"}, engine: "splash"},
 		{args: []string{"update", "--engine=splash", "--commit", "abc123"}, engine: "splash", commit: "abc123"},
 		{args: []string{"update", "--engine", "llama.cpp", "--build", "11913"}, engine: "llama.cpp", build: 11913, buildSet: true},
@@ -157,7 +162,7 @@ func TestParseArgsUpdateTarget(t *testing.T) {
 			if err != nil {
 				t.Fatalf("unexpected error: %v", err)
 			}
-			if opts.profile != "update" || opts.engine != test.engine || opts.updateCommit != test.commit || opts.updateBuild != test.build || opts.updateBuildSet != test.buildSet {
+			if opts.profile != "update" || opts.engine != test.engine || opts.backend != test.backend || opts.updateCommit != test.commit || opts.updateBuild != test.build || opts.updateBuildSet != test.buildSet {
 				t.Fatalf("unexpected options: %+v", opts)
 			}
 		})
@@ -172,6 +177,10 @@ func TestParseArgsRejectsInvalidUpdateTargets(t *testing.T) {
 		{"update", "--build", "0"},
 		{"update", "--build", "-1"},
 		{"update", "--build", "not-a-number"},
+		{"update", "--backend"},
+		{"update", "--backend", ""},
+		{"update", "--backend", "bogus"},
+		{"update", "--engine", "splash", "--backend", "cuda"},
 		{"update", "--commit", "abc", "--build", "11913"},
 		{"update", "--engine", "bogus"},
 		{"update", "--engine", "splash", "--build", "11913"},
@@ -188,16 +197,22 @@ func TestParseArgsRejectsInvalidUpdateTargets(t *testing.T) {
 
 func TestParseArgsInstallCommand(t *testing.T) {
 	for _, test := range []struct {
-		args   []string
-		engine string
+		args    []string
+		engine  string
+		backend string
 	}{
 		{args: []string{"install"}, engine: ""},
 		{args: []string{"install", "--engine", "llama.cpp"}, engine: "llama.cpp"},
 		{args: []string{"install", "--engine=splash"}, engine: "splash"},
 		{args: []string{"install", "--engine", "all"}, engine: "all"},
+		{args: []string{"install", "--backend", "auto"}, backend: "auto"},
+		{args: []string{"install", "--backend", "metal"}, backend: "metal"},
+		{args: []string{"install", "--backend", "vulkan"}, backend: "vulkan"},
+		{args: []string{"install", "--backend=cuda"}, backend: "cuda"},
+		{args: []string{"install", "--engine", "llama.cpp", "--backend", "cpu"}, engine: "llama.cpp", backend: "cpu"},
 	} {
 		opts, err := parseArgs(test.args)
-		if err != nil || opts.profile != "install" || opts.engine != test.engine {
+		if err != nil || opts.profile != "install" || opts.engine != test.engine || opts.backend != test.backend {
 			t.Fatalf("expected install command %v to parse, got %+v, %v", test.args, opts, err)
 		}
 	}
@@ -205,7 +220,13 @@ func TestParseArgsInstallCommand(t *testing.T) {
 		{"install", "--port", "9000"},
 		{"--port", "9000", "install"},
 		{"install", "--engine", "bogus"},
+		{"install", "--backend"},
+		{"install", "--backend", ""},
+		{"install", "--backend", "bogus"},
+		{"install", "--engine", "splash", "--backend", "vulkan"},
 		{"install", "extra"},
+		{"stop", "--backend", "cpu"},
+		{"voice", "--backend", "cpu"},
 	} {
 		if _, err := parseArgs(args); err == nil {
 			t.Errorf("expected install combined with arguments %v to be rejected", args)

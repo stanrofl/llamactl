@@ -95,6 +95,44 @@ else
     cypher_out="$project_root/cypher/target/release/cypher"
 fi
 
+path_has_dir() {
+    target=$1
+    while [ "$target" != "/" ] && [ "${target%/}" != "$target" ]; do
+        target=${target%/}
+    done
+    remaining=${PATH:-}
+    while :; do
+        case "$remaining" in
+            *:*)
+                entry=${remaining%%:*}
+                remaining=${remaining#*:}
+                has_more=1
+                ;;
+            *)
+                entry=$remaining
+                remaining=""
+                has_more=0
+                ;;
+        esac
+        while [ "$entry" != "/" ] && [ "${entry%/}" != "$entry" ]; do
+            entry=${entry%/}
+        done
+        if [ -n "$entry" ] && [ "$entry" = "$target" ]; then
+            return 0
+        fi
+        if [ "$has_more" -eq 0 ]; then
+            break
+        fi
+    done
+    return 1
+}
+
 printf '\n%s\n' 'Build successful!'
 printf 'llamactl binary: %s\n' "$output_path"
 printf 'cypher binary:   %s\n' "$cypher_out"
+
+if [ "$release" -eq 1 ] && ! path_has_dir "$resolved_out_dir"; then
+    printf '\n%s\n' "Note: $resolved_out_dir is not in your PATH."
+    printf '%s\n' 'To run llamactl and cypher from anywhere, add this line to your shell profile (for example ~/.zshrc or ~/.bashrc):'
+    printf '  export PATH="$HOME/bin:$PATH"\n'
+fi

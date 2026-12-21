@@ -4,6 +4,8 @@
 
 Sent prompts sit in right-aligned boxes, with the text inside aligned left to preserve indentation. Boxes fit the prompt up to 80% of the transcript width and can use the full width in narrow terminals. Replies use the left edge. `Ctrl+F` and Cypher's drag-to-copy use the prompt text without borders, alignment padding, or extra line breaks from wrapping.
 
+When the transcript is empty (on launch or after `/clear`), Cypher shows the active workspace path (in agent mode) and recent saved sessions so you can quickly `/resume`.
+
 ### Keybindings
 
 | Key | Action |
@@ -11,7 +13,7 @@ Sent prompts sit in right-aligned boxes, with the text inside aligned left to pr
 | `Enter` | Submit a prompt or slash command when idle |
 | `Shift+Enter` / `Alt+Enter` / `Ctrl+Enter` / `Ctrl+J` / `\`+`Enter` | Insert newline in prompt (`Ctrl+J` and `\`+`Enter` work in terminals without `Shift+Enter` disambiguation) |
 | `Tab` | Accept selected `/command` or `@file` completion |
-| `Up` / `Down` | Scroll through all matching completions (when popup open) or navigate input history |
+| `Up` / `Down` | Scroll through all matching completions (when popup open), move across wrapped prompt lines, or navigate input history |
 | `Ctrl+T` | Toggle collapsed thinking blocks |
 | `Ctrl+F` | Search the transcript; `Enter` / `Down` next, `Shift+Enter` / `Up` previous, `Esc` close |
 | `F3` | Browse individual tools: `Up` / `Down` select, `Enter` / `Space` toggle, `Esc` / `F3` return to input |

@@ -20,14 +20,15 @@ const defaultProfile = "voice"
 func formatUsage() string {
 	profiles := strings.Join(server.SupportedModelTypes(), ", ")
 	chatProfiles := strings.Join(server.CypherChatModelTypes(), "/")
+	backends := strings.Join(server.SupportedLlamaBackends(), ", ")
 	return fmt.Sprintf(`Usage: llamactl [<type>] [options]
 	llamactl cypher [<type>] [options] [-- <cypher-args...>]
 	llamactl help
 	llamactl version
 	llamactl stop [--port <number>]
 	llamactl list
-	llamactl install [--engine <name>]
-	llamactl update [--engine <name>] [--commit <sha> | --build <number>]
+	llamactl install [--engine <name>] [--backend <name>]
+	llamactl update [--engine <name>] [--backend <name>] [--commit <sha> | --build <number>]
 
 Commands:
 	help      Show this help message
@@ -41,6 +42,7 @@ Commands:
 
 Options:
 	--engine <name>      Inference engine override (llama.cpp, splash; install/update also accept all)
+	--backend <name>     llama.cpp backend for install/update (%s; default: auto)
 	--model <name>       Hugging Face model name using generic server defaults (cannot combine with <type>)
 	--template <path>    Path to custom Jinja chat template
 	--port <number>      Port to start or stop (default: 8888)
@@ -50,7 +52,7 @@ Options:
 	--disable-reasoning  Disable model reasoning
 	--ephemeral          Stop the server when cypher exits (if started by this command)
 	--verbose            Run the inference server with its default console output mode
-`, profiles, defaultProfile, chatProfiles)
+`, profiles, defaultProfile, chatProfiles, backends)
 }
 
 func printUsage() {
@@ -64,6 +66,7 @@ type cliOptions struct {
 	ephemeral        bool
 	cypherArgs       []string
 	engine           string
+	backend          string
 	model            string
 	updateCommit     string
 	updateBuild      int
@@ -258,21 +261,34 @@ func parseInstallArgs(args []string) (cliOptions, error) {
 	fs := flag.NewFlagSet("llamactl install", flag.ContinueOnError)
 	fs.SetOutput(io.Discard)
 	fs.StringVar(&opts.engine, "engine", "", "")
+	fs.StringVar(&opts.backend, "backend", "", "")
 	if err := fs.Parse(args); err != nil {
 		return opts, err
 	}
 	if remaining := fs.Args(); len(remaining) > 0 {
 		return opts, fmt.Errorf("unexpected argument '%s' for install", remaining[0])
 	}
-	engineSet := false
+	engineSet, backendSet := false, false
 	fs.Visit(func(f *flag.Flag) {
-		if f.Name == "engine" {
+		switch f.Name {
+		case "engine":
 			engineSet = true
+		case "backend":
+			backendSet = true
 		}
 	})
 	opts.engine = strings.TrimSpace(opts.engine)
 	if engineSet && !isValidManagementEngine(opts.engine) {
 		return opts, fmt.Errorf("invalid engine '%s'. Must be one of: %s, all", opts.engine, strings.Join(server.SupportedEngines(), ", "))
+	}
+	opts.backend = strings.TrimSpace(opts.backend)
+	if backendSet {
+		if !server.IsSupportedLlamaBackend(opts.backend) {
+			return opts, fmt.Errorf("invalid backend '%s'. Must be one of: %s", opts.backend, strings.Join(server.SupportedLlamaBackends(), ", "))
+		}
+		if opts.engine == server.EngineSplash {
+			return opts, fmt.Errorf("--backend is only supported with %s", server.EngineLlamaCPP)
+		}
 	}
 	return opts, nil
 }
@@ -286,6 +302,7 @@ func parseUpdateArgs(args []string) (cliOptions, error) {
 	fs := flag.NewFlagSet("llamactl update", flag.ContinueOnError)
 	fs.SetOutput(io.Discard)
 	fs.StringVar(&opts.engine, "engine", "", "")
+	fs.StringVar(&opts.backend, "backend", "", "")
 	fs.StringVar(&opts.updateCommit, "commit", "", "")
 	fs.IntVar(&opts.updateBuild, "build", 0, "")
 	if err := fs.Parse(args); err != nil {
@@ -295,11 +312,13 @@ func parseUpdateArgs(args []string) (cliOptions, error) {
 		return opts, fmt.Errorf("unexpected argument '%s' for update", remaining[0])
 	}
 
-	engineSet, commitSet, buildSet := false, false, false
+	engineSet, backendSet, commitSet, buildSet := false, false, false, false
 	fs.Visit(func(f *flag.Flag) {
 		switch f.Name {
 		case "engine":
 			engineSet = true
+		case "backend":
+			backendSet = true
 		case "commit":
 			commitSet = true
 		case "build":
@@ -309,6 +328,15 @@ func parseUpdateArgs(args []string) (cliOptions, error) {
 	opts.engine = strings.TrimSpace(opts.engine)
 	if engineSet && !isValidManagementEngine(opts.engine) {
 		return opts, fmt.Errorf("invalid engine '%s'. Must be one of: %s, all", opts.engine, strings.Join(server.SupportedEngines(), ", "))
+	}
+	opts.backend = strings.TrimSpace(opts.backend)
+	if backendSet {
+		if !server.IsSupportedLlamaBackend(opts.backend) {
+			return opts, fmt.Errorf("invalid backend '%s'. Must be one of: %s", opts.backend, strings.Join(server.SupportedLlamaBackends(), ", "))
+		}
+		if opts.engine == server.EngineSplash {
+			return opts, fmt.Errorf("--backend is only supported with %s", server.EngineLlamaCPP)
+		}
 	}
 	if commitSet && buildSet {
 		return opts, errors.New("update accepts either --commit or --build, not both")
@@ -360,7 +388,7 @@ func main() {
 	}
 
 	if opts.profile == "install" {
-		if err := server.Install(opts.engine); err != nil {
+		if err := server.Install(opts.engine, opts.backend); err != nil {
 			fmt.Fprintf(os.Stderr, "Error: %v\n", err)
 			os.Exit(1)
 		}
@@ -372,7 +400,7 @@ func main() {
 		if opts.updateBuildSet {
 			buildNumber = &opts.updateBuild
 		}
-		if err := server.Update(opts.engine, opts.updateCommit, buildNumber); err != nil {
+		if err := server.Update(opts.engine, opts.backend, opts.updateCommit, buildNumber); err != nil {
 			fmt.Fprintf(os.Stderr, "Error: %v\n", err)
 			os.Exit(1)
 		}

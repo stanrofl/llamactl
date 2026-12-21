@@ -24,7 +24,7 @@ Run only the checks relevant to the components you changed (or both when touchin
 - Cross-OS check when editing `internal/server/instance/`:
   - `GOOS=linux go vet ./...`
   - `GOOS=windows go vet ./...`
-- Build: `./build.sh` (or `.\build.ps1` on Windows; both compile `llamactl` and release `cypher` together, and `--release` / `-Release` installs both to `$HOME/bin`)
+- Build: `./build.sh` (or `.\build.ps1` on Windows; both compile `llamactl` and release `cypher` together; `--release` installs both to `$HOME/bin` on Unix and `-Release` installs both to `%LOCALAPPDATA%\Programs\llamactl` on Windows)
 
 ### Rust (`cypher`)
 Always pass `--manifest-path cypher/Cargo.toml` when running Cargo from the repo root:

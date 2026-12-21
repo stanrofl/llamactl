@@ -97,8 +97,13 @@ pub fn draw(frame: &mut Frame<'_>, app: &mut App) {
     }
 
     let max_input_rows = usize::from((area.height / 3).clamp(5, 14).min(area.height - 6));
-    let input_rows =
-        u16::try_from(app.textarea.lines().len().clamp(1, max_input_rows)).unwrap_or(5);
+    let input_width = area.width.saturating_sub(2).max(1);
+    let input_rows = u16::try_from(
+        app.input
+            .visual_line_count(input_width)
+            .clamp(1, max_input_rows),
+    )
+    .unwrap_or(5);
     let areas = Layout::vertical([
         Constraint::Length(2),
         Constraint::Min(1),
@@ -131,168 +136,184 @@ pub fn draw(frame: &mut Frame<'_>, app: &mut App) {
     };
     let width = transcript_area.width;
     let height = usize::from(transcript_area.height);
-    update_search(app, width, opts);
-    let hit = app.search.as_ref().and_then(|search| search.selected());
-    let jump = app.search.as_ref().is_some_and(|search| search.jump)
-        || app
-            .anchor
-            .is_none_or(|a| a.width != width || a.height != height);
     app.transcript_height = height;
-    let last_idx = app.entries.len().saturating_sub(1);
-    let mut prev_kind = None;
-    let mut total = 0usize;
-    let mut anchored_top = None;
-    let reveal = app.reveal_tool.take();
-    let mut tool_row = None;
-    let mut match_row = None;
-    for (idx, entry) in app.entries.iter_mut().enumerate() {
-        let kind = entry.kind;
-        opts.visit(entry);
-        let target = hit.filter(|hit| hit.entry == idx);
-        opts.reveal_output = target.is_some();
-        if let Some(hit) = target.filter(|_| jump) {
-            let row = if kind == EntryKind::User {
-                Prompt::new(&entry.text, width, prev_kind.is_some()).hit_row(hit)
-            } else {
-                let lines = entry_lines(entry, opts, prev_kind, idx == last_idx, &mut Vec::new());
-                hit.row(&lines, width)
-            };
-            match_row = Some(total + row);
-        }
-        if entry.section.is_some_and(|s| Some(s.id) == reveal) {
-            tool_row = Some(total + usize::from(tool_separator(prev_kind)));
-        }
-        let rows = wrapped_height(entry, width, opts, prev_kind, idx == last_idx);
-        if let Some(anchor) = app.anchor.filter(|anchor| anchor.entry == idx) {
-            anchored_top = Some(total + anchor.row.min(rows.saturating_sub(1)));
-        }
-        total += rows;
-        prev_kind = Some(kind);
-    }
-    let max_scroll = total.saturating_sub(height);
     let mut new_lines = 0;
-    if app.scroll > 0 {
-        if let (Some(anchor), Some(top)) = (app.anchor, anchored_top) {
-            // Apply wheel/key movement relative to the last visible row, not the growing tail.
-            let moved = top.saturating_add(anchor.scroll).saturating_sub(app.scroll);
-            app.scroll = max_scroll.saturating_sub(moved);
-            new_lines = anchor.new_lines;
-            if anchor.width == width && reveal.is_none() {
-                let previously_seen = anchor.height + anchor.scroll - anchor.new_lines;
-                new_lines = (total - top).saturating_sub(previously_seen);
-            }
-            new_lines = new_lines.min(app.scroll);
-        }
-        app.scroll = app.scroll.min(max_scroll);
-    }
-    if let Some(row) = tool_row {
-        let top = max_scroll - app.scroll;
-        if row < top || row >= top + height.saturating_sub(1) {
-            app.scroll = max_scroll.saturating_sub(row.saturating_sub(height / 4));
-            new_lines = new_lines.min(app.scroll);
-        }
-    }
-    if let Some(row) = match_row {
-        app.scroll = max_scroll.saturating_sub(row.saturating_sub(height / 2));
-        new_lines = new_lines.min(app.scroll);
-    }
-    // Only entries overlapping the visible rows are laid out again.
-    let bottom = total - app.scroll;
-    let top = bottom.saturating_sub(height);
-    let mut lines = Vec::new();
-    let mut actions = Vec::new();
-    let mut copy_rows = vec![CopyRow::Plain; height];
-    let mut skip = 0;
-    let mut position = 0;
-    let mut prev_kind = None;
-    app.anchor = None;
-    opts.section = None;
-    for (idx, entry) in app.entries.iter().enumerate() {
-        opts.visit(entry);
-        let rows = entry.height.map_or(0, |height| height.rows);
-        if position + rows > top {
-            if lines.is_empty() {
-                skip = top - position;
-                if total >= height {
-                    app.anchor = Some(ScrollAnchor {
-                        entry: idx,
-                        row: skip,
-                        scroll: app.scroll,
-                        width,
-                        height,
-                        new_lines,
-                    });
-                }
-            }
-            let mut entry_blocks = Vec::new();
+    if app.entries.is_empty() {
+        app.anchor = None;
+        app.scroll = 0;
+        let lines = empty_state_lines(app, width, height);
+        app.selection.render(
+            frame,
+            transcript_area,
+            lines,
+            0,
+            Vec::new(),
+            vec![CopyRow::Plain; height],
+        );
+    } else {
+        update_search(app, width, opts);
+        let hit = app.search.as_ref().and_then(|search| search.selected());
+        let jump = app.search.as_ref().is_some_and(|search| search.jump)
+            || app
+                .anchor
+                .is_none_or(|a| a.width != width || a.height != height);
+        let last_idx = app.entries.len().saturating_sub(1);
+        let mut prev_kind = None;
+        let mut total = 0usize;
+        let mut anchored_top = None;
+        let reveal = app.reveal_tool.take();
+        let mut tool_row = None;
+        let mut match_row = None;
+        for (idx, entry) in app.entries.iter_mut().enumerate() {
+            let kind = entry.kind;
+            opts.visit(entry);
             let target = hit.filter(|hit| hit.entry == idx);
             opts.reveal_output = target.is_some();
-            let rendered = if entry.kind == EntryKind::User {
-                let prompt = Prompt::new(&entry.text, width, prev_kind.is_some());
-                // Prompt rows are already wrapped, so only materialize the visible slice.
-                if position < top {
-                    skip = 0;
-                }
-                (position.max(top)..(position + rows).min(bottom))
-                    .map(|row| {
-                        let (line, copy) = prompt.render_row(row - position, target);
-                        copy_rows[row - top] = copy;
-                        line
-                    })
-                    .collect()
-            } else {
-                let mut rendered =
-                    entry_lines(entry, opts, prev_kind, idx == last_idx, &mut entry_blocks);
-                if let Some(hit) = target {
-                    hit.highlight(&mut rendered);
-                }
-                rendered
-            };
-            if let Some(section) = opts.section {
-                let button = match entry.kind {
-                    EntryKind::Tool => Some(usize::from(tool_separator(prev_kind))),
-                    EntryKind::ToolResult
-                    | EntryKind::Stdout
-                    | EntryKind::Stderr
-                    | EntryKind::Diff
-                        if section.collapsed =>
-                    {
-                        Some(0)
-                    }
-                    _ => None,
+            if let Some(hit) = target.filter(|_| jump) {
+                let row = if kind == EntryKind::User {
+                    Prompt::new(&entry.text, width, prev_kind.is_some()).hit_row(hit)
+                } else {
+                    let lines =
+                        entry_lines(entry, opts, prev_kind, idx == last_idx, &mut Vec::new());
+                    hit.row(&lines, width)
                 };
-                if let Some(line) = button {
-                    actions.push((lines.len() + line, TranscriptAction::ToggleTool(section.id)));
-                }
+                match_row = Some(total + row);
             }
-            actions.extend(
-                entry_blocks
-                    .into_iter()
-                    .map(|(line, code)| (lines.len() + line, TranscriptAction::Copy(code))),
-            );
-            lines.extend(rendered);
+            if entry.section.is_some_and(|s| Some(s.id) == reveal) {
+                tool_row = Some(total + usize::from(tool_separator(prev_kind)));
+            }
+            let rows = wrapped_height(entry, width, opts, prev_kind, idx == last_idx);
+            if let Some(anchor) = app.anchor.filter(|anchor| anchor.entry == idx) {
+                anchored_top = Some(total + anchor.row.min(rows.saturating_sub(1)));
+            }
+            total += rows;
+            prev_kind = Some(kind);
         }
-        position += rows;
-        prev_kind = Some(entry.kind);
-        if position >= bottom {
-            break;
+        let max_scroll = total.saturating_sub(height);
+        if app.scroll > 0 {
+            if let (Some(anchor), Some(top)) = (app.anchor, anchored_top) {
+                // Apply wheel/key movement relative to the last visible row, not the growing tail.
+                let moved = top.saturating_add(anchor.scroll).saturating_sub(app.scroll);
+                app.scroll = max_scroll.saturating_sub(moved);
+                new_lines = anchor.new_lines;
+                if anchor.width == width && reveal.is_none() {
+                    let previously_seen = anchor.height + anchor.scroll - anchor.new_lines;
+                    new_lines = (total - top).saturating_sub(previously_seen);
+                }
+                new_lines = new_lines.min(app.scroll);
+            }
+            app.scroll = app.scroll.min(max_scroll);
         }
-    }
-    let skip = u16::try_from(skip).unwrap_or(u16::MAX);
-    app.selection
-        .render(frame, transcript_area, lines, skip, actions, copy_rows);
-    if max_scroll > 0 {
-        let scrollbar = Scrollbar::new(ScrollbarOrientation::VerticalRight)
-            .begin_symbol(None)
-            .end_symbol(None)
-            .track_symbol(Some("│"))
-            .track_style(Style::new().fg(MUTED))
-            .thumb_symbol("┃")
-            .thumb_style(Style::new().fg(ACCENT));
-        let mut state = ScrollbarState::new(max_scroll + 1)
-            .viewport_content_length(height)
-            .position(top);
-        frame.render_stateful_widget(scrollbar, areas[1], &mut state);
+        if let Some(row) = tool_row {
+            let top = max_scroll - app.scroll;
+            if row < top || row >= top + height.saturating_sub(1) {
+                app.scroll = max_scroll.saturating_sub(row.saturating_sub(height / 4));
+                new_lines = new_lines.min(app.scroll);
+            }
+        }
+        if let Some(row) = match_row {
+            app.scroll = max_scroll.saturating_sub(row.saturating_sub(height / 2));
+            new_lines = new_lines.min(app.scroll);
+        }
+        // Only entries overlapping the visible rows are laid out again.
+        let bottom = total - app.scroll;
+        let top = bottom.saturating_sub(height);
+        let mut lines = Vec::new();
+        let mut actions = Vec::new();
+        let mut copy_rows = vec![CopyRow::Plain; height];
+        let mut skip = 0;
+        let mut position = 0;
+        let mut prev_kind = None;
+        app.anchor = None;
+        opts.section = None;
+        for (idx, entry) in app.entries.iter().enumerate() {
+            opts.visit(entry);
+            let rows = entry.height.map_or(0, |height| height.rows);
+            if position + rows > top {
+                if lines.is_empty() {
+                    skip = top - position;
+                    if total >= height {
+                        app.anchor = Some(ScrollAnchor {
+                            entry: idx,
+                            row: skip,
+                            scroll: app.scroll,
+                            width,
+                            height,
+                            new_lines,
+                        });
+                    }
+                }
+                let mut entry_blocks = Vec::new();
+                let target = hit.filter(|hit| hit.entry == idx);
+                opts.reveal_output = target.is_some();
+                let rendered = if entry.kind == EntryKind::User {
+                    let prompt = Prompt::new(&entry.text, width, prev_kind.is_some());
+                    // Prompt rows are already wrapped, so only materialize the visible slice.
+                    if position < top {
+                        skip = 0;
+                    }
+                    (position.max(top)..(position + rows).min(bottom))
+                        .map(|row| {
+                            let (line, copy) = prompt.render_row(row - position, target);
+                            copy_rows[row - top] = copy;
+                            line
+                        })
+                        .collect()
+                } else {
+                    let mut rendered =
+                        entry_lines(entry, opts, prev_kind, idx == last_idx, &mut entry_blocks);
+                    if let Some(hit) = target {
+                        hit.highlight(&mut rendered);
+                    }
+                    rendered
+                };
+                if let Some(section) = opts.section {
+                    let button = match entry.kind {
+                        EntryKind::Tool => Some(usize::from(tool_separator(prev_kind))),
+                        EntryKind::ToolResult
+                        | EntryKind::Stdout
+                        | EntryKind::Stderr
+                        | EntryKind::Diff
+                            if section.collapsed =>
+                        {
+                            Some(0)
+                        }
+                        _ => None,
+                    };
+                    if let Some(line) = button {
+                        actions
+                            .push((lines.len() + line, TranscriptAction::ToggleTool(section.id)));
+                    }
+                }
+                actions.extend(
+                    entry_blocks
+                        .into_iter()
+                        .map(|(line, code)| (lines.len() + line, TranscriptAction::Copy(code))),
+                );
+                lines.extend(rendered);
+            }
+            position += rows;
+            prev_kind = Some(entry.kind);
+            if position >= bottom {
+                break;
+            }
+        }
+        let skip = u16::try_from(skip).unwrap_or(u16::MAX);
+        app.selection
+            .render(frame, transcript_area, lines, skip, actions, copy_rows);
+        if max_scroll > 0 {
+            let scrollbar = Scrollbar::new(ScrollbarOrientation::VerticalRight)
+                .begin_symbol(None)
+                .end_symbol(None)
+                .track_symbol(Some("│"))
+                .track_style(Style::new().fg(MUTED))
+                .thumb_symbol("┃")
+                .thumb_style(Style::new().fg(ACCENT));
+            let mut state = ScrollbarState::new(max_scroll + 1)
+                .viewport_content_length(height)
+                .position(top);
+            frame.render_stateful_widget(scrollbar, areas[1], &mut state);
+        }
     }
 
     let input_title = if app.focused_tool.is_some() {
@@ -342,13 +363,13 @@ pub fn draw(frame: &mut Frame<'_>, app: &mut App) {
         width: areas[2].width.saturating_sub(2),
         height: input_rows,
     };
-    if app.approval.is_some() || app.focused_tool.is_some() || app.search.is_some() {
-        app.textarea.set_cursor_style(Style::default().fg(MUTED));
-    } else {
-        app.textarea
-            .set_cursor_style(Style::default().add_modifier(Modifier::REVERSED));
-    }
-    frame.render_widget(&app.textarea, input_area);
+    let cursor_style =
+        if app.approval.is_some() || app.focused_tool.is_some() || app.search.is_some() {
+            Style::default().fg(MUTED)
+        } else {
+            Style::default().add_modifier(Modifier::REVERSED)
+        };
+    app.input.render(frame, input_area, cursor_style);
 
     let (footer, color) = if app.approval.is_some() {
         (
@@ -369,7 +390,7 @@ pub fn draw(frame: &mut Frame<'_>, app: &mut App) {
                 app.scroll,
                 if app.active {
                     "Cancel"
-                } else if app.textarea.is_empty() {
+                } else if app.input.is_empty() {
                     "Quit"
                 } else {
                     "Clear"
@@ -397,8 +418,15 @@ pub fn draw(frame: &mut Frame<'_>, app: &mut App) {
             ),
         }
     };
-    if let Some(search) = app.search.as_ref().filter(|_| app.approval.is_none()) {
-        search.draw(frame, areas[3]);
+    if app.approval.is_none() {
+        if let Some(search) = app.search.as_mut() {
+            search.draw(frame, areas[3]);
+        } else {
+            frame.render_widget(
+                Paragraph::new(footer).style(Style::default().fg(color)),
+                areas[3],
+            );
+        }
     } else {
         frame.render_widget(
             Paragraph::new(footer).style(Style::default().fg(color)),
@@ -414,6 +442,128 @@ pub fn draw(frame: &mut Frame<'_>, app: &mut App) {
     if let Some(prompt) = app.approval.as_ref() {
         draw_approval_modal(frame, area, prompt, &mut app.approval_view);
     }
+}
+
+fn empty_state_lines(app: &App, width: u16, height: usize) -> Vec<Line<'static>> {
+    let max_width = usize::from(width);
+    if max_width == 0 || height == 0 {
+        return Vec::new();
+    }
+    let mut lines = Vec::new();
+    if height >= 6 {
+        lines.push(Line::raw(""));
+    }
+
+    let mut showed_workspace = false;
+    if app.mode == AgentMode::Agent {
+        if let Some(root) = app.workspace_root.as_deref() {
+            let prefix = "  Workspace  ";
+            if lines.len() < height && max_width > prefix.len() {
+                let raw = format_workspace_path(root);
+                let formatted = truncate_to_width(
+                    &super::app::display_inline_text(&raw),
+                    max_width - prefix.len(),
+                );
+                lines.push(Line::from(vec![
+                    Span::styled(prefix, Style::new().fg(MUTED)),
+                    Span::raw(formatted),
+                ]));
+                showed_workspace = true;
+            }
+        }
+    }
+
+    if !app.recent_sessions.is_empty() {
+        let gap = usize::from(showed_workspace && height >= 8);
+        if lines.len() + gap + 2 <= height {
+            if gap > 0 {
+                lines.push(Line::raw(""));
+            }
+            let heading = if max_width >= 32 {
+                Line::from(vec![
+                    Span::styled("  Recent sessions", Style::new().fg(ACCENT)),
+                    Span::styled("  /resume <id>", Style::new().fg(MUTED)),
+                ])
+            } else {
+                Line::styled(
+                    truncate_to_width("  Recent sessions", max_width),
+                    Style::new().fg(ACCENT),
+                )
+            };
+            lines.push(heading);
+
+            let remaining = height.saturating_sub(lines.len());
+            let show_hint = remaining >= 2;
+            let session_slots = if show_hint { remaining - 1 } else { remaining }.min(5);
+
+            for session in app.recent_sessions.iter().take(session_slots) {
+                let id_raw = super::app::display_inline_text(&session.id);
+                let id_budget = max_width.saturating_sub(2);
+                let id = truncate_to_width(&id_raw, id_budget);
+                let used = 2 + Span::raw(id.as_str()).width();
+                let mut spans = vec![Span::raw("  "), Span::styled(id, Style::new().fg(ACCENT))];
+                if max_width > used + 2 {
+                    let preview_raw = if session.preview.is_empty() {
+                        "(empty)".to_owned()
+                    } else {
+                        super::app::display_inline_text(&session.preview)
+                    };
+                    let preview = truncate_to_width(&preview_raw, max_width - used - 2);
+                    spans.push(Span::raw("  "));
+                    spans.push(Span::styled(preview, Style::new().fg(MUTED)));
+                }
+                lines.push(Line::from(spans));
+            }
+
+            if show_hint && lines.len() < height {
+                let hint = truncate_to_width("  /resume latest · /sessions", max_width);
+                lines.push(Line::styled(hint, Style::new().fg(MUTED)));
+            }
+        }
+    }
+
+    lines
+}
+
+fn format_workspace_path(path: &std::path::Path) -> String {
+    #[cfg(windows)]
+    let home = std::env::var_os("USERPROFILE").map(std::path::PathBuf::from);
+    #[cfg(not(windows))]
+    let home = std::env::var_os("HOME").map(std::path::PathBuf::from);
+    if let Some(home) = home.filter(|h| !h.as_os_str().is_empty()) {
+        if let Ok(rel) = path.strip_prefix(&home) {
+            if rel.as_os_str().is_empty() {
+                return "~".to_owned();
+            }
+            return format!("~{}{}", std::path::MAIN_SEPARATOR, rel.display());
+        }
+    }
+    path.display().to_string()
+}
+
+fn truncate_to_width(text: &str, max_width: usize) -> String {
+    if max_width == 0 {
+        return String::new();
+    }
+    if Span::raw(text).width() <= max_width {
+        return text.to_owned();
+    }
+    if max_width == 1 {
+        return "…".to_owned();
+    }
+    let mut out = String::new();
+    let mut used = 0usize;
+    let limit = max_width - 1;
+    for glyph in Span::raw(text).styled_graphemes(Style::default()) {
+        let gw = Span::raw(glyph.symbol).width();
+        if used + gw > limit {
+            break;
+        }
+        out.push_str(glyph.symbol);
+        used += gw;
+    }
+    out.push('…');
+    out
 }
 
 fn draw_attachments(frame: &mut Frame<'_>, area: Rect, app: &App) {
@@ -2510,5 +2660,106 @@ mod tests {
             rendered.contains("! Session persistence failed"),
             "{rendered}"
         );
+    }
+
+    #[test]
+    fn prompt_input_soft_wraps_scrolls_and_navigates_before_history() {
+        let mut app = App::new("local".into(), "bash".into());
+        app.paste("previous");
+        assert_eq!(
+            app.key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)),
+            super::super::app::Action::Submit
+        );
+        let _ = app.take_input();
+
+        // Width 20 -> input_width 18, height 15 -> max_input_rows 5.
+        let mut terminal = Terminal::new(TestBackend::new(20, 15)).unwrap();
+        let long_prompt = "alpha beta gamma delta epsilon zeta eta theta iota kappa lambda mu";
+        app.paste(long_prompt);
+        terminal.draw(|frame| draw(frame, &mut app)).unwrap();
+        let rendered = screen(&terminal);
+        assert!(rendered.contains("alpha beta"), "{rendered}");
+        assert!(
+            rendered.contains("lambda") && rendered.contains("mu"),
+            "{rendered}"
+        );
+
+        // Overlong prompt exceeds max_input_rows (5) and scrolls vertically keeping tail visible.
+        app.paste(" one two three four five six seven eight nine ten eleven twelve");
+        terminal.draw(|frame| draw(frame, &mut app)).unwrap();
+        let scrolled = screen(&terminal);
+        assert!(scrolled.contains("twelve"), "{scrolled}");
+        assert!(!scrolled.contains("alpha beta"), "{scrolled}");
+
+        // Up moves within wrapped visual rows before pulling input history.
+        app.set_input_text("first second third fourth");
+        terminal.draw(|frame| draw(frame, &mut app)).unwrap();
+        app.key(KeyEvent::new(KeyCode::Up, KeyModifiers::NONE));
+        assert_eq!(app.input_text(), "first second third fourth");
+        app.key(KeyEvent::new(KeyCode::Up, KeyModifiers::NONE));
+        assert_eq!(app.input_text(), "previous");
+    }
+
+    #[test]
+    fn empty_state_shows_workspace_and_recent_sessions_until_first_entry() {
+        use std::path::PathBuf;
+
+        use crate::agent::session::SessionSummary;
+
+        let mut app = App::new("local".into(), "bash".into());
+        app.workspace_root = Some(PathBuf::from("/tmp/example-project"));
+        app.recent_sessions = vec![
+            SessionSummary {
+                id: "20261220T120000Z".into(),
+                path: PathBuf::from("/tmp/s1.jsonl"),
+                created_at: 2,
+                workspace: Some("/tmp/example-project".into()),
+                model: Some("local".into()),
+                mode: Some(AgentMode::Agent),
+                message_count: 4,
+                preview: "Fix parser bug".into(),
+            },
+            SessionSummary {
+                id: "20261219T120000Z".into(),
+                path: PathBuf::from("/tmp/s2.jsonl"),
+                created_at: 1,
+                workspace: Some("/tmp/example-project".into()),
+                model: Some("local".into()),
+                mode: Some(AgentMode::Agent),
+                message_count: 2,
+                preview: String::new(),
+            },
+        ];
+
+        let mut terminal = Terminal::new(TestBackend::new(80, 20)).unwrap();
+        terminal.draw(|frame| draw(frame, &mut app)).unwrap();
+        let rendered = screen(&terminal);
+        assert!(rendered.contains("Workspace"), "{rendered}");
+        assert!(rendered.contains("/tmp/example-project"), "{rendered}");
+        assert!(rendered.contains("Recent sessions"), "{rendered}");
+        assert!(rendered.contains("20261220T120000Z"), "{rendered}");
+        assert!(rendered.contains("Fix parser bug"), "{rendered}");
+        assert!(rendered.contains("(empty)"), "{rendered}");
+        assert!(rendered.contains("/resume latest"), "{rendered}");
+
+        // Chat mode omits the workspace line.
+        app.mode = AgentMode::Chat;
+        terminal.draw(|frame| draw(frame, &mut app)).unwrap();
+        let chat = screen(&terminal);
+        assert!(!chat.contains("Workspace"), "{chat}");
+        assert!(chat.contains("Recent sessions"), "{chat}");
+
+        // Narrow terminal renders without panicking.
+        app.mode = AgentMode::Agent;
+        let mut narrow = Terminal::new(TestBackend::new(20, 7)).unwrap();
+        narrow.draw(|frame| draw(frame, &mut app)).unwrap();
+        assert!(screen(&narrow).contains("CYPHER"));
+
+        // First transcript entry replaces the empty state immediately.
+        app.push(EntryKind::User, "hello".into());
+        terminal.draw(|frame| draw(frame, &mut app)).unwrap();
+        let active = screen(&terminal);
+        assert!(!active.contains("Recent sessions"), "{active}");
+        assert!(active.contains("hello"), "{active}");
     }
 }

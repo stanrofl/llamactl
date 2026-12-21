@@ -99,7 +99,7 @@ impl<'a> Prompt<'a> {
 }
 
 // Retain whitespace at word breaks so selection can reconstruct the original line.
-fn wrap_row(text: &str, limit: usize) -> (usize, usize) {
+pub(super) fn wrap_row(text: &str, limit: usize) -> (usize, usize) {
     let mut bytes = 0;
     let mut columns = 0;
     let mut word_break = None;

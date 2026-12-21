@@ -1,4 +1,5 @@
 pub mod app;
+mod input;
 mod prompt;
 mod search;
 mod selection;
@@ -279,6 +280,8 @@ where
         .with_mode(mode)
         .with_sandbox_mode(sandbox_mode)
         .with_context_window(agent.context_window().unwrap_or(0));
+    app.workspace_root = Some(state.workspace.root.clone());
+    refresh_recent_sessions(&mut app, state);
     app.current_tokens = current_tokens;
     app.persistence_failed = persistence_failed;
     if !history_snapshot.is_empty() {
@@ -502,19 +505,12 @@ async fn submit(
                 app.current_tokens = locked.current_tokens();
                 app.clear();
                 sync_session_persistence(app, &mut locked);
+                refresh_recent_sessions(app, state);
                 return SubmitOutcome::None;
             }
             "/quit" => return SubmitOutcome::Quit,
             "/thinking" => {
                 app.toggle_thinking();
-                app.push(
-                    EntryKind::Status,
-                    if app.thinking_collapsed {
-                        "Thinking blocks collapsed".to_owned()
-                    } else {
-                        "Thinking blocks expanded".to_owned()
-                    },
-                );
                 return SubmitOutcome::None;
             }
             "/mouse" => {
@@ -526,14 +522,11 @@ async fn submit(
                 let target = copy_target(&session.lock().await.history, want_code);
                 match target {
                     Some(text) if !text.is_empty() => copy_text(app, &text),
-                    _ => app.push(
-                        EntryKind::Status,
-                        if want_code {
-                            "No assistant code block to copy".to_owned()
-                        } else {
-                            "No assistant message to copy".to_owned()
-                        },
-                    ),
+                    _ => app.notify(if want_code {
+                        "No assistant code block to copy".into()
+                    } else {
+                        "No assistant message to copy".into()
+                    }),
                 }
                 return SubmitOutcome::None;
             }
@@ -636,10 +629,7 @@ async fn submit(
                         Ok((rel, text)) => {
                             let bytes = text.len();
                             app.pending_attachments.push((rel.clone(), text));
-                            app.push(
-                                EntryKind::Status,
-                                format!("Attached {rel} ({bytes} bytes) for next message"),
-                            );
+                            app.notify(format!("Attached {rel} ({bytes} bytes) for next message"));
                         }
                         Err(err) => app.push(EntryKind::Error, format!("Attach failed: {err:#}")),
                     }
@@ -768,7 +758,7 @@ async fn submit(
                     }
                 };
                 let Some(prev_prompt) = prev_prompt else {
-                    app.push(EntryKind::Status, "Nothing to retry".to_owned());
+                    app.notify("Nothing to retry".into());
                     return SubmitOutcome::None;
                 };
                 let (history, tokens) = {
@@ -789,10 +779,7 @@ async fn submit(
                     locked.rewind_last_user_turn()
                 };
                 let Some(prev_prompt) = prev_prompt else {
-                    app.push(
-                        EntryKind::Status,
-                        "No previous user prompt to edit".to_owned(),
-                    );
+                    app.notify("No previous user prompt to edit".into());
                     return SubmitOutcome::None;
                 };
                 let (history, tokens) = {
@@ -805,11 +792,8 @@ async fn submit(
                     .context
                     .map(|ctx| ctx.attachments)
                     .unwrap_or_default();
-                app.set_textarea_text(&prev_prompt.content);
-                app.push(
-                    EntryKind::Status,
-                    "Loaded previous prompt into input".to_owned(),
-                );
+                app.set_input_text(&prev_prompt.content);
+                app.notify("Loaded previous prompt into input".into());
                 {
                     let mut locked = session.lock().await;
                     sync_session_persistence(app, &mut locked);
@@ -822,7 +806,7 @@ async fn submit(
                     locked.rewind_last_user_turn()
                 };
                 if undone.is_none() {
-                    app.push(EntryKind::Status, "Nothing to undo".to_owned());
+                    app.notify("Nothing to undo".into());
                     return SubmitOutcome::None;
                 }
                 let (history, tokens) = {
@@ -831,10 +815,13 @@ async fn submit(
                 };
                 app.reload_from_history(&history);
                 app.current_tokens = tokens;
-                app.push(EntryKind::Status, "Removed last turn".to_owned());
+                app.notify("Removed last turn".into());
                 {
                     let mut locked = session.lock().await;
                     sync_session_persistence(app, &mut locked);
+                }
+                if app.entries.is_empty() {
+                    refresh_recent_sessions(app, state);
                 }
                 return SubmitOutcome::None;
             }
@@ -986,6 +973,27 @@ fn start_turn(
         }
     });
     SubmitOutcome::Turn((token, handle))
+}
+
+fn refresh_recent_sessions(app: &mut App, state: &TuiState) {
+    const LIMIT: usize = 5;
+    let Some(dir) = state.sessions_dir.as_ref() else {
+        app.recent_sessions.clear();
+        return;
+    };
+    let all = list_sessions(dir).unwrap_or_default();
+    let ws = state.workspace.root.display().to_string();
+    let matching: Vec<_> = all
+        .iter()
+        .filter(|s| s.workspace.as_deref() == Some(ws.as_str()))
+        .take(LIMIT)
+        .cloned()
+        .collect();
+    app.recent_sessions = if matching.is_empty() {
+        all.into_iter().take(LIMIT).collect()
+    } else {
+        matching
+    };
 }
 
 fn sync_session_persistence(app: &mut App, session: &mut Session) {
@@ -1687,8 +1695,84 @@ mod tests {
             .unwrap()
             .unwrap();
         assert!(session.lock().await.history.is_empty());
-        assert_eq!(app.entries.len(), 1);
-        assert_eq!(app.entries[0].text, "Conversation cleared");
+        assert!(app.entries.is_empty());
+        assert!(app
+            .notice
+            .as_ref()
+            .is_some_and(|(msg, _)| msg == "Conversation cleared"));
+    }
+
+    #[tokio::test]
+    async fn ephemeral_commands_use_transient_notices_while_config_changes_stay_in_transcript() {
+        let temp = crate::test_support::TempWorkspace::new();
+        fs::write(temp.0.join("notes.txt"), "hello").unwrap();
+        let (agent, session) = idle_agent();
+        let mut app = App::new("local".into(), "bash".into());
+        let mut state = test_state();
+        state.workspace.root = temp.0.clone();
+        let (events, _receiver) = mpsc::channel(8);
+
+        for (cmd, expected) in [
+            ("/thinking", "Thinking blocks expanded"),
+            ("/copy", "No assistant message to copy"),
+            ("/attach notes.txt", "Attached notes.txt (5 bytes)"),
+            ("/retry", "Nothing to retry"),
+            ("/edit", "No previous user prompt to edit"),
+            ("/undo", "Nothing to undo"),
+            ("/clear", "Conversation cleared"),
+        ] {
+            app.set_input_text(cmd);
+            super::submit(&mut app, &agent, &session, &events, &mut state).await;
+            assert!(
+                app.entries.is_empty(),
+                "{cmd} should not add transcript entries"
+            );
+            assert!(
+                app.notice
+                    .as_ref()
+                    .is_some_and(|(msg, _)| msg.contains(expected)),
+                "{cmd}: got {:?}",
+                app.notice
+            );
+        }
+
+        // /edit and /undo with a turn present also notify instead of pushing status entries.
+        session
+            .lock()
+            .await
+            .push_message(Message::User("hi".into()));
+        app.set_input_text("/edit");
+        super::submit(&mut app, &agent, &session, &events, &mut state).await;
+        assert!(app.entries.is_empty());
+        assert!(app
+            .notice
+            .as_ref()
+            .is_some_and(|(msg, _)| msg == "Loaded previous prompt into input"));
+
+        session
+            .lock()
+            .await
+            .push_message(Message::User("again".into()));
+        app.set_input_text("/undo");
+        super::submit(&mut app, &agent, &session, &events, &mut state).await;
+        assert!(app.entries.is_empty());
+        assert!(app
+            .notice
+            .as_ref()
+            .is_some_and(|(msg, _)| msg == "Removed last turn"));
+
+        // Persistent context/settings changes stay in the transcript.
+        for (cmd, expected) in [
+            ("/model other", "Model switched to other"),
+            ("/sandbox read-only", "Sandbox mode set to read-only"),
+        ] {
+            app.set_input_text(cmd);
+            super::submit(&mut app, &agent, &session, &events, &mut state).await;
+            assert!(app
+                .entries
+                .iter()
+                .any(|e| e.kind == EntryKind::Status && e.text.contains(expected)));
+        }
     }
 
     struct GuardedTool(AtomicUsize);
@@ -1826,7 +1910,7 @@ mod tests {
             ("/edit", "1 attached: old.txt"),
             ("/clear", ""),
         ] {
-            app.set_textarea_text(cmd);
+            app.set_input_text(cmd);
             super::submit(&mut app, &agent, &session, &events, &mut state).await;
             terminal.draw(|frame| ui::draw(frame, &mut app)).unwrap();
             let row: String = (0..50)
@@ -2225,5 +2309,77 @@ mod tests {
             .unwrap()
             .unwrap();
         assert!(!app3.persistence_failed);
+    }
+
+    #[tokio::test]
+    async fn empty_state_prefers_current_workspace_sessions_and_refreshes_on_clear() {
+        let temp = crate::test_support::TempWorkspace::new();
+        let other = crate::test_support::TempWorkspace::new();
+        let sessions_dir = temp.0.join("sessions");
+
+        let mut other_session = Session::new("sys", ToolRegistry::default()).with_persistence(
+            sessions_dir.clone(),
+            Some(other.0.clone()),
+            Some("local".into()),
+        );
+        other_session.push_message(Message::User("other workspace task".into()));
+
+        let mut ws_session = Session::new("sys", ToolRegistry::default()).with_persistence(
+            sessions_dir.clone(),
+            Some(temp.0.clone()),
+            Some("local".into()),
+        );
+        ws_session.push_message(Message::User("current workspace task".into()));
+
+        let (agent, session) = idle_agent();
+        let mut state = test_state();
+        state.workspace.root = temp.0.clone();
+        state.sessions_dir = Some(sessions_dir.clone());
+        let (sender, driver) =
+            spawn_driver_with_state(agent, session.clone(), no_approvals(), state);
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        send_key(&sender, KeyCode::Esc);
+
+        let app = tokio::time::timeout(Duration::from_secs(3), driver)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_eq!(app.workspace_root.as_deref(), Some(temp.0.as_path()));
+        assert_eq!(app.recent_sessions.len(), 1);
+        assert_eq!(app.recent_sessions[0].preview, "current workspace task");
+
+        // Running /clear refreshes recent_sessions so newly persisted turns appear immediately.
+        let mut live_session = Session::new("sys", ToolRegistry::default()).with_persistence(
+            sessions_dir.clone(),
+            Some(temp.0.clone()),
+            Some("local".into()),
+        );
+        live_session.push_message(Message::User("just finished task".into()));
+        let (agent2, _) = idle_agent();
+        let mut state2 = test_state();
+        state2.workspace.root = temp.0.clone();
+        state2.sessions_dir = Some(sessions_dir);
+        let (sender2, driver2) = spawn_driver_with_state(
+            agent2,
+            Arc::new(Mutex::new(live_session)),
+            no_approvals(),
+            state2,
+        );
+        submit(&sender2, "/clear");
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        send_key(&sender2, KeyCode::Esc);
+
+        let app2 = tokio::time::timeout(Duration::from_secs(3), driver2)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert!(app2.entries.is_empty());
+        assert_eq!(app2.recent_sessions.len(), 2);
+        assert!(app2
+            .recent_sessions
+            .iter()
+            .any(|s| s.preview == "just finished task"));
     }
 }

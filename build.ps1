@@ -1,7 +1,7 @@
 # Build script for llamactl and cypher
 # Usage:
 #   .\build.ps1           - Build binaries
-#   .\build.ps1 -Release  - Build and install binaries to $HOME/bin
+#   .\build.ps1 -Release  - Build and install binaries to %LOCALAPPDATA%\Programs\llamactl
 
 param (
     [switch]$Release
@@ -29,7 +29,15 @@ $BinaryName = "llamactl.exe"
 
 $OutputDir = $ProjectRoot
 if ($Release) {
-    $OutputDir = Join-Path $HOME "bin"
+    $localAppData = $env:LOCALAPPDATA
+    if ([string]::IsNullOrWhiteSpace($localAppData)) {
+        $localAppData = [Environment]::GetFolderPath("LocalApplicationData")
+    }
+    if ([string]::IsNullOrWhiteSpace($localAppData)) {
+        Write-Host "Error: LOCALAPPDATA is not set; cannot determine the release directory." -ForegroundColor Red
+        exit 1
+    }
+    $OutputDir = Join-Path (Join-Path $localAppData "Programs") "llamactl"
     if (-not (Test-Path -LiteralPath $OutputDir)) {
         New-Item -ItemType Directory -Path $OutputDir -Force | Out-Null
     }
@@ -136,3 +144,23 @@ Write-Host ""
 Write-Host "Build successful!" -ForegroundColor Green
 Write-Host "llamactl binary: $OutputPath" -ForegroundColor Cyan
 Write-Host "cypher binary:   $cypherOutput" -ForegroundColor Cyan
+
+if ($Release) {
+    $normalizedOut = $OutputDir.Trim().TrimEnd('\', '/')
+    $inPath = $false
+    foreach ($entry in ($env:PATH -split ';')) {
+        $normalizedEntry = $entry.Trim().TrimEnd('\', '/')
+        if (-not [string]::IsNullOrEmpty($normalizedEntry) -and $normalizedEntry -ieq $normalizedOut) {
+            $inPath = $true
+            break
+        }
+    }
+    if (-not $inPath) {
+        Write-Host ""
+        Write-Host "Note: $OutputDir is not in your PATH." -ForegroundColor Yellow
+        Write-Host "To run llamactl and cypher from anywhere, add it to your User PATH and restart your terminal:" -ForegroundColor Yellow
+        Write-Host "  `$userPath = [string][Environment]::GetEnvironmentVariable('Path', 'User')" -ForegroundColor Gray
+        Write-Host "  `$updated = if ([string]::IsNullOrWhiteSpace(`$userPath)) { '$OutputDir' } else { (`$userPath.TrimEnd(';') + ';$OutputDir') }" -ForegroundColor Gray
+        Write-Host "  [Environment]::SetEnvironmentVariable('Path', `$updated, 'User')" -ForegroundColor Gray
+    }
+}

@@ -1,26 +1,33 @@
 # llamactl
 
-A CLI tool for installing, updating, and running [llama.cpp](https://github.com/ggerganov/llama.cpp) (`llama-server`) and [Splash](https://github.com/incoai/splash) (`splash`) with preset model profiles or custom Hugging Face models, and launching [`cypher`](./cypher/README.md) against managed servers.
+A CLI tool for installing, updating, and running [llama.cpp](https://github.com/ggml-org/llama.cpp) (`llama-server`) and [Splash](https://github.com/incoai/splash) (`splash`, Apple Silicon only) with preset model profiles or custom Hugging Face models, and launching [`cypher`](./cypher/README.md) against managed servers.
 
 ## Quickstart
 
-Requires Go 1.21+, Rust (stable, `edition = "2021"`), Git, CMake, a C/C++ toolchain, Metal or CUDA, and OpenSSL 3.0+ (see [Build & Install](./docs/build.md#prerequisites) for full platform and Splash requirements).
+- **Building `llamactl` & `cypher`:** Go 1.21+ and stable Rust (`edition = "2021"`). On Windows, MSVC C++ build tools are also required by Rust's linker.
+- **Installing `llama.cpp` (`llamactl install`):** Git, CMake, a C/C++ toolchain, and OpenSSL 3.0+ development files. The GPU backend is auto-detected (Metal on Apple Silicon, Vulkan on Windows/Linux when a GPU and Vulkan SDK are present, CPU fallback otherwise; pass `--backend cuda` for NVIDIA CUDA).
+- **Running `cypher` in agent mode:** `bash` (macOS/Linux) or PowerShell 7 `pwsh` (Windows).
 
-1. **Build `llamactl` and `cypher`:**
+See [Build & Install](./docs/build.md#prerequisites) for full platform and Splash requirements.
+
+1. **Build and install `llamactl` and `cypher`:**
 
    ```sh
-   # macOS and Linux (pass --release to install both into $HOME/bin)
-   ./build.sh
+   # macOS and Linux (installs both into $HOME/bin; omit --release to build in the repo root)
+   ./build.sh --release
    ```
 
    ```powershell
-   # Windows PowerShell (pass -Release to install both into $HOME/bin)
-   .\build.ps1
+   # Windows PowerShell (installs both into %LOCALAPPDATA%\Programs\llamactl; omit -Release to build in the repo root)
+   .\build.ps1 -Release
    ```
 
-2. **Install the inference engines:**
+   Both scripts print a hint if the release install directory is not yet on your `PATH`. If you omit `--release` / `-Release`, invoke `./llamactl` or `.\llamactl.exe` directly from the repository root.
+
+2. **Install the inference engine(s):**
 
    ```sh
+   # Installs llama.cpp (and Splash on Apple Silicon)
    llamactl install
    ```
 

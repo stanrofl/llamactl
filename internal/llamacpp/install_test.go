@@ -280,7 +280,7 @@ func TestInstallLlamaCPPClonesAndBuilds(t *testing.T) {
 		t.Fatal(err)
 	}
 	want := []commandInvocation{
-		{name: "git", args: []string{"clone", "--branch", "master", "--single-branch", "https://github.com/ggerganov/llama.cpp.git", paths.repoDir}},
+		{name: "git", args: []string{"clone", "--branch", "master", "--single-branch", "https://github.com/ggml-org/llama.cpp.git", paths.repoDir}},
 		{name: "git", args: []string{"-C", paths.repoDir, "switch", "master"}},
 		{name: "cmake", args: plan.configureArgs},
 		{name: "cmake", args: plan.buildArgs},

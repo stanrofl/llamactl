@@ -1,6 +1,6 @@
 # llamactl
 
-A CLI tool for installing, updating, and running [llama.cpp](https://github.com/ggerganov/llama.cpp) (`llama-server`) and [Splash](https://github.com/incoai/splash) (`splash`, Apple Silicon only) with preset model profiles or custom Hugging Face models, and launching [`cypher`](./cypher/README.md) against managed servers.
+A CLI tool for installing, updating, and running [llama.cpp](https://github.com/ggml-org/llama.cpp) (`llama-server`) and [Splash](https://github.com/incoai/splash) (`splash`, Apple Silicon only) with preset model profiles or custom Hugging Face models, and launching [`cypher`](./cypher/README.md) against managed servers.
 
 ## Quickstart
 

@@ -18,7 +18,7 @@ Options can appear before or after the profile name, and `--flag=value` syntax i
 
 Pass a preset profile name to start an inference server with pre-configured model and sampling settings (profiles default to `llama.cpp`; profiles with Splash support use `splash` on Apple Silicon):
 
-- `agentic` (`llama.cpp`)
+- `agentic` (uses `splash` on Apple Silicon, `llama.cpp` elsewhere)
 - `thinking` (uses `splash` on Apple Silicon, `llama.cpp` elsewhere)
 - `voice` (`llama.cpp`)
 - `writing` (`llama.cpp`)

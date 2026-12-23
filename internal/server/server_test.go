@@ -300,19 +300,23 @@ func TestBuildArgsSupportsLlamaCPPKVCacheOverrides(t *testing.T) {
 }
 
 func TestBuildArgsScopesSpeculativeDecodingToProfiles(t *testing.T) {
-	for _, profile := range []string{"agentic", "voice"} {
-		mtpArgs := buildArgsForConfig(modelConfigs[profile], 4096, 0.7, 9000, "", false, false, "")
-		if !hasArgPair(mtpArgs, "--spec-type", "draft-mtp") || !hasArgPair(mtpArgs, "--spec-draft-n-max", "2") {
-			t.Fatalf("expected MTP flags for %s profile: %v", profile, mtpArgs)
-		}
+	mtpArgs := buildArgsForConfig(modelConfigs["voice"], 4096, 0.7, 9000, "", false, false, "")
+	if !hasArgPair(mtpArgs, "--spec-type", "draft-mtp") || !hasArgPair(mtpArgs, "--spec-draft-n-max", "2") {
+		t.Fatalf("expected MTP flags for voice profile: %v", mtpArgs)
 	}
 
-	thinkingArgs := buildArgsForConfig(modelConfigs["thinking"], 4096, 1.0, 9000, "", false, false, "")
-	if !hasArgPair(thinkingArgs, "--spec-type", "draft-dflash2") || !hasArgPair(thinkingArgs, "--spec-draft-n-max", "15") {
-		t.Fatalf("expected DFlash2 flags for thinking profile: %v", thinkingArgs)
-	}
-	if !hasArgPair(thinkingArgs, "--spec-draft-hf", modelConfigs["thinking"].SDModel) {
-		t.Fatalf("expected configured DFlash2 draft model for thinking profile: %v", thinkingArgs)
+	for _, profile := range []string{"agentic", "thinking"} {
+		dflash2Args := buildArgsForConfig(modelConfigs[profile], 4096, 1.0, 9000, "", false, false, "")
+		if !hasArgPair(dflash2Args, "--spec-type", "draft-dflash2") || !hasArgPair(dflash2Args, "--spec-draft-n-max", "15") {
+			t.Fatalf("expected DFlash2 flags for %s profile: %v", profile, dflash2Args)
+		}
+		if profile == "thinking" {
+			if !hasArgPair(dflash2Args, "--spec-draft-hf", modelConfigs["thinking"].SDModel) {
+				t.Fatalf("expected configured DFlash2 draft model for thinking profile: %v", dflash2Args)
+			}
+		} else if hasArg(dflash2Args, "--spec-draft-hf") {
+			t.Fatalf("did not expect --spec-draft-hf for %s profile: %v", profile, dflash2Args)
+		}
 	}
 
 	writingArgs := buildArgsForConfig(modelConfigs["writing"], 4096, 1.0, 9000, "", false, false, "")
@@ -360,7 +364,7 @@ func TestPrintRuntimeInfoIncludesVersionAndFlags(t *testing.T) {
 
 func TestPresetEngineAssignments(t *testing.T) {
 	wantPreferSplash := map[string]bool{
-		"agentic":  false,
+		"agentic":  true,
 		"thinking": true,
 		"voice":    false,
 		"writing":  false,

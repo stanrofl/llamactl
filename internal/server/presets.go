@@ -63,14 +63,14 @@ var modelConfigs = map[string]ModelConfig{
 		Splash:      &SplashConfig{}, // use Splash defaults on Apple Silicon
 	},
 	"thinking": {
-		Model:       "AtomicChat/Muse-Glimmer-1.5-30B-Uncensored-GGUF:Q4_K_M",
+		Model:       "mrfakename/Muse-Glimmer-1.5-30B-abliterated-GGUF:INT4-Q4_K",
 		ContextSize: defaultContextSize,
 		Temperature: defaultTemperature,
 		TopK:        intPtr(64),
 		TopP:        floatPtr(0.95),
 		MinP:        floatPtr(0.0),
 		SpecDecode:  "DFlash2",
-		SDModel:     "unsloth/Muse-Glimmer-1.5-30B-GGUF:Q4_K_M",
+		SDModel:     "meta-models/Muse-Glimmer-1.5-30B-GGUF:INT4-Q4_K",
 		LoadMode:    "mlock",
 		LazyMode:    "off",
 		Splash:      &SplashConfig{}, // use Splash defaults on Apple Silicon

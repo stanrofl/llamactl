@@ -60,7 +60,10 @@ var modelConfigs = map[string]ModelConfig{
 		SpecDecode:  "DFlash2",
 		LoadMode:    "mlock",
 		LazyMode:    "off",
-		Splash:      &SplashConfig{}, // use Splash defaults on Apple Silicon
+		Splash: &SplashConfig{
+			KVFormat:    "bf16",
+			Activations: "bf16",
+		},
 	},
 	"thinking": {
 		Model:       "spellbreak/Muse-Glimmer-1.5-30B-uncensored-GGUF:Q4_K_M",

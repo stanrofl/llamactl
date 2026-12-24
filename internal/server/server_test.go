@@ -495,6 +495,21 @@ func TestBuildSplashArgsForConfig(t *testing.T) {
 		t.Errorf("did not expect --reasoning-effort when disableReasoning is false: %v", multimodalArgs)
 	}
 
+	agenticArgs := buildSplashArgsForConfig(modelConfigs["agentic"], 262144, 1.0, 8888, "", false, false)
+	for flag, value := range map[string]string{
+		"--kv-format":   "bf16",
+		"--activations": "bf16",
+	} {
+		if !hasArgPair(agenticArgs, flag, value) {
+			t.Errorf("expected %s %s in splash args for agentic: %v", flag, value, agenticArgs)
+		}
+	}
+	for _, splashFlag := range []string{"--cached-states", "--disable-ane"} {
+		if hasArg(agenticArgs, splashFlag) {
+			t.Errorf("did not expect %s in splash args for agentic: %v", splashFlag, agenticArgs)
+		}
+	}
+
 	thinkingArgs := buildSplashArgsForConfig(modelConfigs["thinking"], 262144, 1.0, 8888, "", false, false)
 	for _, splashFlag := range []string{"--kv-format", "--cached-states", "--activations", "--disable-ane"} {
 		if hasArg(thinkingArgs, splashFlag) {

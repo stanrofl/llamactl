@@ -36,6 +36,7 @@ If options are provided without a profile name or `--model` (for example, `llama
 | `--ctx <number>` | Override context size |
 | `--temp <number>` | Override sampling temperature |
 | `--template <path>` | Path to a custom Jinja chat template file |
+| `--lora <path-or-repo>` | LoRA adapter to apply at runtime: local `.gguf` file for `llama.cpp`; local PEFT directory (containing `adapter_config.json`) or Hugging Face repo (`org/repo[:subpath]`) for `splash` |
 | `--multimodal` | Enable multimodal projection (`mmproj` / vision is disabled by default) |
 | `--disable-reasoning` | Disable model reasoning (`--reasoning off` / `--reasoning-effort none`) |
 | `--ephemeral` | Stop the server started by this `llamactl cypher` command when it exits (verifies launch ownership so a replacement server is never stopped) |
@@ -58,6 +59,12 @@ llamactl thinking --verbose
 
 # Launch a custom Hugging Face model with generic server defaults
 llamactl --model unsloth/gemma-4-26B-A4B-it-qat-GGUF:UD-Q4_K_XL --ctx 32768 --temp 0.7
+
+# Apply a local GGUF LoRA adapter on llama.cpp
+llamactl agentic --engine llama.cpp --lora ./abliteration-lora.gguf
+
+# Apply a PEFT LoRA adapter (local directory or Hugging Face repo) on splash
+llamactl agentic --engine splash --lora org/my-peft-lora
 
 # Stop the background server on the default port (8888)
 llamactl stop

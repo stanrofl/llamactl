@@ -28,6 +28,7 @@ type CLIParams struct {
 	Temperature      *float64
 	Verbose          bool
 	TemplatePath     *string
+	Lora             string
 	Multimodal       bool
 	DisableReasoning bool
 	Version          string
@@ -97,6 +98,11 @@ func run(params CLIParams) (LaunchResult, error) {
 		return LaunchResult{}, err
 	}
 
+	lora := strings.TrimSpace(params.Lora)
+	if err := validateLoraForEngine(selectedEngine, lora); err != nil {
+		return LaunchResult{}, err
+	}
+
 	var binary string
 	var prefixArgs []string
 	switch selectedEngine {
@@ -137,16 +143,16 @@ func run(params CLIParams) (LaunchResult, error) {
 	switch selectedEngine {
 	case EngineSplash:
 		if customModel != "" {
-			args = buildSplashArgsForCustomModel(config.Model, params.ContextSize, params.Temperature, params.Port, template, params.DisableReasoning, params.Multimodal)
+			args = buildSplashArgsForCustomModel(config.Model, params.ContextSize, params.Temperature, params.Port, template, lora, params.DisableReasoning, params.Multimodal)
 		} else {
-			args = buildSplashArgsForConfig(config, ctxSize, temp, params.Port, template, params.DisableReasoning, params.Multimodal)
+			args = buildSplashArgsForConfig(config, ctxSize, temp, params.Port, template, lora, params.DisableReasoning, params.Multimodal)
 		}
 	case EngineLlamaCPP:
 		backend := llamacpp.InstalledBackend()
 		if customModel != "" {
-			args = buildArgsForCustomModel(config.Model, params.ContextSize, params.Temperature, params.Port, template, params.DisableReasoning, params.Multimodal, backend)
+			args = buildArgsForCustomModel(config.Model, params.ContextSize, params.Temperature, params.Port, template, lora, params.DisableReasoning, params.Multimodal, backend)
 		} else {
-			args = buildArgsForConfig(config, ctxSize, temp, params.Port, template, params.DisableReasoning, params.Multimodal, backend)
+			args = buildArgsForConfig(config, ctxSize, temp, params.Port, template, lora, params.DisableReasoning, params.Multimodal, backend)
 		}
 	}
 	printEngineRuntimeInfo(selectedEngine, params.Version, args)

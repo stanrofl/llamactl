@@ -15,7 +15,7 @@ use tokio_util::sync::CancellationToken;
 use crate::agent::events::{describe_call, AgentEvent};
 use crate::agent::runtime::{Agent, ApprovalDecision, ApprovalPrompt, Approver, TurnOutcome};
 use crate::agent::session::{default_sessions_dir, list_sessions, resolve_session_path, Session};
-use crate::config::{AgentMode, Config, Overrides, SandboxMode, WorkspaceConfig};
+use crate::config::{AgentMode, Config, Overrides, SandboxMode, ThemeName, WorkspaceConfig};
 use crate::llm::chat_completions::ChatCompletionsProvider;
 use crate::tools::editor::Editor;
 use crate::tools::search::{GlobTool, GrepTool};
@@ -41,6 +41,7 @@ Options:
   --max-iterations <COUNT>    Maximum LLM requests
   --command-timeout <SECONDS> Command timeout
   --sandbox <MODE>            Sandbox mode: read-only, workspace-write, off
+  --theme <NAME>              Color theme: default, dark, light, high-contrast
   --resume [PATH|NAME]        Resume a saved session (defaults to latest)
   --list-sessions             List saved sessions and exit
   --confirm                   Ask before each shell command
@@ -60,6 +61,7 @@ pub struct Args {
     max_iterations: Option<usize>,
     command_timeout: Option<u64>,
     sandbox: Option<SandboxMode>,
+    theme: Option<ThemeName>,
     resume: Option<Option<String>>,
     list_sessions: bool,
     confirm: bool,
@@ -137,6 +139,7 @@ impl Args {
                         | "--max-iterations"
                         | "--command-timeout"
                         | "--sandbox"
+                        | "--theme"
                 ) {
                     bail!("unknown option: {flag}");
                 }
@@ -209,6 +212,12 @@ impl Args {
                             .into_string()
                             .map_err(|_| anyhow!("{flag} requires UTF-8"))?;
                         parsed.sandbox = Some(SandboxMode::parse(&raw)?);
+                    }
+                    "--theme" => {
+                        let raw = value
+                            .into_string()
+                            .map_err(|_| anyhow!("{flag} requires UTF-8"))?;
+                        parsed.theme = Some(ThemeName::parse(&raw)?);
                     }
                     _ => unreachable!(),
                 }
@@ -295,6 +304,7 @@ async fn run_with(args: Args) -> Result<u8> {
             command_timeout: args.command_timeout,
             confirm_commands: args.confirm,
             sandbox_mode: args.sandbox,
+            theme: args.theme,
         },
     )?;
     let confirm = config.agent.confirm_commands;
@@ -394,6 +404,7 @@ async fn run_with(args: Args) -> Result<u8> {
         let tui_opts = crate::tui::RunOptions {
             model,
             workspace: config.workspace,
+            theme: config.ui.theme,
             presets: config.presets,
             sessions_dir,
             confirm,
@@ -753,6 +764,17 @@ mod tests {
         assert_eq!(args.context_window, Some(262_144));
         assert_eq!(args.max_iterations, Some(3));
         assert_eq!(args.task.as_deref(), Some("inspect code"));
+        let themed = Args::parse_from(
+            ["cypher", "--theme", "dark", "--theme=light"]
+                .into_iter()
+                .map(Into::into),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(themed.theme, Some(super::ThemeName::Light));
+        assert!(
+            Args::parse_from(["cypher", "--theme", "invalid"].into_iter().map(Into::into)).is_err()
+        );
         assert!(Args::parse_from(["cypher"].into_iter().map(Into::into))
             .unwrap()
             .unwrap()

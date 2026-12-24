@@ -11,7 +11,7 @@ use super::selection::Selection;
 use crate::agent::events::{describe_call, AgentEvent};
 use crate::agent::runtime::{ApprovalDecision, ApprovalPrompt};
 use crate::agent::session::SessionSummary;
-use crate::config::{AgentMode, SandboxMode};
+use crate::config::{AgentMode, SandboxMode, ThemeName};
 use crate::llm::Message;
 use crate::tools::OutputStream;
 
@@ -56,6 +56,7 @@ pub const SLASH_COMMANDS: &[(&str, &str)] = &[
         "/sandbox",
         "Show or switch sandbox: /sandbox [read-only|workspace-write|off]",
     ),
+    ("/theme", "Show or switch color theme: /theme [name]"),
     ("/clear", "Clear conversation and start a fresh turn"),
     ("/quit", "Exit Cypher"),
 ];
@@ -158,6 +159,7 @@ pub(super) struct ScrollAnchor {
 pub(super) struct ApprovalView {
     pub rows: Vec<Line<'static>>,
     pub width: u16,
+    pub theme: Option<ThemeName>,
     pub offset: usize,
     pub page: usize,
 }
@@ -173,6 +175,7 @@ pub struct App {
     pub model: String,
     pub shell: String,
     pub sandbox_mode: SandboxMode,
+    pub theme: ThemeName,
     pub workspace_root: Option<PathBuf>,
     pub session_name: Option<String>,
     pub saved_sessions: Vec<SessionSummary>,
@@ -228,6 +231,7 @@ impl App {
             model,
             shell,
             sandbox_mode: SandboxMode::WorkspaceWrite,
+            theme: ThemeName::Default,
             workspace_root: None,
             session_name: None,
             saved_sessions: Vec::new(),
@@ -289,6 +293,11 @@ impl App {
 
     pub fn with_sandbox_mode(mut self, mode: SandboxMode) -> Self {
         self.sandbox_mode = mode;
+        self
+    }
+
+    pub fn with_theme(mut self, theme: ThemeName) -> Self {
+        self.theme = theme;
         self
     }
 
@@ -377,6 +386,21 @@ impl App {
                     replace_prefix: text.clone(),
                     insertion: (*cmd).to_owned(),
                     description: (*desc).to_owned(),
+                })
+                .collect();
+        }
+        if let Some(prefix) = text
+            .strip_prefix("/theme ")
+            .filter(|rest| !rest.contains('\n') && !rest.contains(' '))
+        {
+            let query = prefix.to_ascii_lowercase();
+            return ThemeName::ALL
+                .iter()
+                .filter(|t| query.is_empty() || t.as_str().contains(&query))
+                .map(|t| CompletionItem {
+                    replace_prefix: text.clone(),
+                    insertion: format!("/theme {}", t.as_str()),
+                    description: t.description().to_owned(),
                 })
                 .collect();
         }
@@ -892,14 +916,16 @@ impl App {
                     | "/resume"
                     | "/model"
                     | "/sandbox"
+                    | "/theme"
             ) {
                 " "
             } else {
                 ""
             };
             self.set_input_text(&format!("{}{suffix}", item.insertion));
-            self.completions_dismissed =
-                !(item.insertion == "/resume" && !self.saved_sessions.is_empty());
+            self.completions_dismissed = !((item.insertion == "/resume"
+                && !self.saved_sessions.is_empty())
+                || item.insertion == "/theme");
             return;
         }
         // Replace the `@...` token immediately before the cursor.
@@ -1891,6 +1917,25 @@ mod tests {
         assert_eq!(filtered[0].insertion, "/resume auth-refactor");
         app.key(key(KeyCode::Tab));
         assert_eq!(app.input_text(), "/resume auth-refactor");
+        assert!(app.completions().is_empty());
+    }
+
+    #[test]
+    fn completes_theme_names() {
+        let mut app = App::new("local".into(), "bash".into());
+        app.paste("/the");
+        app.key(key(KeyCode::Tab));
+        assert_eq!(app.input_text(), "/theme ");
+        let items = app.completions();
+        assert_eq!(items.len(), ThemeName::ALL.len());
+        assert_eq!(items[0].insertion, "/theme default");
+
+        app.paste("HI");
+        let filtered = app.completions();
+        assert_eq!(filtered.len(), 1);
+        assert_eq!(filtered[0].insertion, "/theme high-contrast");
+        app.key(key(KeyCode::Tab));
+        assert_eq!(app.input_text(), "/theme high-contrast");
         assert!(app.completions().is_empty());
     }
 }

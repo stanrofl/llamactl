@@ -58,6 +58,7 @@ Click a tool heading (`▸` / `▾`) or its compact output summary to toggle jus
 | `/compact` | Summarize older turns in memory using the configured model |
 | `/model [NAME]` | Show the active model or switch to `NAME` |
 | `/sandbox [MODE]` | Show the active sandbox mode or switch (`read-only`, `workspace-write`, `off`) |
+| `/theme [NAME]` | Show the active color theme or switch (`default`, `dark`, `light`, `high-contrast`) |
 | `/clear` | Clear in-memory conversation history and start a fresh turn |
 | `/quit` | Exit the TUI |
 

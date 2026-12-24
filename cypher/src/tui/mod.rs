@@ -3,6 +3,7 @@ mod input;
 mod prompt;
 mod search;
 mod selection;
+pub mod theme;
 pub mod ui;
 
 use std::collections::BTreeMap;
@@ -48,7 +49,7 @@ use crate::agent::session::{
     list_sessions, mention_paths, resolve_session_path, SaveOutcome, Session, LATEST_SESSION_ID,
 };
 use crate::cli::{build_tool_registry, new_shell};
-use crate::config::{AgentMode, PresetConfig, SandboxMode, WorkspaceConfig};
+use crate::config::{AgentMode, PresetConfig, SandboxMode, ThemeName, WorkspaceConfig};
 use crate::llm::{Message, PromptContext, UserPrompt};
 use crate::tools::shell::Shell;
 use crate::tools::{Tool, ToolRegistry};
@@ -168,6 +169,7 @@ impl Drop for PanicRestore {
 pub struct RunOptions {
     pub model: String,
     pub workspace: WorkspaceConfig,
+    pub theme: ThemeName,
     pub presets: BTreeMap<String, PresetConfig>,
     pub sessions_dir: Option<PathBuf>,
     pub confirm: bool,
@@ -184,6 +186,7 @@ pub async fn run(agent: Agent, session: Session, opts: RunOptions) -> Result<Opt
     let mut input = EventStream::new();
     let mut state = TuiState {
         workspace: opts.workspace,
+        theme: opts.theme,
         presets: opts.presets,
         sessions_dir: opts.sessions_dir,
         shell: opts.shell,
@@ -203,6 +206,7 @@ pub async fn run(agent: Agent, session: Session, opts: RunOptions) -> Result<Opt
 
 struct TuiState {
     workspace: WorkspaceConfig,
+    theme: ThemeName,
     presets: BTreeMap<String, PresetConfig>,
     sessions_dir: Option<PathBuf>,
     shell: Option<Arc<Shell>>,
@@ -282,6 +286,7 @@ where
     let mut app = App::new(model, state.shell_name())
         .with_mode(mode)
         .with_sandbox_mode(sandbox_mode)
+        .with_theme(state.theme)
         .with_context_window(agent.context_window().unwrap_or(0));
     app.workspace_root = Some(state.workspace.root.clone());
     app.session_name = session_name;
@@ -991,6 +996,35 @@ async fn submit(
                 }
                 return SubmitOutcome::None;
             }
+            "/theme" => {
+                if arg.is_empty() {
+                    let choices = ThemeName::ALL
+                        .iter()
+                        .map(|t| t.as_str())
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    app.push(
+                        EntryKind::Status,
+                        format!(
+                            "Current theme: {} (available: {choices})",
+                            app.theme.as_str()
+                        ),
+                    );
+                } else {
+                    match ThemeName::parse(arg) {
+                        Ok(theme) => {
+                            app.theme = theme;
+                            state.theme = theme;
+                            app.push(
+                                EntryKind::Status,
+                                format!("Theme switched to {}", theme.as_str()),
+                            );
+                        }
+                        Err(error) => app.push(EntryKind::Error, error.to_string()),
+                    }
+                }
+                return SubmitOutcome::None;
+            }
             _ => {
                 app.push(
                     EntryKind::Error,
@@ -1511,6 +1545,7 @@ mod tests {
     fn test_state() -> TuiState {
         TuiState {
             workspace: WorkspaceConfig::default(),
+            theme: ThemeName::Default,
             presets: crate::config::builtin_presets(),
             sessions_dir: None,
             shell: None,
@@ -1854,6 +1889,7 @@ mod tests {
         for (cmd, expected) in [
             ("/model other", "Model switched to other"),
             ("/sandbox read-only", "Sandbox mode set to read-only"),
+            ("/theme dark", "Theme switched to dark"),
         ] {
             app.set_input_text(cmd);
             super::submit(&mut app, &agent, &session, &events, &mut state).await;
@@ -1862,6 +1898,16 @@ mod tests {
                 .iter()
                 .any(|e| e.kind == EntryKind::Status && e.text.contains(expected)));
         }
+        assert_eq!(app.theme, ThemeName::Dark);
+        assert_eq!(state.theme, ThemeName::Dark);
+
+        app.set_input_text("/theme invalid");
+        super::submit(&mut app, &agent, &session, &events, &mut state).await;
+        assert_eq!(app.theme, ThemeName::Dark);
+        assert!(app
+            .entries
+            .iter()
+            .any(|e| e.kind == EntryKind::Error && e.text.contains("invalid theme")));
     }
 
     struct GuardedTool(AtomicUsize);
@@ -2219,6 +2265,7 @@ mod tests {
         let session = Arc::new(Mutex::new(Session::new("sys", initial_tools)));
         let state = TuiState {
             workspace: ws_cfg,
+            theme: ThemeName::Default,
             presets: crate::config::builtin_presets(),
             sessions_dir: Some(sessions_dir),
             shell: Some(initial_shell.clone()),

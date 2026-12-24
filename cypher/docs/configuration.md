@@ -48,6 +48,9 @@ max_command_timeout = 600  # Maximum per-command timeout the model may request
 max_tool_output_bytes = 16384
 sandbox_mode = "workspace-write" # "read-only", "workspace-write", or "off"
 
+[ui]
+theme = "default"          # "default", "dark", "light", or "high-contrast"
+
 # Optional custom presets (also includes built-ins: coding, writing, concise)
 # [presets.prose]
 # mode = "chat"
@@ -67,6 +70,8 @@ sandbox_mode = "workspace-write" # "read-only", "workspace-write", or "off"
 | `CYPHER_MODE` | `agent.mode` (`agent` or `chat`) |
 | `CYPHER_ROOT` | `workspace.root` |
 | `CYPHER_SANDBOX_MODE` | `workspace.sandbox_mode` (`read-only`, `workspace-write`, `off`) |
+| `CYPHER_THEME` | `ui.theme` (`default`, `dark`, `light`, `high-contrast`) |
+| `NO_COLOR` | Defaults `ui.theme` to `high-contrast` when non-empty and no higher-precedence theme is set |
 
 ## Usage & CLI Options
 
@@ -98,6 +103,7 @@ Options:
   --max-iterations <COUNT>    Maximum LLM requests
   --command-timeout <SECONDS> Command timeout
   --sandbox <MODE>            Sandbox mode: read-only, workspace-write, off
+  --theme <NAME>              Color theme: default, dark, light, high-contrast
   --resume [PATH|NAME]        Resume a saved session (defaults to latest)
   --list-sessions             List saved sessions and exit
   --confirm                   Ask before each shell command

@@ -3,7 +3,7 @@ use ratatui::text::{Line, Span};
 
 use super::search::Hit;
 use super::selection::CopyRow;
-use super::ui::ACCENT;
+use super::theme::Theme;
 
 struct Row<'a> {
     text: &'a str,
@@ -64,11 +64,16 @@ impl<'a> Prompt<'a> {
         self.gap + 1 + row
     }
 
-    pub fn render_row(&self, index: usize, hit: Option<&Hit>) -> (Line<'static>, CopyRow) {
+    pub fn render_row(
+        &self,
+        index: usize,
+        hit: Option<&Hit>,
+        theme: &Theme,
+    ) -> (Line<'static>, CopyRow) {
         if index < self.gap {
             return (Line::raw(""), CopyRow::Plain);
         }
-        let border = Style::new().fg(ACCENT);
+        let border = theme.accent;
         if index == self.gap || index + 1 == self.height() {
             let (left, right) = if index == self.gap {
                 ("╭", "╮")
@@ -81,7 +86,7 @@ impl<'a> Prompt<'a> {
         let row = &self.rows[index - self.gap - 1];
         let mut line = Line::raw(row.text.to_owned());
         if let Some(hit) = hit.filter(|hit| hit.line == row.line) {
-            hit.highlight_line(&mut line, row.offset);
+            hit.highlight_line(&mut line, row.offset, theme.search_match);
         }
         line.spans.insert(0, Span::styled("│ ", border));
         line.push_span(Span::styled(

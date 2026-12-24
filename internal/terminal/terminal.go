@@ -9,7 +9,7 @@ var (
 	ColorYellow = "\033[33m"
 	ColorGreen  = "\033[32m"
 	ColorBlue   = "\033[34m"
-	ColorGray   = "\033[90m"
+	ColorGray   = "\033[2m"
 )
 
 func init() {

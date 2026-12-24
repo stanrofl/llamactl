@@ -63,7 +63,7 @@ var modelConfigs = map[string]ModelConfig{
 		Splash:      &SplashConfig{}, // use Splash defaults on Apple Silicon
 	},
 	"thinking": {
-		Model:       "mrfakename/Muse-Glimmer-1.5-30B-abliterated-GGUF:INT4-Q4_K",
+		Model:       "spellbreak/Muse-Glimmer-1.5-30B-uncensored-GGUF:Q4_K_M",
 		ContextSize: defaultContextSize,
 		Temperature: defaultTemperature,
 		TopK:        intPtr(64),

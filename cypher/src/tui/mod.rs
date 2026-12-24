@@ -821,13 +821,7 @@ async fn submit(
             "/retry" => {
                 let prev_prompt = {
                     let mut locked = session.lock().await;
-                    let res = locked.prepare_retry();
-                    if res.is_some() {
-                        // Also drop the user message so run_turn records cleanly once.
-                        locked.rewind_last_user_turn()
-                    } else {
-                        None
-                    }
+                    locked.rewind_last_user_turn()
                 };
                 let Some(prev_prompt) = prev_prompt else {
                     app.notify("Nothing to retry".into());
@@ -2560,5 +2554,93 @@ mod tests {
             .entries
             .iter()
             .any(|e| e.kind == EntryKind::Status && e.text.contains("Resumed target")));
+    }
+
+    #[tokio::test]
+    async fn retry_reruns_cancelled_and_failed_turns_with_original_snapshots() {
+        let temp = crate::test_support::TempWorkspace::new();
+        let file = temp.0.join("fixed.txt");
+        fs::write(&file, "snapshot").unwrap();
+
+        let provider = Arc::new(crate::test_support::ScriptedProvider::new(vec![
+            crate::test_support::response(vec![CompletionDelta::AssistantText("partial".into())]),
+            crate::test_support::response(vec![
+                CompletionDelta::AssistantText("recovered".into()),
+                CompletionDelta::Finished(FinishReason::Stop),
+            ]),
+        ]));
+        let agent = Arc::new(Agent::new(provider.clone(), "local", 2));
+        let session = Arc::new(Mutex::new(Session::new("", ToolRegistry::default())));
+        let mut app = App::new("local".into(), "bash".into());
+        let mut state = test_state();
+        state.workspace.root = temp.0.clone();
+        let (events, mut receiver) = mpsc::channel(32);
+
+        // On an empty session, /retry still reports nothing to retry.
+        app.paste("/retry");
+        assert!(matches!(
+            super::submit(&mut app, &agent, &session, &events, &mut state).await,
+            SubmitOutcome::None
+        ));
+        assert_eq!(
+            app.notice.as_ref().map(|(msg, _)| msg.as_str()),
+            Some("Nothing to retry")
+        );
+
+        app.paste("/attach fixed.txt");
+        assert!(matches!(
+            super::submit(&mut app, &agent, &session, &events, &mut state).await,
+            SubmitOutcome::None
+        ));
+
+        app.paste("check this");
+        let SubmitOutcome::Turn((_, first_task)) =
+            super::submit(&mut app, &agent, &session, &events, &mut state).await
+        else {
+            panic!("expected Turn for initial prompt");
+        };
+        assert!(first_task.await.unwrap().is_err());
+        while let Ok(event) = receiver.try_recv() {
+            app.apply(event);
+        }
+        assert!(matches!(
+            session.lock().await.history.last(),
+            Some(Message::User(_))
+        ));
+        assert!(app.entries.iter().any(|e| e.kind == EntryKind::Error));
+
+        // Modifying the attached file on disk must not affect /retry's saved snapshot.
+        fs::write(&file, "changed").unwrap();
+        app.paste("/retry");
+        let SubmitOutcome::Turn((_, retry_task)) =
+            super::submit(&mut app, &agent, &session, &events, &mut state).await
+        else {
+            panic!("expected Turn for /retry");
+        };
+        assert_eq!(retry_task.await.unwrap().unwrap(), TurnOutcome::Completed);
+        while let Ok(event) = receiver.try_recv() {
+            app.apply(event);
+        }
+
+        assert!(!app.entries.iter().any(|e| e.kind == EntryKind::Error));
+        assert!(app
+            .entries
+            .iter()
+            .any(|e| e.kind == EntryKind::Assistant && e.text == "recovered"));
+        assert!(!app.entries.iter().any(|e| e.text.contains("partial")));
+        assert!(matches!(
+            session.lock().await.history.last(),
+            Some(Message::Assistant { content: Some(text), .. }) if text == "recovered"
+        ));
+
+        let requests = provider.requests.lock().unwrap();
+        assert_eq!(requests.len(), 2);
+        assert_eq!(requests[0].messages, requests[1].messages);
+        let expected =
+            "<attached_file path=\"fixed.txt\">\nsnapshot\n</attached_file>\n\ncheck this";
+        assert_eq!(
+            serde_json::to_value(&requests[1].messages).unwrap(),
+            json!([{"role":"user","content":expected}])
+        );
     }
 }

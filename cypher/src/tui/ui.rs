@@ -12,7 +12,7 @@ use super::app::{
 };
 use super::prompt::Prompt;
 use super::selection::{CopyRow, TranscriptAction, COPY_BUTTON};
-use super::theme::Theme;
+use super::theme::{FocusedRowStyle, Theme};
 use crate::agent::runtime::{ApprovalKind, ApprovalPrompt};
 use crate::config::AgentMode;
 
@@ -1013,6 +1013,17 @@ fn render_tool_entry(
     let selected = entry
         .section
         .is_some_and(|s| opts.focused_tool == Some(s.id));
+    let (target_style, duration_style) = match (selected, opts.theme.focused_row) {
+        (
+            true,
+            FocusedRowStyle::Tinted {
+                text_fg,
+                secondary_fg,
+                ..
+            },
+        ) => (Style::new().fg(text_fg), Style::new().fg(secondary_fg)),
+        _ => (opts.theme.text, opts.theme.secondary),
+    };
     let marker = if opts.collapsed() { "▸ " } else { "▾ " };
     let mut spans = vec![
         Span::styled(if selected { "› " } else { "  " }, opts.theme.accent),
@@ -1022,18 +1033,44 @@ fn render_tool_entry(
     ];
     if !target.is_empty() {
         spans.push(Span::raw(" "));
-        spans.push(Span::styled(target, opts.theme.text));
+        spans.push(Span::styled(target, target_style));
     }
     if let Some(ms) = entry.duration_ms.filter(|&ms| ms >= 100) {
         spans.push(Span::styled(
             format!(" ({:.1}s)", ms as f64 / 1000.0),
-            opts.theme.secondary,
+            duration_style,
         ));
     }
-    let mut line = Line::from(spans);
-    if selected {
-        line = line.style(Style::new().bg(Color::DarkGray));
-    }
+    let line = if selected {
+        match opts.theme.focused_row {
+            FocusedRowStyle::Reversed => {
+                let normalized = spans
+                    .into_iter()
+                    .map(|mut span| {
+                        let bold = span.style.add_modifier.contains(Modifier::BOLD);
+                        let mut style = Style::new()
+                            .fg(Color::Reset)
+                            .bg(Color::Reset)
+                            .add_modifier(Modifier::REVERSED);
+                        if bold {
+                            style = style.add_modifier(Modifier::BOLD);
+                        }
+                        span.style = style;
+                        span
+                    })
+                    .collect::<Vec<_>>();
+                Line::from(normalized).style(
+                    Style::new()
+                        .fg(Color::Reset)
+                        .bg(Color::Reset)
+                        .add_modifier(Modifier::REVERSED),
+                )
+            }
+            FocusedRowStyle::Tinted { bg, .. } => Line::from(spans).style(Style::new().bg(bg)),
+        }
+    } else {
+        Line::from(spans)
+    };
     lines.push(line);
     lines
 }
@@ -2794,5 +2831,110 @@ mod tests {
             .content()
             .iter()
             .all(|cell| cell.fg == Color::Reset && cell.bg == Color::Reset));
+    }
+
+    #[test]
+    fn focused_tool_row_keeps_high_contrast_and_drag_selection_toggles_reversed() {
+        use crate::agent::events::AgentEvent;
+        use crate::config::ThemeName;
+        use crate::llm::ToolCall;
+        use crate::tools::ToolResult;
+
+        for theme in ThemeName::ALL {
+            let mut app = App::new("local".into(), "bash".into()).with_theme(*theme);
+            app.begin_turn("check".into());
+            app.apply(AgentEvent::ToolStarted(ToolCall::new(
+                "t1".into(),
+                "bash".into(),
+                r#"{"command":"echo ok"}"#.into(),
+            )));
+            app.apply(AgentEvent::ToolFinished(ToolResult {
+                call_id: "t1".into(),
+                content: "ok".into(),
+                is_error: false,
+                diff: None,
+            }));
+            let tool = app
+                .entries
+                .iter_mut()
+                .find(|entry| entry.kind == EntryKind::Tool)
+                .expect("tool entry");
+            tool.duration_ms = Some(1200);
+            tool.height = None;
+
+            // Enter F3 tool browsing mode to focus the tool row.
+            app.key(KeyEvent::new(KeyCode::F(3), KeyModifiers::NONE));
+            assert!(app.focused_tool.is_some());
+
+            let mut terminal = Terminal::new(TestBackend::new(80, 14)).unwrap();
+            terminal.draw(|frame| draw(frame, &mut app)).unwrap();
+            let buf = terminal.backend().buffer();
+
+            let row_y = (0..14)
+                .find(|&y| {
+                    (0..79)
+                        .map(|x| buf[(x, y)].symbol())
+                        .collect::<String>()
+                        .contains("(1.2s)")
+                })
+                .expect("focused tool row with duration");
+            let row_text: String = (0..79).map(|x| buf[(x, row_y)].symbol()).collect();
+            let dur_start = row_text[..row_text.find("(1.2s)").unwrap()].chars().count() as u16;
+            let row_end = row_text.trim_end().chars().count() as u16;
+
+            for x in 0..row_end {
+                let cell = &buf[(x, row_y)];
+                assert_ne!(cell.bg, Color::DarkGray, "theme={theme:?} x={x}");
+                if cell.fg != Color::Reset || cell.bg != Color::Reset {
+                    assert_ne!(cell.fg, cell.bg, "theme={theme:?} x={x}");
+                }
+            }
+            for x in dur_start..dur_start + 6 {
+                let cell = &buf[(x, row_y)];
+                assert!(
+                    !cell.modifier.contains(Modifier::DIM),
+                    "duration must not be DIM on focused row for {theme:?}"
+                );
+            }
+
+            match theme {
+                ThemeName::Default | ThemeName::HighContrast => {
+                    for x in 0..row_end {
+                        let cell = &buf[(x, row_y)];
+                        assert_eq!(cell.fg, Color::Reset, "theme={theme:?} x={x}");
+                        assert_eq!(cell.bg, Color::Reset, "theme={theme:?} x={x}");
+                        assert!(
+                            cell.modifier.contains(Modifier::REVERSED),
+                            "theme={theme:?} x={x}"
+                        );
+                    }
+
+                    // Dragging across the focused row toggles REVERSED off so selection is visible.
+                    app.selection
+                        .mouse(mouse(MouseEventKind::Down(MouseButton::Left), 0, row_y));
+                    app.selection.mouse(mouse(
+                        MouseEventKind::Drag(MouseButton::Left),
+                        dur_start + 5,
+                        row_y,
+                    ));
+                    terminal.draw(|frame| draw(frame, &mut app)).unwrap();
+                    let dragged = terminal.backend().buffer();
+                    assert!(
+                        !dragged[(dur_start, row_y)]
+                            .modifier
+                            .contains(Modifier::REVERSED),
+                        "drag selection should invert REVERSED on focused row for {theme:?}"
+                    );
+                }
+                ThemeName::Dark => {
+                    assert_eq!(buf[(0, row_y)].bg, Color::Indexed(237));
+                    assert_eq!(buf[(dur_start, row_y)].fg, Color::Indexed(250));
+                }
+                ThemeName::Light => {
+                    assert_eq!(buf[(0, row_y)].bg, Color::Indexed(254));
+                    assert_eq!(buf[(dur_start, row_y)].fg, Color::Indexed(238));
+                }
+            }
+        }
     }
 }

@@ -3,6 +3,16 @@ use ratatui::style::{Color, Modifier, Style};
 use crate::config::ThemeName;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FocusedRowStyle {
+    Reversed,
+    Tinted {
+        bg: Color,
+        text_fg: Color,
+        secondary_fg: Color,
+    },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Theme {
     pub name: ThemeName,
     pub accent: Style,
@@ -23,6 +33,7 @@ pub struct Theme {
     pub code_number: Style,
     pub code_comment: Style,
     pub search_match: Style,
+    pub focused_row: FocusedRowStyle,
 }
 
 impl Theme {
@@ -61,6 +72,7 @@ impl Theme {
                 .fg(Color::Black)
                 .bg(Color::Yellow)
                 .remove_modifier(Modifier::DIM),
+            focused_row: FocusedRowStyle::Reversed,
         }
     }
 
@@ -96,6 +108,11 @@ impl Theme {
                 .fg(Color::Indexed(232))
                 .bg(Color::Indexed(221))
                 .remove_modifier(Modifier::DIM),
+            focused_row: FocusedRowStyle::Tinted {
+                bg: Color::Indexed(237),
+                text_fg: Color::Indexed(255),
+                secondary_fg: Color::Indexed(250),
+            },
         }
     }
 
@@ -131,6 +148,11 @@ impl Theme {
                 .fg(Color::Indexed(232))
                 .bg(Color::Indexed(221))
                 .remove_modifier(Modifier::DIM),
+            focused_row: FocusedRowStyle::Tinted {
+                bg: Color::Indexed(254),
+                text_fg: Color::Indexed(232),
+                secondary_fg: Color::Indexed(238),
+            },
         }
     }
 
@@ -161,6 +183,7 @@ impl Theme {
                 .bg(Color::Reset)
                 .add_modifier(Modifier::REVERSED | Modifier::BOLD)
                 .remove_modifier(Modifier::DIM),
+            focused_row: FocusedRowStyle::Reversed,
         }
     }
 }

@@ -36,6 +36,8 @@ When the transcript overflows, the scrollbar on the right shows your position an
 
 Click a tool heading (`▸` / `▾`) or its compact output summary to toggle just that call's results, stdout, stderr, and diff. Dragging still copies text. `F3` works even with native selection enabled and keeps your draft intact. Expanding a section shows the output retained in the transcript; clipped text cannot be recovered by expanding.
 
+Run `/theme` (with no argument) to open an interactive theme picker with live preview: use `Up` / `Down` to preview themes immediately, `Enter` (or `Space`) to apply, and `Esc` to cancel and revert. Browsing `/theme ` completions also previews each highlighted theme live, and `Enter` applies it directly.
+
 ### Slash Commands
 
 | Command | Description |
@@ -58,6 +60,7 @@ Click a tool heading (`▸` / `▾`) or its compact output summary to toggle jus
 | `/compact` | Summarize older turns in memory using the configured model |
 | `/model [NAME]` | Show the active model or switch to `NAME` |
 | `/sandbox [MODE]` | Show the active sandbox mode or switch (`read-only`, `workspace-write`, `off`) |
+| `/theme [NAME]` | Open the interactive theme picker with live preview, or switch directly (`default`, `dark`, `light`, `high-contrast`) |
 | `/clear` | Clear in-memory conversation history and start a fresh turn |
 | `/quit` | Exit the TUI |
 

@@ -1,7 +1,7 @@
 use crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
 use ratatui::buffer::Buffer;
 use ratatui::layout::{Position, Rect};
-use ratatui::style::{Modifier, Style};
+use ratatui::style::Modifier;
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Paragraph, Widget, Wrap};
 use ratatui::Frame;
@@ -93,10 +93,13 @@ impl Selection {
         }
         frame.render_widget(&self.paragraph, area);
         if let Some((start, end)) = self.drag {
+            let buf = frame.buffer_mut();
             for (row, _) in self.rows(start, end) {
-                frame
-                    .buffer_mut()
-                    .set_style(row, Style::new().add_modifier(Modifier::REVERSED));
+                for y in row.top()..row.bottom() {
+                    for x in row.left()..row.right() {
+                        buf[(x, y)].modifier.toggle(Modifier::REVERSED);
+                    }
+                }
             }
         }
     }

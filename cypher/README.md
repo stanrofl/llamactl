@@ -26,7 +26,7 @@ Requires stable Rust (`edition = "2021"`), `bash` (Unix) or PowerShell 7 `pwsh` 
 
    If you are using `llamactl`, you can also launch `cypher` directly against a managed server with `llamactl cypher` (see [Usage & Options](../docs/usage.md)).
 
-In the TUI, your prompts appear in right-aligned boxes. Cypher's replies start at the left edge, with tool calls indented underneath.
+In the TUI, your prompts appear in right-aligned boxes. Cypher's replies start at the left edge, with tool calls indented underneath. Switch color themes at launch with `--theme` (or `CYPHER_THEME` / `[ui] theme` in `cypher.toml`), or run `/theme` for an interactive picker with live preview (`default`, `dark`, `light`, `high-contrast`; non-empty `NO_COLOR` defaults to `high-contrast`).
 
 Drag to copy transcript text, click `[Copy]` on a code block, or press `F2` to use native terminal selection. `/copy` copies the full last reply and `/copy code` copies its last fenced code block.
 

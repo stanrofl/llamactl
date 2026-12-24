@@ -2,13 +2,14 @@ use std::ops::Range;
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::layout::Rect;
-use ratatui::style::{Color, Style};
+use ratatui::style::Style;
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Paragraph, Wrap};
 use ratatui::Frame;
 
 use super::app::display_inline_text;
 use super::input::Input;
+use super::theme::Theme;
 
 pub(super) struct Hit {
     pub entry: usize,
@@ -17,13 +18,13 @@ pub(super) struct Hit {
 }
 
 impl Hit {
-    pub fn highlight(&self, lines: &mut [Line<'static>]) {
+    pub fn highlight(&self, lines: &mut [Line<'static>], highlight: Style) {
         if let Some(line) = lines.get_mut(self.line) {
-            self.highlight_line(line, 0);
+            self.highlight_line(line, 0, highlight);
         }
     }
 
-    pub fn highlight_line(&self, line: &mut Line<'static>, mut offset: usize) {
+    pub fn highlight_line(&self, line: &mut Line<'static>, mut offset: usize, highlight: Style) {
         for span in std::mem::take(&mut line.spans) {
             let text = span.content.as_ref();
             let start = self.bytes.start.saturating_sub(offset).min(text.len());
@@ -38,7 +39,7 @@ impl Hit {
             }
             line.push_span(Span::styled(
                 text[start..end].to_owned(),
-                span.style.fg(Color::Black).bg(Color::Yellow),
+                span.style.patch(highlight),
             ));
             if end < text.len() {
                 line.push_span(Span::styled(text[end..].to_owned(), span.style));
@@ -171,7 +172,7 @@ impl Search {
         self.selected.map(|idx| &self.hits[idx])
     }
 
-    pub fn draw(&mut self, frame: &mut Frame<'_>, area: Rect) {
+    pub fn draw(&mut self, frame: &mut Frame<'_>, area: Rect, theme: &Theme) {
         let label = " Find: ";
         let mut status = match self.selected {
             Some(idx) => format!(" {}/{} ", idx + 1, self.hits.len()),
@@ -182,7 +183,7 @@ impl Search {
         if usize::from(area.width) >= label.len() + status.len() + help.len() + 10 {
             status.push_str(help);
         }
-        let status = Line::styled(status, Style::new().fg(Color::Cyan)).right_aligned();
+        let status = Line::styled(status, theme.accent).right_aligned();
         let width = area
             .width
             .saturating_sub(label.len() as u16 + status.width() as u16);

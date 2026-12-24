@@ -74,13 +74,64 @@ impl SandboxMode {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ThemeName {
+    #[default]
+    Default,
+    Dark,
+    Light,
+    HighContrast,
+}
+
+impl ThemeName {
+    pub const ALL: &'static [Self] = &[Self::Default, Self::Dark, Self::Light, Self::HighContrast];
+
+    pub fn parse(value: &str) -> Result<Self> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "default" => Ok(Self::Default),
+            "dark" => Ok(Self::Dark),
+            "light" => Ok(Self::Light),
+            "high-contrast" => Ok(Self::HighContrast),
+            other => {
+                bail!("invalid theme '{other}'; expected default, dark, light, or high-contrast")
+            }
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Default => "default",
+            Self::Dark => "dark",
+            Self::Light => "light",
+            Self::HighContrast => "high-contrast",
+        }
+    }
+
+    pub fn description(self) -> &'static str {
+        match self {
+            Self::Default => "Adaptive ANSI palette (default)",
+            Self::Dark => "256-color palette tuned for dark terminals",
+            Self::Light => "256-color palette tuned for light terminals",
+            Self::HighContrast => "Monochrome high-contrast (NO_COLOR compatible)",
+        }
+    }
+}
+
 #[derive(Clone, Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Config {
     pub llm: LlmConfig,
     pub agent: AgentConfig,
     pub workspace: WorkspaceConfig,
+    pub ui: UiConfig,
     pub presets: BTreeMap<String, PresetConfig>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct UiConfig {
+    pub theme: ThemeName,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
@@ -140,7 +191,14 @@ struct RawConfig {
     llm: LlmConfig,
     agent: RawAgentConfig,
     workspace: WorkspaceConfig,
+    ui: RawUiConfig,
     presets: BTreeMap<String, PresetConfig>,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct RawUiConfig {
+    theme: Option<ThemeName>,
 }
 
 #[derive(Deserialize)]
@@ -201,6 +259,7 @@ pub struct Overrides {
     pub command_timeout: Option<u64>,
     pub confirm_commands: bool,
     pub sandbox_mode: Option<SandboxMode>,
+    pub theme: Option<ThemeName>,
 }
 
 pub fn builtin_presets() -> BTreeMap<String, PresetConfig> {
@@ -296,6 +355,20 @@ impl Config {
             .or(raw.agent.system_prompt)
             .unwrap_or_else(|| mode.default_system_prompt().to_owned());
 
+        let mut theme = raw.ui.theme.unwrap_or_else(|| {
+            if env_value("NO_COLOR").is_some_and(|value| !value.is_empty()) {
+                ThemeName::HighContrast
+            } else {
+                ThemeName::Default
+            }
+        });
+        if let Some(env_theme) = env_value("CYPHER_THEME") {
+            theme = ThemeName::parse(&env_theme)?;
+        }
+        if let Some(cli_theme) = overrides.theme {
+            theme = cli_theme;
+        }
+
         let mut config = Self {
             llm: raw.llm,
             agent: AgentConfig {
@@ -306,6 +379,7 @@ impl Config {
                 confirm_commands: raw.agent.confirm_commands,
             },
             workspace: raw.workspace,
+            ui: UiConfig { theme },
             presets,
         };
 
@@ -626,5 +700,80 @@ mod tests {
         )
         .unwrap();
         assert_eq!(override_cfg.agent.max_history_bytes, Some(65_536));
+    }
+
+    #[test]
+    fn theme_follows_precedence_no_color_and_rejects_invalid_values() {
+        use super::ThemeName;
+
+        assert_eq!(ThemeName::parse("default").unwrap(), ThemeName::Default);
+        assert_eq!(ThemeName::parse(" DARK ").unwrap(), ThemeName::Dark);
+        assert_eq!(ThemeName::parse("light").unwrap(), ThemeName::Light);
+        assert_eq!(
+            ThemeName::parse("High-Contrast").unwrap(),
+            ThemeName::HighContrast
+        );
+        assert!(ThemeName::parse("sepia").is_err());
+
+        let base = "[llm]\nmodel = 'local'\n";
+        let cfg = Config::parse_with_env(base, Overrides::default(), |_| None).unwrap();
+        assert_eq!(cfg.ui.theme, ThemeName::Default);
+
+        // Empty NO_COLOR is ignored per no-color.org.
+        let cfg = Config::parse_with_env(base, Overrides::default(), |name| {
+            (name == "NO_COLOR").then(String::new)
+        })
+        .unwrap();
+        assert_eq!(cfg.ui.theme, ThemeName::Default);
+
+        let cfg = Config::parse_with_env(base, Overrides::default(), |name| {
+            (name == "NO_COLOR").then(|| "1".to_owned())
+        })
+        .unwrap();
+        assert_eq!(cfg.ui.theme, ThemeName::HighContrast);
+
+        // TOML overrides NO_COLOR.
+        let with_toml = "[llm]\nmodel = 'local'\n[ui]\ntheme = 'light'\n";
+        let cfg = Config::parse_with_env(with_toml, Overrides::default(), |name| {
+            (name == "NO_COLOR").then(|| "1".to_owned())
+        })
+        .unwrap();
+        assert_eq!(cfg.ui.theme, ThemeName::Light);
+
+        // CYPHER_THEME overrides TOML.
+        let cfg = Config::parse_with_env(with_toml, Overrides::default(), |name| match name {
+            "NO_COLOR" => Some("1".to_owned()),
+            "CYPHER_THEME" => Some("dark".to_owned()),
+            _ => None,
+        })
+        .unwrap();
+        assert_eq!(cfg.ui.theme, ThemeName::Dark);
+
+        // CLI overrides CYPHER_THEME.
+        let cfg = Config::parse_with_env(
+            with_toml,
+            Overrides {
+                theme: Some(ThemeName::Default),
+                ..Overrides::default()
+            },
+            |name| match name {
+                "CYPHER_THEME" => Some("dark".to_owned()),
+                _ => None,
+            },
+        )
+        .unwrap();
+        assert_eq!(cfg.ui.theme, ThemeName::Default);
+
+        // Invalid CYPHER_THEME and unknown [ui] fields are rejected.
+        assert!(Config::parse_with_env(base, Overrides::default(), |name| {
+            (name == "CYPHER_THEME").then(|| "neon".to_owned())
+        })
+        .is_err());
+        assert!(Config::parse_with_env(
+            "[llm]\nmodel = 'local'\n[ui]\nthme = 'dark'\n",
+            Overrides::default(),
+            |_| None
+        )
+        .is_err());
     }
 }

@@ -335,6 +335,14 @@ where
                         Action::None => {}
                         Action::Quit => break Ok(()),
                         Action::ToggleMouse => toggle_mouse(&mut app),
+                        Action::SetTheme(theme) => {
+                            app.theme = theme;
+                            state.theme = theme;
+                            app.push(
+                                EntryKind::Status,
+                                format!("Theme switched to {}", theme.as_str()),
+                            );
+                        }
                         Action::Cancel => {
                             if let Some((token, _)) = &turn {
                                 if !token.is_cancelled() {
@@ -376,7 +384,7 @@ where
                         }
                         MouseEventKind::Down(MouseButton::Left)
                         | MouseEventKind::Drag(MouseButton::Left)
-                        | MouseEventKind::Up(MouseButton::Left) if app.approval.is_none() && app.completions().is_empty() => {
+                        | MouseEventKind::Up(MouseButton::Left) if app.approval.is_none() && app.theme_picker.is_none() && app.completions().is_empty() => {
                             match app.selection.mouse(mouse) {
                                 Some(TranscriptAction::Copy(text)) => copy_text(&mut app, &text),
                                 Some(TranscriptAction::ToggleTool(id)) => app.toggle_tool(id),
@@ -998,18 +1006,7 @@ async fn submit(
             }
             "/theme" => {
                 if arg.is_empty() {
-                    let choices = ThemeName::ALL
-                        .iter()
-                        .map(|t| t.as_str())
-                        .collect::<Vec<_>>()
-                        .join(", ");
-                    app.push(
-                        EntryKind::Status,
-                        format!(
-                            "Current theme: {} (available: {choices})",
-                            app.theme.as_str()
-                        ),
-                    );
+                    app.open_theme_picker();
                 } else {
                     match ThemeName::parse(arg) {
                         Ok(theme) => {
@@ -1908,6 +1905,63 @@ mod tests {
             .entries
             .iter()
             .any(|e| e.kind == EntryKind::Error && e.text.contains("invalid theme")));
+    }
+
+    #[tokio::test]
+    async fn theme_command_opens_picker_and_applies_or_cancels_selection() {
+        let (agent, session) = idle_agent();
+        let (events, _rx) = mpsc::channel(8);
+        let mut state = test_state();
+        let mut app = App::new("local".into(), "bash".into()).with_theme(state.theme);
+
+        // Cancel leaves active theme unchanged.
+        app.set_input_text("/theme");
+        super::submit(&mut app, &agent, &session, &events, &mut state).await;
+        assert!(app.theme_picker.is_some());
+        assert_eq!(
+            app.key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE)),
+            Action::None
+        );
+        assert_eq!(app.effective_theme(), ThemeName::Dark);
+        assert_eq!(
+            app.key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)),
+            Action::None
+        );
+        assert_eq!(app.theme, ThemeName::Default);
+        assert_eq!(state.theme, ThemeName::Default);
+
+        // Confirm via drive() updates both app.theme and state.theme and logs status.
+        let mut terminal = Terminal::new(TestBackend::new(80, 16)).unwrap();
+        let input = stream::iter([
+            Ok(Event::Paste("/theme".into())),
+            Ok(Event::Key(KeyEvent::new(
+                KeyCode::Enter,
+                KeyModifiers::NONE,
+            ))),
+            Ok(Event::Key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE))),
+            Ok(Event::Key(KeyEvent::new(
+                KeyCode::Enter,
+                KeyModifiers::NONE,
+            ))),
+            Ok(Event::Key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE))),
+        ]);
+        let app = drive(
+            &mut terminal,
+            &mut Box::pin(input),
+            agent,
+            session,
+            no_approvals(),
+            "local".into(),
+            &mut state,
+        )
+        .await
+        .unwrap();
+        assert_eq!(app.theme, ThemeName::Dark);
+        assert_eq!(state.theme, ThemeName::Dark);
+        assert!(app
+            .entries
+            .iter()
+            .any(|e| e.kind == EntryKind::Status && e.text.contains("Theme switched to dark")));
     }
 
     struct GuardedTool(AtomicUsize);

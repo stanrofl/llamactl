@@ -56,7 +56,7 @@ pub const SLASH_COMMANDS: &[(&str, &str)] = &[
         "/sandbox",
         "Show or switch sandbox: /sandbox [read-only|workspace-write|off]",
     ),
-    ("/theme", "Show or switch color theme: /theme [name]"),
+    ("/theme", "Open theme picker or switch theme: /theme [name]"),
     ("/clear", "Clear conversation and start a fresh turn"),
     ("/quit", "Exit Cypher"),
 ];
@@ -69,6 +69,7 @@ pub enum Action {
     /// Answers the pending approval request.
     Answer(ApprovalDecision),
     ToggleMouse,
+    SetTheme(ThemeName),
     Cancel,
     Quit,
 }
@@ -187,6 +188,8 @@ pub struct App {
     pub tools_collapsed: bool,
     pub(super) focused_tool: Option<usize>,
     pub(super) reveal_tool: Option<usize>,
+    pub(super) theme_picker: Option<usize>,
+    accepted_theme_preview: Option<ThemeName>,
     next_tool_id: usize,
     pub mouse_capture: bool,
     pub(super) selection: Selection,
@@ -243,6 +246,8 @@ impl App {
             tools_collapsed: true,
             focused_tool: None,
             reveal_tool: None,
+            theme_picker: None,
+            accepted_theme_preview: None,
             next_tool_id: 0,
             mouse_capture: true,
             selection: Selection::default(),
@@ -301,9 +306,54 @@ impl App {
         self
     }
 
+    pub fn open_theme_picker(&mut self) {
+        self.selection.cancel();
+        self.leave_tools();
+        self.search = None;
+        self.accepted_theme_preview = None;
+        self.theme_picker = Some(
+            ThemeName::ALL
+                .iter()
+                .position(|&t| t == self.theme)
+                .unwrap_or(0),
+        );
+    }
+
+    pub fn preview_theme(&self) -> Option<ThemeName> {
+        if self.approval.is_some() || self.focused_tool.is_some() || self.search.is_some() {
+            return None;
+        }
+        if let Some(idx) = self.theme_picker {
+            return ThemeName::ALL.get(idx).copied();
+        }
+        if let Some(theme) = self.accepted_theme_preview {
+            let matches_input = self
+                .input_text()
+                .trim()
+                .strip_prefix("/theme ")
+                .and_then(|arg| ThemeName::parse(arg).ok())
+                == Some(theme);
+            return matches_input.then_some(theme);
+        }
+        let completions = self.completions();
+        if completions.is_empty() {
+            return None;
+        }
+        let idx = self.completion_index.min(completions.len() - 1);
+        completions[idx]
+            .insertion
+            .strip_prefix("/theme ")
+            .and_then(|name| ThemeName::parse(name).ok())
+    }
+
+    pub fn effective_theme(&self) -> ThemeName {
+        self.preview_theme().unwrap_or(self.theme)
+    }
+
     pub fn reload_from_history(&mut self, history: &[Message]) {
         self.leave_tools();
         self.search = None;
+        self.theme_picker = None;
         self.entries.clear();
         self.bytes = 0;
         self.follow();
@@ -365,8 +415,16 @@ impl App {
     }
 
     fn reset_completions(&mut self) {
-        self.completion_index = 0;
         self.completions_dismissed = false;
+        self.accepted_theme_preview = None;
+        self.completion_index = if self.input_text() == "/theme " {
+            ThemeName::ALL
+                .iter()
+                .position(|&t| t == self.theme)
+                .unwrap_or(0)
+        } else {
+            0
+        };
     }
 
     pub fn completions(&self) -> Vec<CompletionItem> {
@@ -374,6 +432,7 @@ impl App {
             || self.approval.is_some()
             || self.focused_tool.is_some()
             || self.search.is_some()
+            || self.theme_picker.is_some()
         {
             return Vec::new();
         }
@@ -400,7 +459,11 @@ impl App {
                 .map(|t| CompletionItem {
                     replace_prefix: text.clone(),
                     insertion: format!("/theme {}", t.as_str()),
-                    description: t.description().to_owned(),
+                    description: if *t == self.theme {
+                        format!("{} (active)", t.description())
+                    } else {
+                        t.description().to_owned()
+                    },
                 })
                 .collect();
         }
@@ -650,6 +713,7 @@ impl App {
     /// Shows the approval modal for `prompt`.
     pub fn request_approval(&mut self, mut prompt: ApprovalPrompt) {
         self.selection.cancel();
+        self.theme_picker = None;
         prompt.summary = display_inline_text(&prompt.summary);
         prompt.session_pattern = display_inline_text(&prompt.session_pattern);
         prompt.detail = prompt.detail.map(display_text);
@@ -670,7 +734,7 @@ impl App {
         {
             return if self.active {
                 Action::Cancel
-            } else if self.search.take().is_some() {
+            } else if self.search.take().is_some() || self.theme_picker.take().is_some() {
                 Action::None
             } else if !self.input.is_empty() {
                 self.clear_input();
@@ -699,6 +763,7 @@ impl App {
         if key.modifiers == KeyModifiers::CONTROL && matches!(key.code, KeyCode::Char('f' | 'F')) {
             if self.search.take().is_none() {
                 self.leave_tools();
+                self.theme_picker = None;
                 self.search = Some(Search::new());
             }
             return Action::None;
@@ -725,6 +790,7 @@ impl App {
             return Action::None;
         }
         if key.code == KeyCode::F(3) {
+            self.theme_picker = None;
             if self.focused_tool.is_some() {
                 self.leave_tools();
             } else {
@@ -741,6 +807,33 @@ impl App {
                 KeyCode::PageUp => self.scroll_up(self.transcript_height),
                 KeyCode::PageDown => self.scroll_down(self.transcript_height),
                 KeyCode::End => self.follow(),
+                _ => {}
+            }
+            return Action::None;
+        }
+        if let Some(index) = self.theme_picker {
+            let count = ThemeName::ALL.len();
+            let current = index.min(count - 1);
+            match key.code {
+                KeyCode::Esc => self.theme_picker = None,
+                KeyCode::Up | KeyCode::BackTab => {
+                    self.theme_picker = Some(if current == 0 { count - 1 } else { current - 1 });
+                }
+                KeyCode::Down | KeyCode::Tab => {
+                    self.theme_picker = Some((current + 1) % count);
+                }
+                KeyCode::Home => self.theme_picker = Some(0),
+                KeyCode::End => self.theme_picker = Some(count - 1),
+                KeyCode::PageUp => self.scroll_up(self.transcript_height),
+                KeyCode::PageDown => self.scroll_down(self.transcript_height),
+                KeyCode::Enter | KeyCode::Char(' ') => {
+                    self.theme_picker = None;
+                    let chosen = ThemeName::ALL[current];
+                    if chosen != self.theme {
+                        return Action::SetTheme(chosen);
+                    }
+                    self.notify(format!("Theme unchanged ({})", self.theme.as_str()));
+                }
                 _ => {}
             }
             return Action::None;
@@ -836,6 +929,16 @@ impl App {
                     self.notify("Draft kept · Press Enter after this turn to send".into());
                     Action::None
                 } else {
+                    if !self.completions_dismissed {
+                        let completions = self.completions();
+                        if !completions.is_empty() {
+                            let idx = self.completion_index.min(completions.len() - 1);
+                            let insertion = &completions[idx].insertion;
+                            if insertion.starts_with("/theme ") {
+                                self.input.set_text(insertion);
+                            }
+                        }
+                    }
                     self.completion_index = 0;
                     Action::Submit
                 }
@@ -922,10 +1025,14 @@ impl App {
             } else {
                 ""
             };
+            let keep_open = (item.insertion == "/resume" && !self.saved_sessions.is_empty())
+                || item.insertion == "/theme";
             self.set_input_text(&format!("{}{suffix}", item.insertion));
-            self.completions_dismissed = !((item.insertion == "/resume"
-                && !self.saved_sessions.is_empty())
-                || item.insertion == "/theme");
+            self.completions_dismissed = !keep_open;
+            self.accepted_theme_preview = item
+                .insertion
+                .strip_prefix("/theme ")
+                .and_then(|name| ThemeName::parse(name).ok());
             return;
         }
         // Replace the `@...` token immediately before the cursor.
@@ -988,19 +1095,18 @@ impl App {
     fn clear_input(&mut self) {
         self.history_cursor = None;
         self.history_draft.clear();
-        self.reset_completions();
         self.input.clear();
+        self.reset_completions();
     }
 
     pub fn paste(&mut self, text: &str) {
-        if self.approval.is_some() || self.focused_tool.is_some() {
+        if self.approval.is_some() || self.focused_tool.is_some() || self.theme_picker.is_some() {
             return;
         }
         if let Some(search) = &mut self.search {
             search.paste(text);
             return;
         }
-        self.reset_completions();
         let current_len = self.input_text().len();
         let mut accepted = String::new();
         for character in text.replace("\r\n", "\n").chars() {
@@ -1015,11 +1121,13 @@ impl App {
             accepted.push(character);
         }
         self.input.insert_str(&accepted);
+        self.reset_completions();
     }
 
     pub fn clear(&mut self) {
         self.leave_tools();
         self.search = None;
+        self.theme_picker = None;
         self.pending_attachments.clear();
         self.entries.clear();
         self.bytes = 0;
@@ -1937,5 +2045,55 @@ mod tests {
         app.key(key(KeyCode::Tab));
         assert_eq!(app.input_text(), "/theme high-contrast");
         assert!(app.completions().is_empty());
+    }
+
+    #[test]
+    fn theme_picker_previews_live_applies_on_enter_and_reverts_on_escape() {
+        let mut app = App::new("local".into(), "bash".into()).with_theme(ThemeName::Default);
+        app.open_theme_picker();
+        assert_eq!(app.effective_theme(), ThemeName::Default);
+        assert!(app.completions().is_empty());
+
+        app.key(key(KeyCode::Down));
+        assert_eq!(app.effective_theme(), ThemeName::Dark);
+        assert_eq!(app.theme, ThemeName::Default);
+
+        assert_eq!(app.key(key(KeyCode::Esc)), Action::None);
+        assert!(app.theme_picker.is_none());
+        assert_eq!(app.effective_theme(), ThemeName::Default);
+
+        app.open_theme_picker();
+        app.key(key(KeyCode::Down));
+        assert_eq!(
+            app.key(key(KeyCode::Enter)),
+            Action::SetTheme(ThemeName::Dark)
+        );
+        assert!(app.theme_picker.is_none());
+    }
+
+    #[test]
+    fn theme_completions_preview_live_and_enter_applies_highlighted_theme() {
+        let mut app = App::new("local".into(), "bash".into()).with_theme(ThemeName::Dark);
+        app.paste("/theme ");
+        assert_eq!(app.effective_theme(), ThemeName::Dark);
+
+        app.key(key(KeyCode::Down));
+        assert_eq!(app.effective_theme(), ThemeName::Light);
+
+        app.key(key(KeyCode::Tab));
+        assert_eq!(app.input_text(), "/theme light");
+        assert!(app.completions().is_empty());
+        assert_eq!(app.effective_theme(), ThemeName::Light);
+
+        app.key(key(KeyCode::Esc));
+        assert_eq!(app.input_text(), "");
+        assert_eq!(app.effective_theme(), ThemeName::Dark);
+
+        app.paste("/theme ");
+        assert_eq!(app.effective_theme(), ThemeName::Dark);
+        app.key(key(KeyCode::Down));
+        assert_eq!(app.effective_theme(), ThemeName::Light);
+        assert_eq!(app.key(key(KeyCode::Enter)), Action::Submit);
+        assert_eq!(app.input_text(), "/theme light");
     }
 }

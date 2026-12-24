@@ -14,7 +14,7 @@ use super::prompt::Prompt;
 use super::selection::{CopyRow, TranscriptAction, COPY_BUTTON};
 use super::theme::{FocusedRowStyle, Theme};
 use crate::agent::runtime::{ApprovalKind, ApprovalPrompt};
-use crate::config::AgentMode;
+use crate::config::{AgentMode, ThemeName};
 
 const SPINNER: &[&str] = &["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
 
@@ -86,7 +86,8 @@ fn update_search(app: &mut App, width: u16, mut opts: RenderOptions) {
 }
 
 pub fn draw(frame: &mut Frame<'_>, app: &mut App) {
-    let theme = Theme::for_name(app.theme);
+    let effective_theme = app.effective_theme();
+    let theme = Theme::for_name(effective_theme);
     let area = frame.area();
     if area.width < 20 || area.height < 7 {
         app.selection = Default::default();
@@ -323,6 +324,11 @@ pub fn draw(frame: &mut Frame<'_>, app: &mut App) {
             " Tools · ↑↓ select · Enter toggle · Esc done ",
             theme.accent,
         )
+    } else if app.theme_picker.is_some() {
+        Line::styled(
+            " Theme · ↑↓ preview · Enter apply · Esc cancel ",
+            theme.accent,
+        )
     } else if let Some(activity) = app.active_activity_label() {
         let spinner = spinner_glyph(app.spinner_frame);
         Line::from(Span::styled(
@@ -363,12 +369,15 @@ pub fn draw(frame: &mut Frame<'_>, app: &mut App) {
         width: areas[2].width.saturating_sub(2),
         height: input_rows,
     };
-    let cursor_style =
-        if app.approval.is_some() || app.focused_tool.is_some() || app.search.is_some() {
-            theme.chrome
-        } else {
-            Style::default().add_modifier(Modifier::REVERSED)
-        };
+    let cursor_style = if app.approval.is_some()
+        || app.focused_tool.is_some()
+        || app.search.is_some()
+        || app.theme_picker.is_some()
+    {
+        theme.chrome
+    } else {
+        Style::default().add_modifier(Modifier::REVERSED)
+    };
     app.input.render(frame, input_area, cursor_style);
 
     let (footer, footer_style) = if app.approval.is_some() {
@@ -376,6 +385,24 @@ pub fn draw(frame: &mut Frame<'_>, app: &mut App) {
             " ↑↓ PgUp/PgDn Scroll   Home/End Jump   Esc Deny   Ctrl-C Cancel ".to_owned(),
             theme.warning,
         )
+    } else if app.theme_picker.is_some() {
+        if effective_theme != app.theme {
+            (
+                format!(
+                    " Previewing theme: {}   ↑↓ Select   Enter Apply   Esc Cancel ",
+                    effective_theme.as_str()
+                ),
+                theme.accent,
+            )
+        } else {
+            (
+                format!(
+                    " Active theme: {}   ↑↓ Preview   Enter Keep   Esc Cancel ",
+                    app.theme.as_str()
+                ),
+                theme.secondary,
+            )
+        }
     } else if let Some((notice, _)) = &app.notice {
         (format!(" {notice}"), theme.accent)
     } else if app.scroll > 0 {
@@ -395,6 +422,17 @@ pub fn draw(frame: &mut Frame<'_>, app: &mut App) {
                 } else {
                     "Clear"
                 }
+            ),
+            theme.accent,
+        )
+    } else if app
+        .preview_theme()
+        .is_some_and(|preview| preview != app.theme)
+    {
+        (
+            format!(
+                " Previewing theme: {}   Enter Apply   Esc Revert ",
+                effective_theme.as_str()
             ),
             theme.accent,
         )
@@ -426,6 +464,10 @@ pub fn draw(frame: &mut Frame<'_>, app: &mut App) {
         }
     } else {
         frame.render_widget(Paragraph::new(footer).style(footer_style), areas[3]);
+    }
+
+    if let Some(selected) = app.theme_picker.filter(|_| app.approval.is_none()) {
+        draw_theme_picker(frame, transcript_area, selected, app.theme, &theme);
     }
 
     let completions = app.completions();
@@ -728,10 +770,75 @@ fn draw_completions(
         })
         .collect();
     frame.render_widget(Clear, popup);
+    let title = if items
+        .first()
+        .is_some_and(|item| item.insertion.starts_with("/theme "))
+    {
+        " Theme · ↑↓ preview · Enter apply · Esc revert "
+    } else {
+        " ↑↓ select · Tab complete "
+    };
     let mut block = Block::default()
         .borders(Borders::ALL)
         .border_style(theme.chrome)
-        .title(" ↑↓ select · Tab complete ");
+        .title(title);
+    if items.len() > visible {
+        block = block.title_bottom(format!(" {}/{} ", selected + 1, items.len()));
+    }
+    frame.render_widget(Paragraph::new(Text::from(lines)).block(block), popup);
+}
+
+fn draw_theme_picker(
+    frame: &mut Frame<'_>,
+    transcript_area: Rect,
+    selected: usize,
+    active: ThemeName,
+    theme: &Theme,
+) {
+    if transcript_area.height < 4 || transcript_area.width < 24 {
+        return;
+    }
+    let items = ThemeName::ALL;
+    let selected = selected.min(items.len().saturating_sub(1));
+    let visible = items.len().min(usize::from(transcript_area.height - 2));
+    let start = (selected + 1).saturating_sub(visible);
+    let height = visible as u16 + 2;
+    let width = transcript_area.width.min(72);
+    let popup = Rect {
+        x: transcript_area.x + 1,
+        y: transcript_area.y + transcript_area.height.saturating_sub(height),
+        width: width.saturating_sub(1),
+        height,
+    };
+    let lines: Vec<Line<'static>> = items
+        .iter()
+        .enumerate()
+        .skip(start)
+        .take(visible)
+        .map(|(idx, &item)| {
+            let is_selected = idx == selected;
+            let marker = if is_selected { "› " } else { "  " };
+            let name_style = if is_selected {
+                theme.accent.add_modifier(Modifier::BOLD)
+            } else {
+                theme.text
+            };
+            let desc = if item == active {
+                format!("{} (active)", item.description())
+            } else {
+                item.description().to_owned()
+            };
+            Line::from(vec![
+                Span::styled(format!("{marker}{:<14}", item.as_str()), name_style),
+                Span::styled(desc, theme.secondary),
+            ])
+        })
+        .collect();
+    frame.render_widget(Clear, popup);
+    let mut block = Block::default()
+        .borders(Borders::ALL)
+        .border_style(theme.accent)
+        .title(" Theme · ↑↓ preview · Enter apply · Esc cancel ");
     if items.len() > visible {
         block = block.title_bottom(format!(" {}/{} ", selected + 1, items.len()));
     }
@@ -2936,5 +3043,33 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn theme_picker_updates_rendered_colors_live_and_reverts_on_escape() {
+        let mut app = App::new("local".into(), "bash".into()).with_theme(ThemeName::Default);
+        app.open_theme_picker();
+        let mut terminal = Terminal::new(TestBackend::new(80, 16)).unwrap();
+
+        terminal.draw(|frame| draw(frame, &mut app)).unwrap();
+        assert_eq!(terminal.backend().buffer()[(1, 0)].fg, Color::Cyan);
+        let initial = screen(&terminal);
+        assert!(initial.contains("Theme · ↑↓ preview"), "{initial}");
+        assert!(initial.contains("(active)"), "{initial}");
+
+        app.key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
+        terminal.draw(|frame| draw(frame, &mut app)).unwrap();
+        assert_eq!(app.theme, ThemeName::Default);
+        assert_eq!(terminal.backend().buffer()[(1, 0)].fg, Color::Indexed(81));
+        let previewing = screen(&terminal);
+        assert!(
+            previewing.contains("Previewing theme: dark"),
+            "{previewing}"
+        );
+
+        app.key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        terminal.draw(|frame| draw(frame, &mut app)).unwrap();
+        assert_eq!(terminal.backend().buffer()[(1, 0)].fg, Color::Cyan);
+        assert!(!screen(&terminal).contains("Theme · ↑↓ preview"));
     }
 }

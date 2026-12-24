@@ -44,7 +44,9 @@ use self::selection::TranscriptAction;
 use crate::agent::compact;
 use crate::agent::events::{AgentError, AgentEvent};
 use crate::agent::runtime::{Agent, ApprovalDecision, ApprovalPrompt, Approver, TurnOutcome};
-use crate::agent::session::{list_sessions, mention_paths, resolve_session_path, Session};
+use crate::agent::session::{
+    list_sessions, mention_paths, resolve_session_path, SaveOutcome, Session, LATEST_SESSION_ID,
+};
 use crate::cli::{build_tool_registry, new_shell};
 use crate::config::{AgentMode, PresetConfig, SandboxMode, WorkspaceConfig};
 use crate::llm::{Message, PromptContext, UserPrompt};
@@ -266,7 +268,7 @@ where
         .shell
         .as_ref()
         .map_or(state.workspace.sandbox_mode, |s| s.sandbox_mode());
-    let (mode, current_tokens, history_snapshot, persistence_failed, startup_warning) = {
+    let (mode, current_tokens, history_snapshot, persistence_failed, startup_warning, session_name) = {
         let mut locked = session.lock().await;
         (
             locked.mode(),
@@ -274,6 +276,7 @@ where
             locked.history.clone(),
             locked.persistence_error().is_some(),
             locked.take_persistence_warning(),
+            locked.saved_name().map(str::to_owned),
         )
     };
     let mut app = App::new(model, state.shell_name())
@@ -281,6 +284,7 @@ where
         .with_sandbox_mode(sandbox_mode)
         .with_context_window(agent.context_window().unwrap_or(0));
     app.workspace_root = Some(state.workspace.root.clone());
+    app.session_name = session_name;
     refresh_recent_sessions(&mut app, state);
     app.current_tokens = current_tokens;
     app.persistence_failed = persistence_failed;
@@ -502,6 +506,7 @@ async fn submit(
             "/clear" => {
                 let mut locked = session.lock().await;
                 locked.clear();
+                app.session_name = None;
                 app.current_tokens = locked.current_tokens();
                 app.clear();
                 sync_session_persistence(app, &mut locked);
@@ -651,6 +656,56 @@ async fn submit(
                 }
                 return SubmitOutcome::None;
             }
+            "/save" => {
+                if arg.is_empty() {
+                    let msg = match session.lock().await.saved_name() {
+                        Some(name) => format!("Current session is saved as '{name}'"),
+                        None => "Usage: /save [--force] <name>".to_owned(),
+                    };
+                    app.push(EntryKind::Status, msg);
+                    return SubmitOutcome::None;
+                }
+                let Some(dir) = state.sessions_dir.as_ref() else {
+                    app.push(
+                        EntryKind::Error,
+                        "Sessions directory unavailable".to_owned(),
+                    );
+                    return SubmitOutcome::None;
+                };
+                let (raw_name, force) = match parse_save_args(arg) {
+                    Ok(parsed) => parsed,
+                    Err(err) => {
+                        app.push(EntryKind::Error, format!("Save failed: {err:#}"));
+                        return SubmitOutcome::None;
+                    }
+                };
+                let model = agent.model();
+                let mut locked = session.lock().await;
+                match locked.save_as(
+                    dir,
+                    &raw_name,
+                    Some(&state.workspace.root),
+                    Some(&model),
+                    force,
+                ) {
+                    Ok(SaveOutcome::Saved { name, .. }) => {
+                        app.session_name = Some(name.clone());
+                        sync_session_persistence(app, &mut locked);
+                        drop(locked);
+                        refresh_recent_sessions(app, state);
+                        app.push(EntryKind::Status, format!("Saved session as '{name}'"));
+                    }
+                    Ok(SaveOutcome::AlreadySaved { name, .. }) => {
+                        app.session_name = Some(name.clone());
+                        app.push(
+                            EntryKind::Status,
+                            format!("Session is already saved as '{name}'"),
+                        );
+                    }
+                    Err(err) => app.push(EntryKind::Error, format!("Save failed: {err:#}")),
+                }
+                return SubmitOutcome::None;
+            }
             "/sessions" => {
                 let Some(dir) = state.sessions_dir.as_ref() else {
                     app.push(
@@ -673,9 +728,14 @@ async fn submit(
                             } else {
                                 s.preview.as_str()
                             };
+                            let label = if s.is_latest {
+                                format!("{} (unsaved)", s.id)
+                            } else {
+                                s.id
+                            };
                             out.push_str(&format!(
                                 "  {}  [{} / {}]  {} msgs  {}\n",
-                                s.id, mode, model, s.message_count, preview
+                                label, mode, model, s.message_count, preview
                             ));
                         }
                         app.push(EntryKind::Status, out.trim_end().to_owned());
@@ -727,20 +787,32 @@ async fn submit(
                         app.pending_attachments.clear();
                         app.mode = loaded_mode;
                         app.current_tokens = loaded.current_tokens();
+                        app.session_name = loaded.saved_name().map(str::to_owned);
                         app.reload_from_history(&loaded.history);
+                        let label = loaded
+                            .saved_name()
+                            .map(str::to_owned)
+                            .or_else(|| {
+                                path.file_name()
+                                    .and_then(|n| n.to_str())
+                                    .is_some_and(|n| n.eq_ignore_ascii_case("latest.jsonl"))
+                                    .then(|| LATEST_SESSION_ID.to_owned())
+                            })
+                            .unwrap_or_else(|| {
+                                path.file_name()
+                                    .and_then(|n| n.to_str())
+                                    .unwrap_or("session")
+                                    .to_owned()
+                            });
                         let mut locked = session.lock().await;
                         *locked = loaded;
                         app.push(
                             EntryKind::Status,
-                            format!(
-                                "Resumed {} ({} mode)",
-                                path.file_name()
-                                    .and_then(|n| n.to_str())
-                                    .unwrap_or("session"),
-                                loaded_mode.as_str()
-                            ),
+                            format!("Resumed {label} ({} mode)", loaded_mode.as_str()),
                         );
                         sync_session_persistence(app, &mut locked);
+                        drop(locked);
+                        refresh_recent_sessions(app, state);
                     }
                     Err(err) => app.push(EntryKind::Error, format!("Resume failed: {err:#}")),
                 }
@@ -975,13 +1047,36 @@ fn start_turn(
     SubmitOutcome::Turn((token, handle))
 }
 
+fn parse_save_args(arg: &str) -> Result<(String, bool)> {
+    let mut name: Option<&str> = None;
+    let mut force = false;
+    for token in arg.split_whitespace() {
+        match token {
+            "--force" | "-f" => force = true,
+            other if other.starts_with('-') => {
+                anyhow::bail!("unknown option '{other}'; usage: /save [--force] <name>")
+            }
+            other => {
+                if name.is_some() {
+                    anyhow::bail!("session name cannot contain spaces; use hyphens instead");
+                }
+                name = Some(other);
+            }
+        }
+    }
+    let name = name.ok_or_else(|| anyhow::anyhow!("usage: /save [--force] <name>"))?;
+    Ok((name.to_owned(), force))
+}
+
 fn refresh_recent_sessions(app: &mut App, state: &TuiState) {
     const LIMIT: usize = 5;
     let Some(dir) = state.sessions_dir.as_ref() else {
+        app.saved_sessions.clear();
         app.recent_sessions.clear();
         return;
     };
     let all = list_sessions(dir).unwrap_or_default();
+    app.saved_sessions = all.clone();
     let ws = state.workspace.root.display().to_string();
     let matching: Vec<_> = all
         .iter()
@@ -2317,19 +2412,29 @@ mod tests {
         let other = crate::test_support::TempWorkspace::new();
         let sessions_dir = temp.0.join("sessions");
 
-        let mut other_session = Session::new("sys", ToolRegistry::default()).with_persistence(
-            sessions_dir.clone(),
-            Some(other.0.clone()),
-            Some("local".into()),
-        );
+        let mut other_session = Session::new("sys", ToolRegistry::default());
         other_session.push_message(Message::User("other workspace task".into()));
+        other_session
+            .save_as(
+                &sessions_dir,
+                "other-ws",
+                Some(&other.0),
+                Some("local"),
+                false,
+            )
+            .unwrap();
 
-        let mut ws_session = Session::new("sys", ToolRegistry::default()).with_persistence(
-            sessions_dir.clone(),
-            Some(temp.0.clone()),
-            Some("local".into()),
-        );
+        let mut ws_session = Session::new("sys", ToolRegistry::default());
         ws_session.push_message(Message::User("current workspace task".into()));
+        ws_session
+            .save_as(
+                &sessions_dir,
+                "ws-task",
+                Some(&temp.0),
+                Some("local"),
+                false,
+            )
+            .unwrap();
 
         let (agent, session) = idle_agent();
         let mut state = test_state();
@@ -2348,6 +2453,7 @@ mod tests {
         assert_eq!(app.workspace_root.as_deref(), Some(temp.0.as_path()));
         assert_eq!(app.recent_sessions.len(), 1);
         assert_eq!(app.recent_sessions[0].preview, "current workspace task");
+        assert_eq!(app.saved_sessions.len(), 2);
 
         // Running /clear refreshes recent_sessions so newly persisted turns appear immediately.
         let mut live_session = Session::new("sys", ToolRegistry::default()).with_persistence(
@@ -2380,6 +2486,79 @@ mod tests {
         assert!(app2
             .recent_sessions
             .iter()
-            .any(|s| s.preview == "just finished task"));
+            .any(|s| s.preview == "just finished task" && s.is_latest));
+    }
+
+    #[tokio::test]
+    async fn tui_save_force_clear_and_resume_manage_session_name() {
+        let temp = crate::test_support::TempWorkspace::new();
+        let sessions_dir = temp.0.join("sessions");
+
+        let mut existing = Session::new("sys", ToolRegistry::default());
+        existing.push_message(Message::User("old chat".into()));
+        existing
+            .save_as(&sessions_dir, "target", Some(&temp.0), Some("local"), false)
+            .unwrap();
+
+        let mut live = Session::new("sys", ToolRegistry::default()).with_persistence(
+            sessions_dir.clone(),
+            Some(temp.0.clone()),
+            Some("local".into()),
+        );
+        live.push_message(Message::User("new chat".into()));
+        let session = Arc::new(Mutex::new(live));
+        let (agent, _) = idle_agent();
+        let mut state = test_state();
+        state.workspace.root = temp.0.clone();
+        state.sessions_dir = Some(sessions_dir.clone());
+
+        let (sender, driver) =
+            spawn_driver_with_state(agent, session.clone(), no_approvals(), state);
+        // Without --force, refuses to overwrite existing session.
+        submit(&sender, "/save target");
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        // With --force, saves and binds the session name.
+        submit(&sender, "/save --force target");
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        send_key(&sender, KeyCode::Esc);
+
+        let app = tokio::time::timeout(Duration::from_secs(3), driver)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_eq!(app.session_name.as_deref(), Some("target"));
+        assert!(app
+            .entries
+            .iter()
+            .any(|e| e.kind == EntryKind::Error && e.text.contains("already exists")));
+        assert!(app
+            .entries
+            .iter()
+            .any(|e| e.kind == EntryKind::Status && e.text.contains("Saved session as 'target'")));
+        assert!(!sessions_dir.join("latest.jsonl").exists());
+
+        // /clear detaches session_name, and /resume target restores it.
+        let (agent2, _) = idle_agent();
+        let mut state2 = test_state();
+        state2.workspace.root = temp.0.clone();
+        state2.sessions_dir = Some(sessions_dir);
+        let (sender2, driver2) = spawn_driver_with_state(agent2, session, no_approvals(), state2);
+        submit(&sender2, "/clear");
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        submit(&sender2, "/resume target");
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        send_key(&sender2, KeyCode::Esc);
+
+        let app2 = tokio::time::timeout(Duration::from_secs(3), driver2)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_eq!(app2.session_name.as_deref(), Some("target"));
+        assert!(app2
+            .entries
+            .iter()
+            .any(|e| e.kind == EntryKind::Status && e.text.contains("Resumed target")));
     }
 }

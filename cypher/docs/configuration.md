@@ -98,7 +98,7 @@ Options:
   --max-iterations <COUNT>    Maximum LLM requests
   --command-timeout <SECONDS> Command timeout
   --sandbox <MODE>            Sandbox mode: read-only, workspace-write, off
-  --resume [PATH|ID]          Resume a saved session (defaults to latest)
+  --resume [PATH|NAME]        Resume a saved session (defaults to latest)
   --list-sessions             List saved sessions and exit
   --confirm                   Ask before each shell command
   -h, --help                  Show this help

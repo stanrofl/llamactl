@@ -22,7 +22,10 @@ const ELIDED: &str = "[output elided to fit the history budget]";
 const FRAMING_BYTES: usize = 32;
 const CHARS_PER_TOKEN: f64 = 3.5;
 
-static NEXT_SESSION_SEQ: AtomicU64 = AtomicU64::new(0);
+pub const LATEST_SESSION_ID: &str = "latest";
+const LATEST_SESSION_FILENAME: &str = "latest.jsonl";
+
+static NEXT_TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -128,6 +131,13 @@ pub struct SessionSummary {
     pub mode: Option<AgentMode>,
     pub message_count: usize,
     pub preview: String,
+    pub is_latest: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SaveOutcome {
+    Saved { name: String, path: PathBuf },
+    AlreadySaved { name: String, path: PathBuf },
 }
 
 #[derive(Clone, Debug, Default)]
@@ -161,6 +171,7 @@ impl PersistenceStatus {
 struct SessionPersistence {
     dir: PathBuf,
     path: Option<PathBuf>,
+    saved_name: Option<String>,
     workspace: Option<PathBuf>,
     model: Option<String>,
     mode: AgentMode,
@@ -421,7 +432,7 @@ impl Session {
         }
     }
 
-    /// Enables append-only JSONL logging into `dir` once conversation turns begin.
+    /// Enables append-only JSONL logging into rolling `latest.jsonl` under `dir` once turns begin.
     pub fn with_persistence(
         mut self,
         dir: PathBuf,
@@ -431,12 +442,200 @@ impl Session {
         self.persistence = Some(SessionPersistence {
             dir,
             path: None,
+            saved_name: None,
             workspace,
             model,
             mode: self.mode,
             disk_message_count: 0,
         });
         self
+    }
+
+    /// Returns whether the session contains at least one non-system message.
+    pub fn has_conversation(&self) -> bool {
+        self.history
+            .iter()
+            .any(|message| !matches!(message, Message::System { .. }))
+    }
+
+    /// Returns the explicit saved name bound to this session, or `None` for unsaved / rolling `latest`.
+    pub fn saved_name(&self) -> Option<&str> {
+        self.persistence
+            .as_ref()
+            .and_then(|persistence| persistence.saved_name.as_deref())
+    }
+
+    /// Saves the conversation as `<dir>/<name>.jsonl` and binds the session to it.
+    pub fn save_as(
+        &mut self,
+        dir: &Path,
+        raw_name: &str,
+        workspace: Option<&Path>,
+        model: Option<&str>,
+        force: bool,
+    ) -> Result<SaveOutcome> {
+        let name = validate_session_name(raw_name)?;
+        if !self.has_conversation() {
+            bail!("nothing to save yet");
+        }
+        ensure_private_dir(dir)?;
+        let target_path = dir.join(format!("{name}.jsonl"));
+
+        let same_target = self
+            .persistence
+            .as_ref()
+            .and_then(|p| p.path.as_deref())
+            .is_some_and(|p| p == target_path.as_path());
+        if same_target && self.persistence_error().is_none() && target_path.is_file() {
+            return Ok(SaveOutcome::AlreadySaved {
+                name,
+                path: target_path,
+            });
+        }
+        if !force && !same_target && target_path.exists() {
+            bail!("session '{name}' already exists; choose another name or pass --force");
+        }
+
+        let healthy_src = self
+            .persistence
+            .as_ref()
+            .filter(|_| self.persistence_error().is_none())
+            .and_then(|p| p.path.clone())
+            .filter(|p| p.is_file());
+        let old_disk_count = self
+            .persistence
+            .as_ref()
+            .map_or(0, |p| p.disk_message_count);
+        let was_rolling_latest = self.persistence.as_ref().is_some_and(|p| {
+            p.saved_name.is_none()
+                && p.path.as_deref() == Some(dir.join(LATEST_SESSION_FILENAME).as_path())
+        });
+
+        let now = unix_now_secs();
+        let (records, disk_message_count) = if let Some(src_path) = healthy_src.as_deref() {
+            let file = File::open(src_path)
+                .with_context(|| format!("cannot open session file {}", src_path.display()))?;
+            let reader = BufReader::new(file);
+            let mut records = Vec::new();
+            let mut saw_meta = false;
+            for (index, line) in reader.lines().enumerate() {
+                let line =
+                    line.with_context(|| format!("cannot read session line {}", index + 1))?;
+                let trimmed = line.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                let mut record = parse_log_record(trimmed).with_context(|| {
+                    format!(
+                        "invalid JSONL record at {} line {}",
+                        src_path.display(),
+                        index + 1
+                    )
+                })?;
+                if let LogRecord::Meta {
+                    id,
+                    workspace: ws,
+                    model: m,
+                    ..
+                } = &mut record
+                {
+                    if !saw_meta {
+                        saw_meta = true;
+                        name.clone_into(id);
+                        if let Some(workspace) = workspace {
+                            *ws = Some(workspace.display().to_string());
+                        }
+                        if let Some(model) = model {
+                            *m = Some(model.to_owned());
+                        }
+                    }
+                }
+                records.push(record);
+            }
+            if !saw_meta {
+                records.insert(
+                    0,
+                    LogRecord::Meta {
+                        id: name.clone(),
+                        created_at: now,
+                        workspace: workspace.map(|p| p.display().to_string()),
+                        model: model.map(str::to_owned),
+                        mode: Some(self.mode),
+                    },
+                );
+            }
+            (records, old_disk_count)
+        } else {
+            let mut records = Vec::with_capacity(self.history.len() + 1);
+            records.push(LogRecord::Meta {
+                id: name.clone(),
+                created_at: now,
+                workspace: workspace.map(|p| p.display().to_string()),
+                model: model.map(str::to_owned),
+                mode: Some(self.mode),
+            });
+            for message in &self.history {
+                records.push(LogRecord::Message {
+                    message: message.clone(),
+                });
+            }
+            (records, self.history.len())
+        };
+
+        if !force && !same_target {
+            let mut file = match create_private_file(&target_path) {
+                Ok(file) => file,
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                    bail!("session '{name}' already exists; choose another name or pass --force");
+                }
+                Err(error) => {
+                    return Err(error).with_context(|| {
+                        format!("cannot create session file {}", target_path.display())
+                    });
+                }
+            };
+            if let Err(error) = write_all_records(&mut file, &records)
+                .with_context(|| format!("cannot write session file {}", target_path.display()))
+            {
+                let _ = fs::remove_file(&target_path);
+                return Err(error);
+            }
+        } else {
+            let (tmp_path, mut tmp_file) = create_temp_private_file(dir)?;
+            let write_res = (|| -> Result<()> {
+                write_all_records(&mut tmp_file, &records)
+                    .with_context(|| format!("cannot write session file {}", tmp_path.display()))?;
+                drop(tmp_file);
+                fs::rename(&tmp_path, &target_path).with_context(|| {
+                    format!("cannot replace session file {}", target_path.display())
+                })
+            })();
+            if write_res.is_err() {
+                let _ = fs::remove_file(&tmp_path);
+            }
+            write_res?;
+        }
+
+        let latest_path = dir.join(LATEST_SESSION_FILENAME);
+        if was_rolling_latest && target_path != latest_path {
+            let _ = fs::remove_file(latest_path);
+        }
+
+        self.persistence = Some(SessionPersistence {
+            dir: dir.to_path_buf(),
+            path: Some(target_path.clone()),
+            saved_name: Some(name.clone()),
+            workspace: workspace.map(Path::to_path_buf),
+            model: model.map(str::to_owned),
+            mode: self.mode,
+            disk_message_count,
+        });
+        self.persistence_status.clear();
+
+        Ok(SaveOutcome::Saved {
+            name,
+            path: target_path,
+        })
     }
 
     /// Records that session persistence could not be initialized while continuing in memory.
@@ -468,6 +667,12 @@ impl Session {
             .with_context(|| format!("cannot open session file {}", path.display()))?;
         let reader = BufReader::new(file);
         let mut history = Vec::new();
+        let fallback_id = path
+            .file_stem()
+            .and_then(|stem| stem.to_str())
+            .unwrap_or("session")
+            .to_owned();
+        let mut id = fallback_id;
         let mut workspace = None;
         let mut model = None;
         let mut mode = AgentMode::Agent;
@@ -487,11 +692,15 @@ impl Session {
             })?;
             match record {
                 LogRecord::Meta {
+                    id: meta_id,
                     workspace: ws,
                     model: m,
                     mode: md,
                     ..
                 } => {
+                    if !meta_id.trim().is_empty() {
+                        id = meta_id;
+                    }
                     if workspace.is_none() {
                         workspace = ws.map(PathBuf::from);
                     }
@@ -536,6 +745,7 @@ impl Session {
             .unwrap_or_else(|| PathBuf::from("."));
 
         let disk_message_count = history.len();
+        let is_latest = is_latest_session(&id, path);
         Ok(Self {
             history,
             tools,
@@ -547,6 +757,7 @@ impl Session {
             persistence: Some(SessionPersistence {
                 dir,
                 path: Some(path.to_path_buf()),
+                saved_name: (!is_latest).then_some(id),
                 workspace,
                 model,
                 mode,
@@ -579,7 +790,7 @@ impl Session {
             return;
         };
         if persistence.path.is_none() {
-            let (path, mut file) = match create_session_file(
+            let (path, mut file) = match create_rolling_latest_file(
                 &persistence.dir,
                 persistence.workspace.as_deref(),
                 persistence.model.as_deref(),
@@ -612,6 +823,7 @@ impl Session {
                 }
             }
             persistence.path = Some(path);
+            persistence.saved_name = None;
             persistence.disk_message_count = written;
             if let Some(error) = write_error {
                 let message = format_persistence_warning(&error);
@@ -688,6 +900,7 @@ impl Session {
         self.compacted_prefix_end = 0;
         if let Some(persistence) = &mut self.persistence {
             persistence.path = None;
+            persistence.saved_name = None;
             persistence.disk_message_count = 0;
             self.persistence_status.clear();
         }
@@ -796,11 +1009,53 @@ fn default_sessions_dir_with(var: impl Fn(&str) -> Option<OsString>) -> Option<P
         .map(|base| base.join("cypher").join("sessions"))
 }
 
+pub fn validate_session_name(raw: &str) -> Result<String> {
+    let trimmed = raw.trim();
+    let name = if trimmed.len() >= 6 && trimmed[trimmed.len() - 6..].eq_ignore_ascii_case(".jsonl")
+    {
+        &trimmed[..trimmed.len() - 6]
+    } else {
+        trimmed
+    };
+    if name.is_empty() {
+        bail!("session name cannot be empty");
+    }
+    if name.len() > 80 {
+        bail!("session name must be 80 characters or fewer");
+    }
+    if name.eq_ignore_ascii_case(LATEST_SESSION_ID) {
+        bail!("session name '{LATEST_SESSION_ID}' is reserved for the rolling recovery session");
+    }
+    if name.chars().any(char::is_whitespace) {
+        bail!("session name cannot contain spaces; use hyphens instead");
+    }
+    if name.contains("..") {
+        bail!("session name cannot contain '..'");
+    }
+    let mut chars = name.chars();
+    let first = chars.next().expect("checked non-empty");
+    if !first.is_ascii_alphanumeric() {
+        bail!("session name must start with an ASCII letter or digit");
+    }
+    if !chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-')) {
+        bail!("session name may only contain ASCII letters, digits, '.', '_', and '-'");
+    }
+    Ok(name.to_owned())
+}
+
+fn is_latest_session(id: &str, path: &Path) -> bool {
+    id.eq_ignore_ascii_case(LATEST_SESSION_ID)
+        || path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(|name| name.eq_ignore_ascii_case(LATEST_SESSION_FILENAME))
+}
+
 pub fn list_sessions(dir: &Path) -> Result<Vec<SessionSummary>> {
     if !dir.exists() {
         return Ok(Vec::new());
     }
-    let mut summaries = Vec::new();
+    let mut entries = Vec::new();
     for entry in fs::read_dir(dir)
         .with_context(|| format!("cannot read sessions directory {}", dir.display()))?
     {
@@ -809,22 +1064,36 @@ pub fn list_sessions(dir: &Path) -> Result<Vec<SessionSummary>> {
         if path.extension().and_then(|ext| ext.to_str()) != Some("jsonl") || !path.is_file() {
             continue;
         }
-        if let Ok(summary) = summarize_session(&path) {
-            summaries.push(summary);
+        if let Ok(item) = summarize_session(&path) {
+            entries.push(item);
         }
     }
-    summaries.sort_by(|a, b| {
-        b.created_at
-            .cmp(&a.created_at)
+    entries.sort_by(|(a_mtime, a), (b_mtime, b)| {
+        b_mtime
+            .cmp(a_mtime)
+            .then_with(|| b.created_at.cmp(&a.created_at))
+            .then_with(|| b.is_latest.cmp(&a.is_latest))
             .then_with(|| b.id.cmp(&a.id))
     });
-    Ok(summaries)
+    Ok(entries.into_iter().map(|(_, summary)| summary).collect())
 }
 
 pub fn resolve_session_path(dir: &Path, target: Option<&str>) -> Result<PathBuf> {
     let target = target.map(str::trim).filter(|value| !value.is_empty());
     match target {
-        None | Some("latest") => {
+        None => {
+            let sessions = list_sessions(dir)?;
+            sessions
+                .into_iter()
+                .next()
+                .map(|summary| summary.path)
+                .ok_or_else(|| anyhow!("no saved sessions found in {}", dir.display()))
+        }
+        Some(spec) if spec.eq_ignore_ascii_case(LATEST_SESSION_ID) => {
+            let latest = dir.join(LATEST_SESSION_FILENAME);
+            if latest.is_file() {
+                return Ok(latest);
+            }
             let sessions = list_sessions(dir)?;
             sessions
                 .into_iter()
@@ -861,7 +1130,7 @@ pub fn resolve_session_path(dir: &Path, target: Option<&str>) -> Result<PathBuf>
     }
 }
 
-fn summarize_session(path: &Path) -> Result<SessionSummary> {
+fn summarize_session(path: &Path) -> Result<(u128, SessionSummary)> {
     let file = File::open(path)?;
     let reader = BufReader::new(file);
     let fallback_id = path
@@ -870,11 +1139,12 @@ fn summarize_session(path: &Path) -> Result<SessionSummary> {
         .unwrap_or("session")
         .to_owned();
     let mut id = fallback_id;
-    let mut created_at = fs::metadata(path)
+    let mtime = fs::metadata(path)
         .and_then(|m| m.modified())
         .ok()
-        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-        .map_or(0, |d| d.as_secs());
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok());
+    let mtime_nanos = mtime.map_or(0, |d| d.as_nanos());
+    let mut created_at = mtime.map_or(0, |d| d.as_secs());
     let mut workspace = None;
     let mut model = None;
     let mut mode = None;
@@ -923,16 +1193,21 @@ fn summarize_session(path: &Path) -> Result<SessionSummary> {
         }
     }
 
-    Ok(SessionSummary {
-        id,
-        path: path.to_path_buf(),
-        created_at,
-        workspace,
-        model,
-        mode,
-        message_count,
-        preview,
-    })
+    let is_latest = is_latest_session(&id, path);
+    Ok((
+        mtime_nanos,
+        SessionSummary {
+            id,
+            path: path.to_path_buf(),
+            created_at,
+            workspace,
+            model,
+            mode,
+            message_count,
+            preview,
+            is_latest,
+        },
+    ))
 }
 
 fn preview_text(text: &str) -> String {
@@ -946,52 +1221,70 @@ fn preview_text(text: &str) -> String {
     }
 }
 
-fn create_session_file(
+fn unix_now_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
+}
+
+fn create_rolling_latest_file(
     dir: &Path,
     workspace: Option<&Path>,
     model: Option<&str>,
     mode: AgentMode,
 ) -> Result<(PathBuf, File)> {
     ensure_private_dir(dir)?;
-    let now = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs();
-    let stamp = format_utc_stamp(now);
-    let pid = std::process::id();
+    let path = dir.join(LATEST_SESSION_FILENAME);
+    let mut file = create_or_truncate_private(&path)
+        .with_context(|| format!("cannot create session file {}", path.display()))?;
+    let meta = LogRecord::Meta {
+        id: LATEST_SESSION_ID.to_owned(),
+        created_at: unix_now_secs(),
+        workspace: workspace.map(|p| p.display().to_string()),
+        model: model.map(str::to_owned),
+        mode: Some(mode),
+    };
+    write_record(&mut file, &meta)
+        .with_context(|| format!("cannot write session file {}", path.display()))?;
+    Ok((path, file))
+}
 
-    for attempt in 0..100u64 {
-        let seq = NEXT_SESSION_SEQ.fetch_add(1, Ordering::Relaxed);
-        let id = if attempt == 0 && seq == 0 {
-            stamp.clone()
-        } else {
-            format!("{stamp}-{pid}-{seq}")
-        };
-        let path = dir.join(format!("{id}.jsonl"));
+fn create_temp_private_file(dir: &Path) -> Result<(PathBuf, File)> {
+    let pid = std::process::id();
+    for _ in 0..100u64 {
+        let seq = NEXT_TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let path = dir.join(format!(".cypher-save-{pid}-{seq}.tmp"));
         match create_private_file(&path) {
-            Ok(mut file) => {
-                let meta = LogRecord::Meta {
-                    id,
-                    created_at: now,
-                    workspace: workspace.map(|p| p.display().to_string()),
-                    model: model.map(str::to_owned),
-                    mode: Some(mode),
-                };
-                write_record(&mut file, &meta)
-                    .with_context(|| format!("cannot write session file {}", path.display()))?;
-                return Ok((path, file));
-            }
+            Ok(file) => return Ok((path, file)),
             Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
             Err(error) => {
                 return Err(error)
-                    .with_context(|| format!("cannot create session file {}", path.display()));
+                    .with_context(|| format!("cannot stage session file {}", path.display()));
             }
         }
     }
     bail!(
-        "could not allocate a unique session file in {}",
+        "could not allocate a temporary session file in {}",
         dir.display()
     )
+}
+
+fn create_or_truncate_private(path: &Path) -> std::io::Result<File> {
+    let mut options = OpenOptions::new();
+    options.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let file = options.open(path)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        file.set_permissions(fs::Permissions::from_mode(0o600))?;
+    }
+    Ok(file)
 }
 
 fn ensure_private_dir(dir: &Path) -> Result<()> {
@@ -1059,26 +1352,14 @@ fn write_record(file: &mut File, record: &LogRecord) -> Result<()> {
     Ok(())
 }
 
-fn format_utc_stamp(unix_secs: u64) -> String {
-    let days = (unix_secs / 86_400) as i64;
-    let rem = (unix_secs % 86_400) as u32;
-    let hour = rem / 3_600;
-    let minute = (rem % 3_600) / 60;
-    let second = rem % 60;
-
-    // Howard Hinnant's civil_from_days algorithm (days since 1970-01-01).
-    let z = days + 719_468;
-    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
-    let doe = (z - era * 146_097) as u32;
-    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
-    let y = (yoe as i64) + era * 400;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let day = doy - (153 * mp + 2) / 5 + 1;
-    let month = if mp < 10 { mp + 3 } else { mp - 9 };
-    let year = y + i64::from(month <= 2);
-
-    format!("{year:04}{month:02}{day:02}T{hour:02}{minute:02}{second:02}Z")
+fn write_all_records(file: &mut File, records: &[LogRecord]) -> Result<()> {
+    for record in records {
+        serde_json::to_writer(&mut *file, record)?;
+        file.write_all(b"\n")?;
+    }
+    file.flush()?;
+    file.sync_all()?;
+    Ok(())
 }
 
 fn message_bytes(message: &Message) -> usize {
@@ -1113,8 +1394,9 @@ fn message_bytes(message: &Message) -> usize {
 #[cfg(test)]
 mod tests {
     use super::{
-        default_sessions_dir_with, estimate_tokens, format_utc_stamp, list_sessions, message_bytes,
-        resolve_session_path, Session, ELIDED,
+        default_sessions_dir_with, estimate_tokens, list_sessions, message_bytes,
+        resolve_session_path, validate_session_name, SaveOutcome, Session, ELIDED,
+        LATEST_SESSION_ID,
     };
     use crate::llm::{Message, ToolCall};
     use crate::test_support::TempWorkspace;
@@ -1250,6 +1532,11 @@ mod tests {
             .expect("session file created")
             .to_path_buf();
         assert!(path.exists());
+        assert_eq!(
+            path.file_name().and_then(|n| n.to_str()),
+            Some("latest.jsonl")
+        );
+        assert!(session.saved_name().is_none());
 
         #[cfg(unix)]
         {
@@ -1272,6 +1559,8 @@ mod tests {
 
         let listed = list_sessions(&sessions_dir).unwrap();
         assert_eq!(listed.len(), 1);
+        assert!(listed[0].is_latest);
+        assert_eq!(listed[0].id, LATEST_SESSION_ID);
         assert_eq!(listed[0].preview, "first task");
         assert_eq!(listed[0].message_count, 5);
 
@@ -1281,6 +1570,7 @@ mod tests {
         assert_eq!(resolved_id, path);
 
         let mut resumed = Session::load(&path, ToolRegistry::default(), None).unwrap();
+        assert!(resumed.saved_name().is_none());
         assert_eq!(resumed.history.len(), 5);
         resumed.push_message(Message::User("follow up".into()));
         let reloaded = Session::load(&path, ToolRegistry::default(), None).unwrap();
@@ -1290,12 +1580,38 @@ mod tests {
             &Message::User("follow up".into())
         );
 
-        // Clearing rotates away from the old file so its log stays intact.
+        // Clearing detaches without deleting latest.jsonl, and the next unsaved turn overwrites it.
         resumed.clear();
         assert!(resumed.log_path().is_none());
+        assert!(resumed.saved_name().is_none());
+        assert!(path.exists());
         resumed.push_message(Message::User("fresh".into()));
-        assert_ne!(resumed.log_path().unwrap(), path);
+        assert_eq!(resumed.log_path().unwrap(), path);
+        let listed_after_clear = list_sessions(&sessions_dir).unwrap();
+        assert_eq!(listed_after_clear.len(), 1);
+        assert_eq!(listed_after_clear[0].preview, "fresh");
+
+        // Saving promotes the conversation to a named file that survives subsequent clears.
+        let outcome = resumed
+            .save_as(
+                &sessions_dir,
+                "kept-chat",
+                Some(&temp.0),
+                Some("local"),
+                false,
+            )
+            .unwrap();
+        let saved_path = match outcome {
+            SaveOutcome::Saved { name, path } => {
+                assert_eq!(name, "kept-chat");
+                path
+            }
+            other => panic!("expected Saved, got {other:?}"),
+        };
+        resumed.clear();
+        resumed.push_message(Message::User("new unsaved".into()));
         assert_eq!(list_sessions(&sessions_dir).unwrap().len(), 2);
+        assert!(saved_path.exists());
     }
 
     #[test]
@@ -1311,7 +1627,7 @@ mod tests {
     }
 
     #[test]
-    fn resolves_default_sessions_dir_and_formats_utc_stamp() {
+    fn resolves_default_sessions_dir() {
         #[cfg(not(windows))]
         {
             let dir = default_sessions_dir_with(|key| match key {
@@ -1324,8 +1640,284 @@ mod tests {
                 PathBuf::from("/home/alice/.local/share/cypher/sessions")
             );
         }
-        assert_eq!(format_utc_stamp(0), "19700101T000000Z");
-        assert_eq!(format_utc_stamp(1_700_000_000), "20231114T221320Z");
+    }
+
+    #[test]
+    fn validates_session_names() {
+        assert_eq!(
+            validate_session_name("auth-refactor").unwrap(),
+            "auth-refactor"
+        );
+        assert_eq!(
+            validate_session_name("  bug_42.v2.JSONL ").unwrap(),
+            "bug_42.v2"
+        );
+        assert_eq!(validate_session_name("a").unwrap(), "a");
+        assert_eq!(validate_session_name(&"a".repeat(80)).unwrap().len(), 80);
+        for bad in [
+            "",
+            "   ",
+            ".jsonl",
+            "latest",
+            "LATEST",
+            "latest.jsonl",
+            "two words",
+            "foo/bar",
+            "foo\\bar",
+            "a..b",
+            "-leading-dash",
+            ".hidden",
+            "bad@name",
+        ] {
+            assert!(validate_session_name(bad).is_err(), "should reject {bad:?}");
+        }
+        assert!(validate_session_name(&"a".repeat(81)).is_err());
+        let space_err = validate_session_name("my chat").unwrap_err().to_string();
+        assert!(space_err.contains("hyphens"), "{space_err}");
+    }
+
+    #[test]
+    fn save_as_promotes_latest_and_binds_subsequent_appends() {
+        let temp = TempWorkspace::new();
+        let sessions_dir = temp.0.join("sessions");
+        let mut session = Session::new("sys", ToolRegistry::default()).with_persistence(
+            sessions_dir.clone(),
+            Some(temp.0.clone()),
+            Some("local".into()),
+        );
+        session.push_message(Message::User("first".into()));
+        let latest_path = sessions_dir.join("latest.jsonl");
+        assert!(latest_path.exists());
+
+        let outcome = session
+            .save_as(
+                &sessions_dir,
+                "auth-refactor",
+                Some(&temp.0),
+                Some("local"),
+                false,
+            )
+            .unwrap();
+        let target_path = sessions_dir.join("auth-refactor.jsonl");
+        assert_eq!(
+            outcome,
+            SaveOutcome::Saved {
+                name: "auth-refactor".into(),
+                path: target_path.clone(),
+            }
+        );
+        assert!(
+            !latest_path.exists(),
+            "rolling latest.jsonl should be removed on promotion"
+        );
+        assert_eq!(session.saved_name(), Some("auth-refactor"));
+        assert_eq!(session.log_path(), Some(target_path.as_path()));
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(&target_path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+
+        // Subsequent appends go directly to the named file without recreating latest.jsonl.
+        session.push_message(Message::Assistant {
+            content: Some("done".into()),
+            reasoning_content: None,
+            tool_calls: vec![],
+        });
+        assert!(!latest_path.exists());
+        let listed = list_sessions(&sessions_dir).unwrap();
+        assert_eq!(listed.len(), 1);
+        assert!(!listed[0].is_latest);
+        assert_eq!(listed[0].id, "auth-refactor");
+        assert_eq!(listed[0].message_count, 3);
+    }
+
+    #[test]
+    fn save_as_after_compaction_preserves_uncompacted_history_and_rewind_counts() {
+        let temp = TempWorkspace::new();
+        let sessions_dir = temp.0.join("sessions");
+        let mut session = Session::new("sys", ToolRegistry::default()).with_persistence(
+            sessions_dir.clone(),
+            Some(temp.0.clone()),
+            Some("local".into()),
+        );
+        let out1 = "a".repeat(500);
+        let out2 = "b".repeat(500);
+        for (prompt, id, output, reply) in [
+            ("turn 1", "c1", out1.as_str(), "done 1"),
+            ("turn 2", "c2", out2.as_str(), "done 2"),
+            ("turn 3", "c3", "ok", "done 3"),
+        ] {
+            for msg in tool_turn(prompt, id, output) {
+                session.push_message(msg);
+            }
+            session.push_message(Message::Assistant {
+                content: Some(reply.into()),
+                reasoning_content: None,
+                tool_calls: vec![],
+            });
+        }
+        session.fit_history(800);
+        assert!(session
+            .history
+            .iter()
+            .all(|m| !matches!(m, Message::User(p) if p.content == "turn 1")));
+
+        session
+            .save_as(
+                &sessions_dir,
+                "long-session",
+                Some(&temp.0),
+                Some("local"),
+                false,
+            )
+            .unwrap();
+        assert_eq!(session.rewind_last_user_turn().unwrap().content, "turn 3");
+
+        let reloaded = Session::load(
+            &sessions_dir.join("long-session.jsonl"),
+            ToolRegistry::default(),
+            None,
+        )
+        .unwrap();
+        let user_prompts: Vec<&str> = reloaded
+            .history
+            .iter()
+            .filter_map(|m| match m {
+                Message::User(prompt) => Some(prompt.content.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(user_prompts, vec!["turn 1", "turn 2"]);
+        assert!(matches!(
+            reloaded.history.last(),
+            Some(Message::Assistant { content: Some(reply), .. }) if reply == "done 2"
+        ));
+    }
+
+    #[test]
+    fn save_as_overwrite_protection_force_already_saved_and_save_as_copy() {
+        let temp = TempWorkspace::new();
+        let sessions_dir = temp.0.join("sessions");
+
+        let mut empty = Session::new("sys", ToolRegistry::default());
+        assert!(empty
+            .save_as(&sessions_dir, "empty", Some(&temp.0), Some("local"), false)
+            .is_err());
+
+        let mut first = Session::new("sys", ToolRegistry::default()).with_persistence(
+            sessions_dir.clone(),
+            Some(temp.0.clone()),
+            Some("local".into()),
+        );
+        first.push_message(Message::User("first session".into()));
+        let first_path = match first
+            .save_as(&sessions_dir, "alpha", Some(&temp.0), Some("local"), false)
+            .unwrap()
+        {
+            SaveOutcome::Saved { path, .. } => path,
+            other => panic!("expected Saved, got {other:?}"),
+        };
+
+        // Re-saving under the same bound name is a no-op.
+        assert_eq!(
+            first
+                .save_as(&sessions_dir, "alpha", Some(&temp.0), Some("local"), false)
+                .unwrap(),
+            SaveOutcome::AlreadySaved {
+                name: "alpha".into(),
+                path: first_path.clone(),
+            }
+        );
+
+        // Save As to a new name keeps the original named file intact.
+        let copy_path = match first
+            .save_as(&sessions_dir, "beta", Some(&temp.0), Some("local"), false)
+            .unwrap()
+        {
+            SaveOutcome::Saved { path, .. } => path,
+            other => panic!("expected Saved, got {other:?}"),
+        };
+        assert!(first_path.exists());
+        assert!(copy_path.exists());
+
+        // Refuses to overwrite a different existing session without --force.
+        let mut second = Session::new("sys", ToolRegistry::default()).with_persistence(
+            sessions_dir.clone(),
+            Some(temp.0.clone()),
+            Some("local".into()),
+        );
+        second.push_message(Message::User("replacement".into()));
+        assert!(second
+            .save_as(&sessions_dir, "alpha", Some(&temp.0), Some("local"), false)
+            .is_err());
+        let original = Session::load(&first_path, ToolRegistry::default(), None).unwrap();
+        assert_eq!(
+            original.history.last(),
+            Some(&Message::User("first session".into()))
+        );
+
+        // With force=true, atomically replaces the target file and promotes latest.jsonl.
+        second
+            .save_as(&sessions_dir, "alpha", Some(&temp.0), Some("local"), true)
+            .unwrap();
+        assert!(!sessions_dir.join("latest.jsonl").exists());
+        let replaced = Session::load(&first_path, ToolRegistry::default(), None).unwrap();
+        assert_eq!(
+            replaced.history.last(),
+            Some(&Message::User("replacement".into()))
+        );
+    }
+
+    #[test]
+    fn resolve_session_path_distinguishes_default_and_latest() {
+        let temp = TempWorkspace::new();
+        let sessions_dir = temp.0.join("sessions");
+
+        let mut latest_session = Session::new("sys", ToolRegistry::default()).with_persistence(
+            sessions_dir.clone(),
+            Some(temp.0.clone()),
+            Some("local".into()),
+        );
+        latest_session.push_message(Message::User("rolling".into()));
+        let latest_path = sessions_dir.join("latest.jsonl");
+
+        std::thread::sleep(std::time::Duration::from_millis(20));
+
+        let mut named = Session::new("sys", ToolRegistry::default());
+        named.push_message(Message::User("newer named".into()));
+        let named_path = match named
+            .save_as(
+                &sessions_dir,
+                "recent-named",
+                Some(&temp.0),
+                Some("local"),
+                false,
+            )
+            .unwrap()
+        {
+            SaveOutcome::Saved { path, .. } => path,
+            other => panic!("expected Saved, got {other:?}"),
+        };
+
+        // None picks most recently modified overall; "latest" prefers rolling latest.jsonl.
+        assert_eq!(
+            resolve_session_path(&sessions_dir, None).unwrap(),
+            named_path
+        );
+        assert_eq!(
+            resolve_session_path(&sessions_dir, Some("latest")).unwrap(),
+            latest_path
+        );
+
+        // Removing latest.jsonl makes "latest" fall back to the newest saved session.
+        fs::remove_file(&latest_path).unwrap();
+        assert_eq!(
+            resolve_session_path(&sessions_dir, Some("latest")).unwrap(),
+            named_path
+        );
     }
 
     #[test]

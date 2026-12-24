@@ -7,7 +7,7 @@ import (
 	"llamactl/internal/terminal"
 )
 
-func buildSplashBaseArgs(model string, port int, template string, disableReasoning, multimodal bool) []string {
+func buildSplashBaseArgs(model string, port int, template, lora string, disableReasoning, multimodal bool) []string {
 	args := []string{
 		"serve",
 		"--model", model,
@@ -25,11 +25,12 @@ func buildSplashBaseArgs(model string, port int, template string, disableReasoni
 		fmt.Printf("%sUsing custom chat template: %s%s\n", terminal.ColorBlue, template, terminal.ColorReset)
 		args = append(args, "--chat-template-file", template)
 	}
+	args = appendLoraArg(args, lora)
 	return args
 }
 
-func buildSplashArgsForCustomModel(model string, ctxSize *int, temp *float64, port int, template string, disableReasoning, multimodal bool) []string {
-	args := buildSplashBaseArgs(model, port, template, disableReasoning, multimodal)
+func buildSplashArgsForCustomModel(model string, ctxSize *int, temp *float64, port int, template, lora string, disableReasoning, multimodal bool) []string {
+	args := buildSplashBaseArgs(model, port, template, lora, disableReasoning, multimodal)
 	if ctxSize != nil {
 		args = append(args, "--max-context", strconv.Itoa(*ctxSize))
 	}
@@ -39,8 +40,8 @@ func buildSplashArgsForCustomModel(model string, ctxSize *int, temp *float64, po
 	return args
 }
 
-func buildSplashArgsForConfig(config ModelConfig, ctxSize int, temp float64, port int, template string, disableReasoning, multimodal bool) []string {
-	args := buildSplashBaseArgs(config.Model, port, template, disableReasoning, multimodal)
+func buildSplashArgsForConfig(config ModelConfig, ctxSize int, temp float64, port int, template, lora string, disableReasoning, multimodal bool) []string {
+	args := buildSplashBaseArgs(config.Model, port, template, lora, disableReasoning, multimodal)
 	if ctxSize > 0 {
 		args = append(args, "--max-context", strconv.Itoa(ctxSize))
 	}

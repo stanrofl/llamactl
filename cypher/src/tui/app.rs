@@ -47,15 +47,16 @@ pub const SLASH_COMMANDS: &[(&str, &str)] = &[
     ("/copy", "Copy last reply (or '/copy code') to clipboard"),
     ("/thinking", "Toggle collapsed thinking blocks (Ctrl+T)"),
     ("/mouse", "Toggle native terminal selection (F2)"),
+    ("/save", "Save session under a name: /save [--force] <name>"),
     ("/sessions", "List recent saved sessions"),
-    ("/resume", "Resume a saved session: /resume [id|latest]"),
+    ("/resume", "Resume a saved session: /resume [name|latest]"),
     ("/compact", "Summarize older turns in memory"),
     ("/model", "Show or switch model: /model [name]"),
     (
         "/sandbox",
         "Show or switch sandbox: /sandbox [read-only|workspace-write|off]",
     ),
-    ("/clear", "Clear conversation and start fresh log"),
+    ("/clear", "Clear conversation and start a fresh turn"),
     ("/quit", "Exit Cypher"),
 ];
 
@@ -173,6 +174,8 @@ pub struct App {
     pub shell: String,
     pub sandbox_mode: SandboxMode,
     pub workspace_root: Option<PathBuf>,
+    pub session_name: Option<String>,
+    pub saved_sessions: Vec<SessionSummary>,
     pub recent_sessions: Vec<SessionSummary>,
     pub persistence_failed: bool,
     pub context_window: usize,
@@ -226,6 +229,8 @@ impl App {
             shell,
             sandbox_mode: SandboxMode::WorkspaceWrite,
             workspace_root: None,
+            session_name: None,
+            saved_sessions: Vec::new(),
             recent_sessions: Vec::new(),
             persistence_failed: false,
             context_window: 0,
@@ -372,6 +377,34 @@ impl App {
                     replace_prefix: text.clone(),
                     insertion: (*cmd).to_owned(),
                     description: (*desc).to_owned(),
+                })
+                .collect();
+        }
+        if let Some(prefix) = text
+            .strip_prefix("/resume ")
+            .filter(|rest| !rest.contains('\n') && !rest.contains(' '))
+        {
+            let query = prefix.to_ascii_lowercase();
+            return self
+                .saved_sessions
+                .iter()
+                .filter(|s| query.is_empty() || s.id.to_ascii_lowercase().contains(&query))
+                .map(|s| {
+                    let preview = if s.preview.is_empty() {
+                        "(empty)"
+                    } else {
+                        s.preview.as_str()
+                    };
+                    let description = if s.is_latest {
+                        format!("(unsaved) {preview}")
+                    } else {
+                        preview.to_owned()
+                    };
+                    CompletionItem {
+                        replace_prefix: text.clone(),
+                        insertion: format!("/resume {}", s.id),
+                        description,
+                    }
                 })
                 .collect();
         }
@@ -855,6 +888,7 @@ impl App {
                     | "/system"
                     | "/attach"
                     | "/export"
+                    | "/save"
                     | "/resume"
                     | "/model"
                     | "/sandbox"
@@ -864,7 +898,8 @@ impl App {
                 ""
             };
             self.set_input_text(&format!("{}{suffix}", item.insertion));
-            self.completions_dismissed = true;
+            self.completions_dismissed =
+                !(item.insertion == "/resume" && !self.saved_sessions.is_empty());
             return;
         }
         // Replace the `@...` token immediately before the cursor.
@@ -1794,5 +1829,68 @@ mod tests {
         assert_eq!(items[0].insertion, "@Cargo.toml");
         app.key(key(KeyCode::Tab));
         assert_eq!(app.input_text(), "检查\u{3000}@Cargo.toml ");
+    }
+
+    #[test]
+    fn completes_save_and_resume_session_names() {
+        use std::path::PathBuf;
+
+        use crate::agent::session::SessionSummary;
+
+        let mut app = App::new("local".into(), "bash".into());
+        app.saved_sessions = vec![
+            SessionSummary {
+                id: "latest".into(),
+                path: PathBuf::from("/tmp/latest.jsonl"),
+                created_at: 2,
+                workspace: None,
+                model: Some("local".into()),
+                mode: Some(AgentMode::Agent),
+                message_count: 2,
+                preview: "In progress".into(),
+                is_latest: true,
+            },
+            SessionSummary {
+                id: "auth-refactor".into(),
+                path: PathBuf::from("/tmp/auth-refactor.jsonl"),
+                created_at: 1,
+                workspace: None,
+                model: Some("local".into()),
+                mode: Some(AgentMode::Agent),
+                message_count: 4,
+                preview: "Fix auth middleware".into(),
+                is_latest: false,
+            },
+        ];
+
+        app.paste("/sa");
+        assert!(app
+            .completions()
+            .iter()
+            .any(|item| item.insertion == "/save"));
+        app.key(key(KeyCode::Tab));
+        assert_eq!(app.input_text(), "/save ");
+
+        app.key(KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL));
+        app.paste("/res");
+        app.key(key(KeyCode::Tab));
+        assert_eq!(app.input_text(), "/resume ");
+        let items = app.completions();
+        assert_eq!(items.len(), 2);
+        assert_eq!(items[0].insertion, "/resume latest");
+        assert!(
+            items[0].description.starts_with("(unsaved) "),
+            "{:?}",
+            items[0]
+        );
+        assert_eq!(items[1].insertion, "/resume auth-refactor");
+
+        app.paste("AUTH");
+        let filtered = app.completions();
+        assert_eq!(filtered.len(), 1);
+        assert_eq!(filtered[0].insertion, "/resume auth-refactor");
+        app.key(key(KeyCode::Tab));
+        assert_eq!(app.input_text(), "/resume auth-refactor");
+        assert!(app.completions().is_empty());
     }
 }

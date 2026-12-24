@@ -45,6 +45,7 @@ Options:
 	--backend <name>     llama.cpp backend for install/update (%s; default: auto)
 	--model <name>       Hugging Face model name using generic server defaults (cannot combine with <type>)
 	--template <path>    Path to custom Jinja chat template
+	--lora <path-or-repo> LoRA adapter (.gguf file for llama.cpp; PEFT dir or org/repo[:subpath] for splash)
 	--port <number>      Port to start or stop (default: 8888)
 	--ctx <number>       Context size to override the default
 	--temp <number>      Sampling temperature
@@ -72,6 +73,7 @@ type cliOptions struct {
 	updateBuild      int
 	updateBuildSet   bool
 	templatePath     string
+	lora             string
 	port             int
 	ctxSize          int
 	temperature      float64
@@ -90,6 +92,7 @@ func registerServerFlags(fs *flag.FlagSet, opts *cliOptions) {
 	fs.StringVar(&opts.engine, "engine", "", "")
 	fs.StringVar(&opts.model, "model", "", "")
 	fs.StringVar(&opts.templatePath, "template", "", "")
+	fs.StringVar(&opts.lora, "lora", "", "")
 	fs.IntVar(&opts.port, "port", 8888, "")
 	fs.IntVar(&opts.ctxSize, "ctx", 0, "")
 	fs.Float64Var(&opts.temperature, "temp", 0, "")
@@ -142,6 +145,10 @@ func validateServerOptions(opts *cliOptions) error {
 	}
 	if opts.isSet("template") && !fileExists(opts.templatePath) {
 		return fmt.Errorf("custom template path not found or not a regular file: %s", opts.templatePath)
+	}
+	opts.lora = strings.TrimSpace(opts.lora)
+	if opts.isSet("lora") && opts.lora == "" {
+		return errors.New("--lora requires a path or Hugging Face adapter argument")
 	}
 	return nil
 }
@@ -454,6 +461,7 @@ func main() {
 		Temperature:      temperature,
 		Verbose:          opts.verbose,
 		TemplatePath:     templatePath,
+		Lora:             opts.lora,
 		Multimodal:       opts.multimodal,
 		DisableReasoning: opts.disableReasoning,
 		Version:          version,

@@ -41,7 +41,7 @@ Options:
   --max-iterations <COUNT>    Maximum LLM requests
   --command-timeout <SECONDS> Command timeout
   --sandbox <MODE>            Sandbox mode: read-only, workspace-write, off
-  --resume [PATH|ID]          Resume a saved session (defaults to latest)
+  --resume [PATH|NAME]        Resume a saved session (defaults to latest)
   --list-sessions             List saved sessions and exit
   --confirm                   Ask before each shell command
   -h, --help                  Show this help
@@ -260,9 +260,14 @@ async fn run_with(args: Args) -> Result<u8> {
                 } else {
                     s.preview.as_str()
                 };
+                let label = if s.is_latest {
+                    format!("{} (unsaved)", s.id)
+                } else {
+                    s.id.clone()
+                };
                 println!(
                     "{}  {} msgs  [{}/{}]  {}  ({})",
-                    s.id,
+                    label,
                     s.message_count,
                     mode,
                     model,

@@ -432,6 +432,40 @@ func TestParseArgsAcceptsExistingTemplate(t *testing.T) {
 	}
 }
 
+func TestParseArgsLora(t *testing.T) {
+	for _, tc := range []struct {
+		args     []string
+		wantLora string
+	}{
+		{args: []string{"agentic", "--lora", "/tmp/abliteration-lora.gguf"}, wantLora: "/tmp/abliteration-lora.gguf"},
+		{args: []string{"agentic", "--lora=org/peft-adapter:sub/dir"}, wantLora: "org/peft-adapter:sub/dir"},
+		{args: []string{"--model", "org/model:Q4_K_M", "--lora", "org/lora"}, wantLora: "org/lora"},
+		{args: []string{"cypher", "agentic", "--lora", "./adapter"}, wantLora: "./adapter"},
+	} {
+		opts, err := parseArgs(tc.args)
+		if err != nil {
+			t.Fatalf("parseArgs(%v) returned error: %v", tc.args, err)
+		}
+		if opts.lora != tc.wantLora || !opts.isSet("lora") {
+			t.Fatalf("parseArgs(%v) lora=%q set=%t, want %q", tc.args, opts.lora, opts.isSet("lora"), tc.wantLora)
+		}
+	}
+
+	for _, args := range [][]string{
+		{"agentic", "--lora"},
+		{"agentic", "--lora", ""},
+		{"agentic", "--lora", "   "},
+		{"stop", "--lora", "foo"},
+		{"install", "--lora", "foo"},
+		{"update", "--lora", "foo"},
+		{"list", "--lora", "foo"},
+	} {
+		if _, err := parseArgs(args); err == nil {
+			t.Errorf("expected args %v to be rejected", args)
+		}
+	}
+}
+
 func TestFileExistsRequiresRegularFile(t *testing.T) {
 	temporaryDirectory := t.TempDir()
 	if fileExists(temporaryDirectory) {

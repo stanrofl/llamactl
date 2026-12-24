@@ -3,6 +3,7 @@ package server
 import (
 	"io"
 	"os"
+	"path/filepath"
 	"reflect"
 	"strconv"
 	"strings"
@@ -12,7 +13,7 @@ import (
 )
 
 func TestBuildArgsBindsToAllInterfaces(t *testing.T) {
-	args := buildArgsForConfig(ModelConfig{Model: "model", TopP: floatPtr(1.0)}, 4096, 0.7, 8888, "", false, false, "")
+	args := buildArgsForConfig(ModelConfig{Model: "model", TopP: floatPtr(1.0)}, 4096, 0.7, 8888, "", "", false, false, "")
 	if !hasArgPair(args, "--host", "0.0.0.0") {
 		t.Fatalf("expected --host 0.0.0.0 in args: %v", args)
 	}
@@ -85,12 +86,12 @@ func TestBuildArgsUsesBackendDeviceAndGPULayers(t *testing.T) {
 
 func TestBuildArgsUsesRuntimeReasoningOverride(t *testing.T) {
 	config := ModelConfig{Model: "model", TopP: floatPtr(1.0)}
-	args := buildArgsForConfig(config, 4096, 0.7, 9000, "", false, false, "")
+	args := buildArgsForConfig(config, 4096, 0.7, 9000, "", "", false, false, "")
 	if hasArg(args, "--reasoning") {
 		t.Fatalf("did not expect reasoning argument by default: %v", args)
 	}
 
-	args = buildArgsForConfig(config, 4096, 0.7, 9000, "", true, false, "")
+	args = buildArgsForConfig(config, 4096, 0.7, 9000, "", "", true, false, "")
 	if !hasArgPair(args, "--reasoning", "off") {
 		t.Fatalf("expected reasoning-off argument when disabled at runtime: %v", args)
 	}
@@ -98,7 +99,7 @@ func TestBuildArgsUsesRuntimeReasoningOverride(t *testing.T) {
 
 func TestBuildArgsDoesNotDuplicateReasoningOverride(t *testing.T) {
 	config := ModelConfig{Model: "model", TopP: floatPtr(1.0)}
-	args := buildArgsForConfig(config, 4096, 0.7, 9000, "", true, false, "")
+	args := buildArgsForConfig(config, 4096, 0.7, 9000, "", "", true, false, "")
 	count := 0
 	for _, arg := range args {
 		if arg == "--reasoning" {
@@ -112,7 +113,7 @@ func TestBuildArgsDoesNotDuplicateReasoningOverride(t *testing.T) {
 
 func TestBuildArgsDefaultsReasoningOnForAllProfiles(t *testing.T) {
 	for _, modelType := range []string{"agentic", "thinking", "voice", "writing"} {
-		args := buildArgsForConfig(modelConfigs[modelType], 4096, 0.7, 9000, "", false, false, "")
+		args := buildArgsForConfig(modelConfigs[modelType], 4096, 0.7, 9000, "", "", false, false, "")
 		if hasArg(args, "--reasoning") {
 			t.Fatalf("did not expect reasoning override by default for %s: %v", modelType, args)
 		}
@@ -126,7 +127,7 @@ func TestBuildArgsUsesConfiguredLoadMode(t *testing.T) {
 		"thinking": "mlock",
 		"writing":  "mlock",
 	} {
-		args := buildArgsForConfig(modelConfigs[modelType], 4096, 0.7, 9000, "", false, false, "")
+		args := buildArgsForConfig(modelConfigs[modelType], 4096, 0.7, 9000, "", "", false, false, "")
 		if !hasArgPair(args, "--load-mode", want) {
 			t.Errorf("expected --load-mode %s for %s profile: %v", want, modelType, args)
 		}
@@ -140,7 +141,7 @@ func TestBuildArgsUsesConfiguredLazyMode(t *testing.T) {
 		"thinking": "off",
 		"writing":  "off",
 	} {
-		args := buildArgsForConfig(modelConfigs[modelType], 4096, 0.7, 9000, "", false, false, "")
+		args := buildArgsForConfig(modelConfigs[modelType], 4096, 0.7, 9000, "", "", false, false, "")
 		if !hasArgPair(args, "--lazy-mode", want) {
 			t.Errorf("expected --lazy-mode %s for %s profile: %v", want, modelType, args)
 		}
@@ -165,7 +166,7 @@ func TestSupportedModelTypesAreStable(t *testing.T) {
 }
 
 func TestBuildArgsIncludesPort(t *testing.T) {
-	args := buildArgsForConfig(ModelConfig{Model: "model", TopP: floatPtr(1.0)}, 4096, 0.7, 9000, "", false, false, "")
+	args := buildArgsForConfig(ModelConfig{Model: "model", TopP: floatPtr(1.0)}, 4096, 0.7, 9000, "", "", false, false, "")
 	if !hasArgPair(args, "--port", strconv.Itoa(9000)) {
 		t.Fatalf("expected port argument: %v", args)
 	}
@@ -181,7 +182,7 @@ func TestBuildArgsIncludesModelConfigFlags(t *testing.T) {
 		DryBase:   0.5,
 		DryMulti:  1.2,
 	}
-	args := buildArgsForConfig(config, 32768, 1.0, 9000, "", false, false, "")
+	args := buildArgsForConfig(config, 32768, 1.0, 9000, "", "", false, false, "")
 
 	expected := map[string]string{
 		"--ctx-size":       "32768",
@@ -204,7 +205,7 @@ func TestBuildArgsIncludesModelConfigFlags(t *testing.T) {
 
 func TestBuildArgsUsesConfiguredModel(t *testing.T) {
 	config := ModelConfig{Model: "org/custom-model", TopP: floatPtr(1.0)}
-	args := buildArgsForConfig(config, 4096, 0.7, 9000, "", false, false, "")
+	args := buildArgsForConfig(config, 4096, 0.7, 9000, "", "", false, false, "")
 
 	if !hasArgPair(args, "-hf", "org/custom-model") {
 		t.Fatalf("expected configured model in args: %v", args)
@@ -217,7 +218,7 @@ func TestBuildArgsUsesConfiguredSpecDraftModel(t *testing.T) {
 		SpecDecode: "DFlash",
 		SDModel:    "org/draft-model",
 	}
-	args := buildArgsForConfig(config, 4096, 1.0, 9000, "", false, false, "")
+	args := buildArgsForConfig(config, 4096, 1.0, 9000, "", "", false, false, "")
 
 	if !hasArgPair(args, "--spec-type", "draft-dflash") || !hasArgPair(args, "--spec-draft-n-max", "15") {
 		t.Fatalf("expected DFlash speculative decoding flags in args: %v", args)
@@ -228,7 +229,7 @@ func TestBuildArgsUsesConfiguredSpecDraftModel(t *testing.T) {
 }
 
 func TestBuildArgsForCustomModelUsesGenericDefaults(t *testing.T) {
-	args := buildArgsForCustomModel("bartowski/Ling-3.0-tiny-GGUF:Q8_0", nil, nil, 9000, "", false, false, "")
+	args := buildArgsForCustomModel("bartowski/Ling-3.0-tiny-GGUF:Q8_0", nil, nil, 9000, "", "", false, false, "")
 
 	if !hasArgPair(args, "-hf", "bartowski/Ling-3.0-tiny-GGUF:Q8_0") {
 		t.Fatalf("expected custom model in args: %v", args)
@@ -239,7 +240,7 @@ func TestBuildArgsForCustomModelUsesGenericDefaults(t *testing.T) {
 	if !hasArgPair(args, "--load-mode", "mlock") {
 		t.Fatalf("expected default load mode for custom model: %v", args)
 	}
-	for _, flag := range []string{"--spec-type", "--spec-draft-n-max", "--ctx-size", "--top-k", "--top-p", "--min-p", "--repeat-penalty", "--dry-base", "--dry-multiplier", "--lazy-mode"} {
+	for _, flag := range []string{"--spec-type", "--spec-draft-n-max", "--ctx-size", "--top-k", "--top-p", "--min-p", "--repeat-penalty", "--dry-base", "--dry-multiplier", "--lazy-mode", "--lora"} {
 		if hasArg(args, flag) {
 			t.Errorf("did not expect preset-specific flag %s: %v", flag, args)
 		}
@@ -249,7 +250,7 @@ func TestBuildArgsForCustomModelUsesGenericDefaults(t *testing.T) {
 func TestBuildArgsForCustomModelUsesExplicitOverrides(t *testing.T) {
 	ctxSize := 8192
 	temp := 0.7
-	args := buildArgsForCustomModel("org/model", &ctxSize, &temp, 9000, "", false, false, "")
+	args := buildArgsForCustomModel("org/model", &ctxSize, &temp, 9000, "", "", false, false, "")
 
 	if !hasArgPair(args, "--ctx-size", "8192") || !hasArgPair(args, "--temp", "0.7") {
 		t.Fatalf("expected explicit custom model overrides in args: %v", args)
@@ -259,11 +260,11 @@ func TestBuildArgsForCustomModelUsesExplicitOverrides(t *testing.T) {
 func TestBuildArgsControlsMultimodalAtRuntime(t *testing.T) {
 	for _, modelType := range []string{"agentic", "thinking", "voice", "writing"} {
 		config := modelConfigs[modelType]
-		args := buildArgsForConfig(config, 4096, 0.7, 9000, "", false, false, "")
+		args := buildArgsForConfig(config, 4096, 0.7, 9000, "", "", false, false, "")
 		if !hasArg(args, "--no-mmproj") {
 			t.Fatalf("expected multimodal to be disabled by default for %s: %v", modelType, args)
 		}
-		args = buildArgsForConfig(config, 4096, 0.7, 9000, "", false, true, "")
+		args = buildArgsForConfig(config, 4096, 0.7, 9000, "", "", false, true, "")
 		if hasArg(args, "--no-mmproj") {
 			t.Fatalf("did not expect --no-mmproj when multimodal is enabled for %s: %v", modelType, args)
 		}
@@ -272,9 +273,9 @@ func TestBuildArgsControlsMultimodalAtRuntime(t *testing.T) {
 
 func TestBuildArgsOmitsUnsetOptionalModelConfigFlags(t *testing.T) {
 	config := ModelConfig{Model: "model"}
-	args := buildArgsForConfig(config, 4096, 0.7, 9000, "", false, false, "")
+	args := buildArgsForConfig(config, 4096, 0.7, 9000, "", "", false, false, "")
 
-	for _, flag := range []string{"--load-mode", "--top-k", "--top-p", "--min-p", "--repeat-penalty", "--dry-base", "--dry-multiplier", "--lazy-mode", "--spec-draft-hf"} {
+	for _, flag := range []string{"--load-mode", "--top-k", "--top-p", "--min-p", "--repeat-penalty", "--dry-base", "--dry-multiplier", "--lazy-mode", "--spec-draft-hf", "--lora"} {
 		for _, arg := range args {
 			if arg == flag {
 				t.Errorf("did not expect unset optional flag %s in args: %v", flag, args)
@@ -284,7 +285,7 @@ func TestBuildArgsOmitsUnsetOptionalModelConfigFlags(t *testing.T) {
 }
 
 func TestBuildArgsSupportsLlamaCPPKVCacheOverrides(t *testing.T) {
-	defaultArgs := buildArgsForConfig(ModelConfig{Model: "model"}, 4096, 0.7, 9000, "", false, false, "")
+	defaultArgs := buildArgsForConfig(ModelConfig{Model: "model"}, 4096, 0.7, 9000, "", "", false, false, "")
 	if !hasArgPair(defaultArgs, "--cache-type-k", "q8_0") || !hasArgPair(defaultArgs, "--cache-type-v", "q8_0") {
 		t.Fatalf("expected default q8_0 KV cache args: %v", defaultArgs)
 	}
@@ -293,29 +294,33 @@ func TestBuildArgsSupportsLlamaCPPKVCacheOverrides(t *testing.T) {
 		Model:      "model",
 		CacheTypeK: "bf16",
 		CacheTypeV: "bf16",
-	}, 4096, 0.7, 9000, "", false, false, "")
+	}, 4096, 0.7, 9000, "", "", false, false, "")
 	if !hasArgPair(bf16Args, "--cache-type-k", "bf16") || !hasArgPair(bf16Args, "--cache-type-v", "bf16") {
 		t.Fatalf("expected bf16 KV cache override args: %v", bf16Args)
 	}
 }
 
 func TestBuildArgsScopesSpeculativeDecodingToProfiles(t *testing.T) {
-	for _, profile := range []string{"agentic", "voice"} {
-		mtpArgs := buildArgsForConfig(modelConfigs[profile], 4096, 0.7, 9000, "", false, false, "")
-		if !hasArgPair(mtpArgs, "--spec-type", "draft-mtp") || !hasArgPair(mtpArgs, "--spec-draft-n-max", "2") {
-			t.Fatalf("expected MTP flags for %s profile: %v", profile, mtpArgs)
+	mtpArgs := buildArgsForConfig(modelConfigs["voice"], 4096, 0.7, 9000, "", "", false, false, "")
+	if !hasArgPair(mtpArgs, "--spec-type", "draft-mtp") || !hasArgPair(mtpArgs, "--spec-draft-n-max", "2") {
+		t.Fatalf("expected MTP flags for voice profile: %v", mtpArgs)
+	}
+
+	for _, profile := range []string{"agentic", "thinking"} {
+		dflash2Args := buildArgsForConfig(modelConfigs[profile], 4096, 1.0, 9000, "", "", false, false, "")
+		if !hasArgPair(dflash2Args, "--spec-type", "draft-dflash2") || !hasArgPair(dflash2Args, "--spec-draft-n-max", "15") {
+			t.Fatalf("expected DFlash2 flags for %s profile: %v", profile, dflash2Args)
+		}
+		if profile == "thinking" {
+			if !hasArgPair(dflash2Args, "--spec-draft-hf", modelConfigs["thinking"].SDModel) {
+				t.Fatalf("expected configured DFlash2 draft model for thinking profile: %v", dflash2Args)
+			}
+		} else if hasArg(dflash2Args, "--spec-draft-hf") {
+			t.Fatalf("did not expect --spec-draft-hf for %s profile: %v", profile, dflash2Args)
 		}
 	}
 
-	thinkingArgs := buildArgsForConfig(modelConfigs["thinking"], 4096, 1.0, 9000, "", false, false, "")
-	if !hasArgPair(thinkingArgs, "--spec-type", "draft-dflash2") || !hasArgPair(thinkingArgs, "--spec-draft-n-max", "15") {
-		t.Fatalf("expected DFlash2 flags for thinking profile: %v", thinkingArgs)
-	}
-	if !hasArgPair(thinkingArgs, "--spec-draft-hf", modelConfigs["thinking"].SDModel) {
-		t.Fatalf("expected configured DFlash2 draft model for thinking profile: %v", thinkingArgs)
-	}
-
-	writingArgs := buildArgsForConfig(modelConfigs["writing"], 4096, 1.0, 9000, "", false, false, "")
+	writingArgs := buildArgsForConfig(modelConfigs["writing"], 4096, 1.0, 9000, "", "", false, false, "")
 	for _, flag := range []string{"--spec-type", "--spec-draft-n-max", "--spec-draft-hf"} {
 		for _, arg := range writingArgs {
 			if arg == flag {
@@ -324,7 +329,7 @@ func TestBuildArgsScopesSpeculativeDecodingToProfiles(t *testing.T) {
 		}
 	}
 
-	unsupportedArgs := buildArgsForConfig(ModelConfig{Model: "model", SpecDecode: "unsupported"}, 4096, 0.7, 9000, "", false, false, "")
+	unsupportedArgs := buildArgsForConfig(ModelConfig{Model: "model", SpecDecode: "unsupported"}, 4096, 0.7, 9000, "", "", false, false, "")
 	for _, flag := range []string{"--spec-type", "--spec-draft-n-max"} {
 		if hasArg(unsupportedArgs, flag) {
 			t.Fatalf("did not expect speculative decoding flag %s for unsupported mode: %v", flag, unsupportedArgs)
@@ -360,7 +365,7 @@ func TestPrintRuntimeInfoIncludesVersionAndFlags(t *testing.T) {
 
 func TestPresetEngineAssignments(t *testing.T) {
 	wantPreferSplash := map[string]bool{
-		"agentic":  false,
+		"agentic":  true,
 		"thinking": true,
 		"voice":    false,
 		"writing":  false,
@@ -445,7 +450,7 @@ func TestBuildSplashArgsForConfig(t *testing.T) {
 			DisableANE:   true,
 		},
 	}
-	args := buildSplashArgsForConfig(config, 262144, 1.0, 8888, "chat.jinja", true, false)
+	args := buildSplashArgsForConfig(config, 262144, 1.0, 8888, "chat.jinja", "", true, false)
 
 	if len(args) == 0 || args[0] != "serve" {
 		t.Fatalf("expected splash args to start with serve: %v", args)
@@ -477,13 +482,13 @@ func TestBuildSplashArgsForConfig(t *testing.T) {
 			t.Errorf("expected --sampling-default %s in splash args: %v", sampling, args)
 		}
 	}
-	for _, llamaFlag := range []string{"-hf", "--spec-type", "--spec-draft-hf", "--load-mode", "--lazy-mode", "--no-mmproj"} {
+	for _, llamaFlag := range []string{"-hf", "--spec-type", "--spec-draft-hf", "--load-mode", "--lazy-mode", "--no-mmproj", "--lora"} {
 		if hasArg(args, llamaFlag) {
 			t.Errorf("did not expect llama.cpp flag %s in splash args: %v", llamaFlag, args)
 		}
 	}
 
-	multimodalArgs := buildSplashArgsForConfig(config, 262144, 1.0, 8888, "", false, true)
+	multimodalArgs := buildSplashArgsForConfig(config, 262144, 1.0, 8888, "", "", false, true)
 	if hasArg(multimodalArgs, "--language-only") {
 		t.Errorf("did not expect --language-only when multimodal is true: %v", multimodalArgs)
 	}
@@ -491,19 +496,34 @@ func TestBuildSplashArgsForConfig(t *testing.T) {
 		t.Errorf("did not expect --reasoning-effort when disableReasoning is false: %v", multimodalArgs)
 	}
 
-	thinkingArgs := buildSplashArgsForConfig(modelConfigs["thinking"], 262144, 1.0, 8888, "", false, false)
+	agenticArgs := buildSplashArgsForConfig(modelConfigs["agentic"], 262144, 1.0, 8888, "", "", false, false)
+	for flag, value := range map[string]string{
+		"--kv-format":   "bf16",
+		"--activations": "bf16",
+	} {
+		if !hasArgPair(agenticArgs, flag, value) {
+			t.Errorf("expected %s %s in splash args for agentic: %v", flag, value, agenticArgs)
+		}
+	}
+	for _, splashFlag := range []string{"--cached-states", "--disable-ane"} {
+		if hasArg(agenticArgs, splashFlag) {
+			t.Errorf("did not expect %s in splash args for agentic: %v", splashFlag, agenticArgs)
+		}
+	}
+
+	thinkingArgs := buildSplashArgsForConfig(modelConfigs["thinking"], 262144, 1.0, 8888, "", "", false, false)
 	for _, splashFlag := range []string{"--kv-format", "--cached-states", "--activations", "--disable-ane"} {
 		if hasArg(thinkingArgs, splashFlag) {
 			t.Errorf("did not expect %s when Splash overrides are unset: %v", splashFlag, thinkingArgs)
 		}
 	}
 
-	voiceSplashArgs := buildSplashArgsForConfig(modelConfigs["voice"], 262144, 1.0, 8888, "", false, false)
+	voiceSplashArgs := buildSplashArgsForConfig(modelConfigs["voice"], 262144, 1.0, 8888, "", "", false, false)
 	if !hasArgPair(voiceSplashArgs, "--sampling-default", "min_p=0") {
 		t.Errorf("expected explicit min_p=0 in splash args for voice: %v", voiceSplashArgs)
 	}
 
-	unsetSplashArgs := buildSplashArgsForConfig(ModelConfig{Model: "org/model"}, 4096, 0.7, 8888, "", false, false)
+	unsetSplashArgs := buildSplashArgsForConfig(ModelConfig{Model: "org/model"}, 4096, 0.7, 8888, "", "", false, false)
 	for _, sampling := range []string{"top_k=", "top_p=", "min_p=", "repetition_penalty="} {
 		for index := 0; index+1 < len(unsetSplashArgs); index++ {
 			if unsetSplashArgs[index] == "--sampling-default" && strings.HasPrefix(unsetSplashArgs[index+1], sampling) {
@@ -513,18 +533,156 @@ func TestBuildSplashArgsForConfig(t *testing.T) {
 	}
 }
 
+func TestBuildArgsIncludesLora(t *testing.T) {
+	configArgs := buildArgsForConfig(modelConfigs["agentic"], 4096, 1.0, 9000, "", "/tmp/adapter.gguf", false, false, "")
+	if !hasArgPair(configArgs, "--lora", "/tmp/adapter.gguf") {
+		t.Fatalf("expected --lora in config args: %v", configArgs)
+	}
+
+	customArgs := buildArgsForCustomModel("org/model", nil, nil, 9000, "", "/tmp/adapter.gguf", false, false, "")
+	if !hasArgPair(customArgs, "--lora", "/tmp/adapter.gguf") {
+		t.Fatalf("expected --lora in custom args: %v", customArgs)
+	}
+}
+
+func TestBuildSplashArgsIncludesLora(t *testing.T) {
+	configArgs := buildSplashArgsForConfig(modelConfigs["agentic"], 262144, 1.0, 8888, "", "org/peft-adapter", false, false)
+	if !hasArgPair(configArgs, "--lora", "org/peft-adapter") {
+		t.Fatalf("expected --lora in splash config args: %v", configArgs)
+	}
+
+	customArgs := buildSplashArgsForCustomModel("org/model", nil, nil, 9000, "", "org/peft-adapter:sub", false, false)
+	if !hasArgPair(customArgs, "--lora", "org/peft-adapter:sub") {
+		t.Fatalf("expected --lora in splash custom args: %v", customArgs)
+	}
+}
+
+func TestValidateLoraForEngine(t *testing.T) {
+	tempDir := t.TempDir()
+
+	ggufFile := filepath.Join(tempDir, "abliteration-lora.gguf")
+	if err := os.WriteFile(ggufFile, []byte("gguf"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	upperGGUFFile := filepath.Join(tempDir, "abliteration-lora.GGUF")
+	if err := os.WriteFile(upperGGUFFile, []byte("gguf"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	txtFile := filepath.Join(tempDir, "adapter.safetensors")
+	if err := os.WriteFile(txtFile, []byte("weights"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	peftDir := filepath.Join(tempDir, "peft-adapter")
+	if err := os.Mkdir(peftDir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(peftDir, "adapter_config.json"), []byte("{}"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	emptyDir := filepath.Join(tempDir, "empty-dir")
+	if err := os.Mkdir(emptyDir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	missingGGUF := filepath.Join(tempDir, "missing.gguf")
+	missingTxt := filepath.Join(tempDir, "missing.safetensors")
+	missingNoExt := filepath.Join(tempDir, "missing-adapter")
+	adapterConfigDir := filepath.Join(tempDir, "dir-with-config-dir")
+	if err := os.MkdirAll(filepath.Join(adapterConfigDir, "adapter_config.json"), 0700); err != nil {
+		t.Fatal(err)
+	}
+
+	tests := []struct {
+		name    string
+		engine  string
+		lora    string
+		wantErr string
+	}{
+		{name: "empty llama.cpp", engine: EngineLlamaCPP, lora: ""},
+		{name: "whitespace llama.cpp", engine: EngineLlamaCPP, lora: "   "},
+		{name: "empty splash", engine: EngineSplash, lora: ""},
+		{name: "llama.cpp accepts local gguf", engine: EngineLlamaCPP, lora: ggufFile},
+		{name: "llama.cpp accepts uppercase GGUF", engine: EngineLlamaCPP, lora: upperGGUFFile},
+		{name: "llama.cpp rejects peft dir", engine: EngineLlamaCPP, lora: peftDir, wantErr: "PEFT adapter directory"},
+		{name: "llama.cpp rejects non-peft dir", engine: EngineLlamaCPP, lora: emptyDir, wantErr: "directory"},
+		{name: "llama.cpp rejects non-gguf file", engine: EngineLlamaCPP, lora: txtFile, wantErr: ".gguf"},
+		{name: "llama.cpp rejects hf repo ref", engine: EngineLlamaCPP, lora: "org/peft-adapter", wantErr: "Hugging Face repository"},
+		{name: "llama.cpp rejects hf repo subpath ref", engine: EngineLlamaCPP, lora: "org/peft-adapter:sub/dir", wantErr: "Hugging Face repository"},
+		{name: "llama.cpp rejects missing non-gguf path", engine: EngineLlamaCPP, lora: missingTxt, wantErr: "local .gguf"},
+		{name: "llama.cpp rejects missing gguf path", engine: EngineLlamaCPP, lora: missingGGUF, wantErr: "not found"},
+		{name: "llama.cpp rejects missing plain path", engine: EngineLlamaCPP, lora: missingNoExt, wantErr: "not found"},
+		{name: "splash accepts peft dir", engine: EngineSplash, lora: peftDir},
+		{name: "splash accepts hf repo", engine: EngineSplash, lora: "org/peft-adapter"},
+		{name: "splash accepts hf repo with subpath", engine: EngineSplash, lora: "org/peft-adapter:sub/dir"},
+		{name: "splash rejects existing gguf file", engine: EngineSplash, lora: ggufFile, wantErr: "GGUF LoRA"},
+		{name: "splash rejects missing gguf path", engine: EngineSplash, lora: missingGGUF, wantErr: "GGUF LoRA"},
+		{name: "splash rejects uppercase GGUF path", engine: EngineSplash, lora: upperGGUFFile, wantErr: "GGUF LoRA"},
+		{name: "splash rejects dir missing adapter_config.json", engine: EngineSplash, lora: emptyDir, wantErr: "adapter_config.json"},
+		{name: "splash rejects dir where adapter_config.json is dir", engine: EngineSplash, lora: adapterConfigDir, wantErr: "adapter_config.json"},
+		{name: "splash rejects regular non-gguf file", engine: EngineSplash, lora: txtFile, wantErr: "not a PEFT adapter directory"},
+		{name: "splash rejects invalid relative ref", engine: EngineSplash, lora: "./missing-adapter", wantErr: "not a valid Hugging Face"},
+		{name: "splash rejects absolute missing path", engine: EngineSplash, lora: missingNoExt, wantErr: "not a valid Hugging Face"},
+		{name: "splash rejects tilde ref", engine: EngineSplash, lora: "~/adapter", wantErr: "not a valid Hugging Face"},
+		{name: "splash rejects backslash ref", engine: EngineSplash, lora: `org\adapter`, wantErr: "not a valid Hugging Face"},
+		{name: "splash rejects whitespace ref", engine: EngineSplash, lora: "org/my adapter", wantErr: "not a valid Hugging Face"},
+		{name: "splash rejects traversal subpath", engine: EngineSplash, lora: "org/repo:../escape", wantErr: "not a valid Hugging Face"},
+		{name: "splash rejects trailing slash subpath", engine: EngineSplash, lora: "org/repo:sub/", wantErr: "not a valid Hugging Face"},
+		{name: "splash rejects empty subpath", engine: EngineSplash, lora: "org/repo:", wantErr: "not a valid Hugging Face"},
+		{name: "splash rejects multiple colons", engine: EngineSplash, lora: "org/repo:a:b", wantErr: "not a valid Hugging Face"},
+		{name: "splash rejects single segment ref", engine: EngineSplash, lora: "only-one-segment", wantErr: "not a valid Hugging Face"},
+		{name: "splash rejects three segment ref", engine: EngineSplash, lora: "a/b/c", wantErr: "not a valid Hugging Face"},
+		{name: "unsupported engine rejected", engine: "vllm", lora: "org/repo", wantErr: "unsupported engine"},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			err := validateLoraForEngine(tc.engine, tc.lora)
+			if tc.wantErr == "" {
+				if err != nil {
+					t.Fatalf("expected nil error, got: %v", err)
+				}
+				return
+			}
+			if err == nil {
+				t.Fatalf("expected error containing %q, got nil", tc.wantErr)
+			}
+			if !strings.Contains(err.Error(), tc.wantErr) {
+				t.Fatalf("error = %q, want substring %q", err.Error(), tc.wantErr)
+			}
+		})
+	}
+}
+
+func TestRunValidatesLoraBeforeEngineInstallCheck(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
+
+	err := Run(CLIParams{
+		Type:   "voice",
+		Engine: EngineLlamaCPP,
+		Lora:   "org/peft-adapter",
+		Port:   8888,
+	})
+	if err == nil {
+		t.Fatal("expected LoRA format validation error, got nil")
+	}
+	if !strings.Contains(err.Error(), "Hugging Face repository") {
+		t.Fatalf("expected LoRA format validation error before install check, got: %v", err)
+	}
+}
+
 func TestBuildSplashArgsForCustomModel(t *testing.T) {
-	args := buildSplashArgsForCustomModel("mlx-community/Qwen3.8-27B-4bit", nil, nil, 9000, "", false, false)
+	args := buildSplashArgsForCustomModel("mlx-community/Qwen3.8-27B-4bit", nil, nil, 9000, "", "", false, false)
 	if !hasArgPair(args, "--model", "mlx-community/Qwen3.8-27B-4bit") || !hasArgPair(args, "--port", "9000") || !hasArg(args, "--language-only") {
 		t.Fatalf("unexpected custom splash args: %v", args)
 	}
-	if hasArg(args, "--max-context") || hasArg(args, "--sampling-default") {
-		t.Fatalf("did not expect optional context or sampling overrides when unset: %v", args)
+	if hasArg(args, "--max-context") || hasArg(args, "--sampling-default") || hasArg(args, "--lora") {
+		t.Fatalf("did not expect optional context, sampling, or lora overrides when unset: %v", args)
 	}
 
 	ctx := 65536
 	temp := 0.6
-	overrideArgs := buildSplashArgsForCustomModel("mlx-community/Qwen3.8-27B-4bit", &ctx, &temp, 9000, "", false, true)
+	overrideArgs := buildSplashArgsForCustomModel("mlx-community/Qwen3.8-27B-4bit", &ctx, &temp, 9000, "", "", false, true)
 	if !hasArgPair(overrideArgs, "--max-context", "65536") || !hasArgPair(overrideArgs, "--sampling-default", "temperature=0.6") {
 		t.Fatalf("expected explicit context and temperature overrides: %v", overrideArgs)
 	}

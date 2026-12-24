@@ -77,8 +77,9 @@ func buildArgsForModelWithCache(model, template string, disableReasoning bool, c
 	return args
 }
 
-func buildArgsForCustomModel(model string, ctxSize *int, temp *float64, port int, template string, disableReasoning, multimodal bool, backend string) []string {
+func buildArgsForCustomModel(model string, ctxSize *int, temp *float64, port int, template, lora string, disableReasoning, multimodal bool, backend string) []string {
 	args := buildArgsForModel(model, template, disableReasoning, backend)
+	args = appendLoraArg(args, lora)
 	args = append(args, "--load-mode", "mlock")
 	if !multimodal {
 		args = append(args, "--no-mmproj")
@@ -92,8 +93,9 @@ func buildArgsForCustomModel(model string, ctxSize *int, temp *float64, port int
 	return append(args, "--port", strconv.Itoa(port))
 }
 
-func buildArgsForConfig(config ModelConfig, ctxSize int, temp float64, port int, template string, disableReasoning, multimodal bool, backend string) []string {
+func buildArgsForConfig(config ModelConfig, ctxSize int, temp float64, port int, template, lora string, disableReasoning, multimodal bool, backend string) []string {
 	args := buildArgsForModelWithCache(config.Model, template, disableReasoning, config.CacheTypeK, config.CacheTypeV, backend)
+	args = appendLoraArg(args, lora)
 	if config.LoadMode != "" {
 		args = append(args, "--load-mode", config.LoadMode)
 	}

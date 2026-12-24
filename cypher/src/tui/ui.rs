@@ -479,10 +479,10 @@ fn empty_state_lines(app: &App, width: u16, height: usize) -> Vec<Line<'static>>
             if gap > 0 {
                 lines.push(Line::raw(""));
             }
-            let heading = if max_width >= 32 {
+            let heading = if max_width >= 34 {
                 Line::from(vec![
                     Span::styled("  Recent sessions", Style::new().fg(ACCENT)),
-                    Span::styled("  /resume <id>", Style::new().fg(MUTED)),
+                    Span::styled("  /resume <name>", Style::new().fg(MUTED)),
                 ])
             } else {
                 Line::styled(
@@ -500,8 +500,17 @@ fn empty_state_lines(app: &App, width: u16, height: usize) -> Vec<Line<'static>>
                 let id_raw = super::app::display_inline_text(&session.id);
                 let id_budget = max_width.saturating_sub(2);
                 let id = truncate_to_width(&id_raw, id_budget);
-                let used = 2 + Span::raw(id.as_str()).width();
-                let mut spans = vec![Span::raw("  "), Span::styled(id, Style::new().fg(ACCENT))];
+                let mut used = 2 + Span::raw(id.as_str()).width();
+                let id_style = if session.is_latest {
+                    Style::new().fg(Color::Yellow)
+                } else {
+                    Style::new().fg(ACCENT)
+                };
+                let mut spans = vec![Span::raw("  "), Span::styled(id, id_style)];
+                if session.is_latest && max_width > used + 10 {
+                    spans.push(Span::styled(" (unsaved)", Style::new().fg(MUTED)));
+                    used += 10;
+                }
                 if max_width > used + 2 {
                     let preview_raw = if session.preview.is_empty() {
                         "(empty)".to_owned()
@@ -648,6 +657,13 @@ fn build_header(app: &App) -> Line<'static> {
         spans.push(Span::styled(
             format!("   {tps:.1} tok/s"),
             Style::default().fg(MUTED),
+        ));
+    }
+    if let Some(name) = app.session_name.as_deref() {
+        spans.push(Span::styled("   session ", Style::default().fg(MUTED)));
+        spans.push(Span::styled(
+            super::app::display_inline_text(name),
+            Style::default().fg(ACCENT),
         ));
     }
     if app.persistence_failed {
@@ -2645,6 +2661,19 @@ mod tests {
     }
 
     #[test]
+    fn header_renders_session_name_when_bound() {
+        let mut app = App::new("local".into(), "bash".into());
+        let mut terminal = Terminal::new(TestBackend::new(90, 24)).unwrap();
+        terminal.draw(|frame| draw(frame, &mut app)).unwrap();
+        assert!(!screen(&terminal).contains("session "));
+
+        app.session_name = Some("auth-refactor".into());
+        terminal.draw(|frame| draw(frame, &mut app)).unwrap();
+        let rendered = screen(&terminal);
+        assert!(rendered.contains("session auth-refactor"), "{rendered}");
+    }
+
+    #[test]
     fn warning_entry_and_not_saved_header_badge_render_prominently() {
         let mut app = App::new("local".into(), "bash".into());
         app.persistence_failed = true;
@@ -2710,24 +2739,26 @@ mod tests {
         app.workspace_root = Some(PathBuf::from("/tmp/example-project"));
         app.recent_sessions = vec![
             SessionSummary {
-                id: "20261220T120000Z".into(),
-                path: PathBuf::from("/tmp/s1.jsonl"),
+                id: "latest".into(),
+                path: PathBuf::from("/tmp/latest.jsonl"),
                 created_at: 2,
                 workspace: Some("/tmp/example-project".into()),
                 model: Some("local".into()),
                 mode: Some(AgentMode::Agent),
                 message_count: 4,
                 preview: "Fix parser bug".into(),
+                is_latest: true,
             },
             SessionSummary {
-                id: "20261219T120000Z".into(),
-                path: PathBuf::from("/tmp/s2.jsonl"),
+                id: "auth-refactor".into(),
+                path: PathBuf::from("/tmp/auth-refactor.jsonl"),
                 created_at: 1,
                 workspace: Some("/tmp/example-project".into()),
                 model: Some("local".into()),
                 mode: Some(AgentMode::Agent),
                 message_count: 2,
                 preview: String::new(),
+                is_latest: false,
             },
         ];
 
@@ -2737,8 +2768,10 @@ mod tests {
         assert!(rendered.contains("Workspace"), "{rendered}");
         assert!(rendered.contains("/tmp/example-project"), "{rendered}");
         assert!(rendered.contains("Recent sessions"), "{rendered}");
-        assert!(rendered.contains("20261220T120000Z"), "{rendered}");
+        assert!(rendered.contains("/resume <name>"), "{rendered}");
+        assert!(rendered.contains("latest (unsaved)"), "{rendered}");
         assert!(rendered.contains("Fix parser bug"), "{rendered}");
+        assert!(rendered.contains("auth-refactor"), "{rendered}");
         assert!(rendered.contains("(empty)"), "{rendered}");
         assert!(rendered.contains("/resume latest"), "{rendered}");
 

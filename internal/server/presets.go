@@ -51,25 +51,29 @@ func floatPtr(value float64) *float64 {
 
 var modelConfigs = map[string]ModelConfig{
 	"agentic": {
-		Model:       "unsloth/NemoChonk-Nano-95B-A7B-Preview-GGUF:UD-Q4_K_XL",
-		ContextSize: defaultContextSize,
-		Temperature: defaultTemperature,
-		TopK:        intPtr(0),
-		TopP:        floatPtr(1.0),
-		MinP:        floatPtr(0.005),
-		SpecDecode:  "MTP",
-		LoadMode:    "mlock",
-		LazyMode:    "off",
-	},
-	"thinking": {
-		Model:       "AtomicChat/Muse-Glimmer-1.5-30B-Uncensored-GGUF:Q4_K_M",
+		Model:       "meta-models/Muse-Glimmer-1.5-30B-GGUF:INT4-Q4_K",
 		ContextSize: defaultContextSize,
 		Temperature: defaultTemperature,
 		TopK:        intPtr(64),
 		TopP:        floatPtr(0.95),
 		MinP:        floatPtr(0.0),
 		SpecDecode:  "DFlash2",
-		SDModel:     "unsloth/Muse-Glimmer-1.5-30B-GGUF:Q4_K_M",
+		LoadMode:    "mlock",
+		LazyMode:    "off",
+		Splash: &SplashConfig{
+			KVFormat:    "bf16",
+			Activations: "bf16",
+		},
+	},
+	"thinking": {
+		Model:       "spellbreak/Muse-Glimmer-1.5-30B-uncensored-GGUF:Q4_K_M",
+		ContextSize: defaultContextSize,
+		Temperature: defaultTemperature,
+		TopK:        intPtr(64),
+		TopP:        floatPtr(0.95),
+		MinP:        floatPtr(0.0),
+		SpecDecode:  "DFlash2",
+		SDModel:     "meta-models/Muse-Glimmer-1.5-30B-GGUF:INT4-Q4_K",
 		LoadMode:    "mlock",
 		LazyMode:    "off",
 		Splash:      &SplashConfig{}, // use Splash defaults on Apple Silicon

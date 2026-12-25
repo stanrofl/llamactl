@@ -73,7 +73,10 @@ func runCMakeProbe(label, cmakeLists string, outputRunner executil.CommandOutput
 		return fmt.Errorf("write %s check project: %w", label, err)
 	}
 
-	if _, err := outputRunner("cmake", "-S", dir, "-B", filepath.Join(dir, "build")); err != nil {
+	if output, err := outputRunner("cmake", "-S", dir, "-B", filepath.Join(dir, "build")); err != nil {
+		if detail := strings.TrimSpace(output); detail != "" {
+			return fmt.Errorf("%s check failed: %w: %s", label, err, detail)
+		}
 		return fmt.Errorf("%s check failed: %w", label, err)
 	}
 	return nil

@@ -226,6 +226,14 @@ func TestVulkanAndCUDACMakeProbes(t *testing.T) {
 	if !strings.Contains(seenCUDA, "find_package(CUDAToolkit QUIET)") {
 		t.Fatalf("unexpected CUDA probe CMakeLists.txt: %q", seenCUDA)
 	}
+
+	failingRunner := func(name string, args ...string) (string, error) {
+		return "CMake Error: Vulkan glslc shader compiler not found\n", errors.New("exit status 1")
+	}
+	err := checkVulkanSDKWithRunner(failingRunner)
+	if err == nil || !strings.Contains(err.Error(), "Vulkan glslc shader compiler not found") {
+		t.Fatalf("expected CMake diagnostic output in error, got %v", err)
+	}
 }
 
 func TestGPUOutputHelpers(t *testing.T) {

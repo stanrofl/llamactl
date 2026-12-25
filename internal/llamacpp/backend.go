@@ -263,7 +263,7 @@ func readCachedBackend(buildDir string) string {
 	if err != nil {
 		return ""
 	}
-	var metalOn, cudaOn, vulkanOn bool
+	var metalOn, cudaOn, vulkanOn, sawBackendFlag bool
 	for _, line := range strings.Split(string(data), "\n") {
 		line = strings.TrimSpace(line)
 		if line == "" || strings.HasPrefix(line, "#") || strings.HasPrefix(line, "//") {
@@ -277,11 +277,17 @@ func readCachedBackend(buildDir string) string {
 		switch name {
 		case "GGML_CUDA":
 			cudaOn = isCMakeBoolTrue(val)
+			sawBackendFlag = true
 		case "GGML_VULKAN":
 			vulkanOn = isCMakeBoolTrue(val)
+			sawBackendFlag = true
 		case "GGML_METAL":
 			metalOn = isCMakeBoolTrue(val)
+			sawBackendFlag = true
 		}
+	}
+	if !sawBackendFlag {
+		return ""
 	}
 	switch {
 	case cudaOn:

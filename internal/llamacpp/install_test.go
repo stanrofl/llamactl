@@ -169,6 +169,8 @@ func TestReadCachedBackend(t *testing.T) {
 		want    string
 	}{
 		{name: "missing file", missing: true, want: ""},
+		{name: "empty file", content: "", want: ""},
+		{name: "partial cache without ggml flags", content: "CMAKE_BUILD_TYPE:STRING=Release\n", want: ""},
 		{name: "cuda on", content: "# comment\nGGML_CUDA:BOOL=ON\nGGML_VULKAN:BOOL=OFF\n", want: BackendCUDA},
 		{name: "vulkan on", content: "GGML_CUDA:BOOL=OFF\nGGML_VULKAN:BOOL=ON\n", want: BackendVulkan},
 		{name: "metal on", content: "GGML_METAL:BOOL=TRUE\n", want: BackendMetal},

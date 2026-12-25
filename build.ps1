@@ -74,7 +74,16 @@ if ($LASTEXITCODE -ne 0) {
 Write-Host "Cargo: $cargoVersion" -ForegroundColor Green
 
 # Build flags
-$buildFlags = @("-o=$OutputPath")
+$llamactlTmp = $null
+$cypherTmp = $null
+if ($Release) {
+    $llamactlTmp = Join-Path $OutputDir ".llamactl.tmp.$PID.exe"
+    $llamactlBuildPath = $llamactlTmp
+}
+else {
+    $llamactlBuildPath = $OutputPath
+}
+$buildFlags = @("-o=$llamactlBuildPath")
 
 # Identify the build by its local build time and the current commit.
 $buildTime = Get-Date -Format "yyyyMMddHHmm"
@@ -108,36 +117,52 @@ $buildFlags += "-ldflags=$ldflags"
 # Build
 Write-Host "Running: go build $($buildFlags -join ' ') ./cmd/llamactl" -ForegroundColor Gray
 Write-Host "Version: $version" -ForegroundColor DarkGray
-$buildExitCode = 0
-Push-Location $ProjectRoot
 try {
-    Invoke-NativeCommand { go build $buildFlags ./cmd/llamactl }
-    $buildExitCode = $LASTEXITCODE
+    $buildExitCode = 0
+    Push-Location $ProjectRoot
+    try {
+        Invoke-NativeCommand { go build $buildFlags ./cmd/llamactl }
+        $buildExitCode = $LASTEXITCODE
+    }
+    finally {
+        Pop-Location
+    }
+    if ($buildExitCode -ne 0) {
+        Write-Host "llamactl build failed." -ForegroundColor Red
+        exit 1
+    }
+
+    Write-Host ""
+    Write-Host "Building cypher..." -ForegroundColor Yellow
+    $cypherManifest = Join-Path $ProjectRoot "cypher\Cargo.toml"
+    $cypherTargetDir = Join-Path $ProjectRoot "cypher\target"
+    Write-Host "Running: cargo build --release --locked --manifest-path $cypherManifest --target-dir $cypherTargetDir" -ForegroundColor Gray
+    Invoke-NativeCommand { cargo build --release --locked --manifest-path $cypherManifest --target-dir $cypherTargetDir }
+    if ($LASTEXITCODE -ne 0) {
+        Write-Host "cypher build failed." -ForegroundColor Red
+        exit 1
+    }
+    $cypherBuilt = Join-Path $cypherTargetDir "release\cypher.exe"
+    if ($Release) {
+        $cypherOutput = Join-Path $OutputDir "cypher.exe"
+        $cypherTmp = Join-Path $OutputDir ".cypher.tmp.$PID.exe"
+        Copy-Item -LiteralPath $cypherBuilt -Destination $cypherTmp -Force
+        Move-Item -LiteralPath $llamactlTmp -Destination $OutputPath -Force
+        $llamactlTmp = $null
+        Move-Item -LiteralPath $cypherTmp -Destination $cypherOutput -Force
+        $cypherTmp = $null
+    }
+    else {
+        $cypherOutput = $cypherBuilt
+    }
 }
 finally {
-    Pop-Location
-}
-if ($buildExitCode -ne 0) {
-    Write-Host "llamactl build failed." -ForegroundColor Red
-    exit 1
-}
-
-Write-Host ""
-Write-Host "Building cypher..." -ForegroundColor Yellow
-$cypherManifest = Join-Path $ProjectRoot "cypher\Cargo.toml"
-Write-Host "Running: cargo build --release --locked --manifest-path $cypherManifest" -ForegroundColor Gray
-Invoke-NativeCommand { cargo build --release --locked --manifest-path $cypherManifest }
-if ($LASTEXITCODE -ne 0) {
-    Write-Host "cypher build failed." -ForegroundColor Red
-    exit 1
-}
-$cypherBuilt = Join-Path $ProjectRoot "cypher\target\release\cypher.exe"
-if ($Release) {
-    $cypherOutput = Join-Path $OutputDir "cypher.exe"
-    Copy-Item -LiteralPath $cypherBuilt -Destination $cypherOutput -Force
-}
-else {
-    $cypherOutput = $cypherBuilt
+    if ($llamactlTmp -and (Test-Path -LiteralPath $llamactlTmp)) {
+        Remove-Item -LiteralPath $llamactlTmp -Force -ErrorAction SilentlyContinue
+    }
+    if ($cypherTmp -and (Test-Path -LiteralPath $cypherTmp)) {
+        Remove-Item -LiteralPath $cypherTmp -Force -ErrorAction SilentlyContinue
+    }
 }
 
 Write-Host ""

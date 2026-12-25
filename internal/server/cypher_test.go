@@ -65,7 +65,7 @@ func TestRunCypherStartsServerAndStopsWhenEphemeral(t *testing.T) {
 		t.Fatalf("binary = %q, want /usr/local/bin/cypher", gotBinary)
 	}
 	wantArgs := []string{
-		"--base-url", "http://localhost:8888/v1",
+		"--base-url", "http://127.0.0.1:8888/v1",
 		"--model", "resolved/model-id",
 		"--context-window", "262144",
 		"--sandbox", "read-only", "fix tests",
@@ -116,7 +116,7 @@ func TestRunCypherReusesRunningInstanceEvenWithEphemeral(t *testing.T) {
 		t.Fatalf("did not expect stopServer when reusing pre-existing instance")
 	}
 	wantArgs := []string{
-		"--base-url", "http://localhost:9000/v1",
+		"--base-url", "http://127.0.0.1:9000/v1",
 		"--model", "preset/model",
 		"--context-window", "32768",
 	}
@@ -178,7 +178,7 @@ func TestBuildCypherArgsAddsChatModeForWritingProfiles(t *testing.T) {
 		Server: CLIParams{Type: "writing", Port: 8888},
 	}, "org/writer", "", false, 0)
 	want := []string{
-		"--base-url", "http://localhost:8888/v1",
+		"--base-url", "http://127.0.0.1:8888/v1",
 		"--model", "org/writer",
 		"--context-window", "262144",
 		"--mode", "chat",
@@ -193,7 +193,7 @@ func TestBuildCypherArgsAddsChatModeForWritingProfiles(t *testing.T) {
 		Args:   []string{"--mode", "agent"},
 	}, "org/voice", "", false, 0)
 	wantOverridden := []string{
-		"--base-url", "http://localhost:8888/v1",
+		"--base-url", "http://127.0.0.1:8888/v1",
 		"--model", "org/voice",
 		"--context-window", "262144",
 		"--mode", "agent",
@@ -274,7 +274,7 @@ func TestBuildCypherArgsReusedContextWindowPrecedence(t *testing.T) {
 		Server: CLIParams{Type: "agentic", Port: 8888},
 	}, "org/model", "", true, 262144)
 	want := []string{
-		"--base-url", "http://localhost:8888/v1",
+		"--base-url", "http://127.0.0.1:8888/v1",
 		"--model", "org/model",
 		"--context-window", "262144",
 	}
@@ -287,7 +287,7 @@ func TestBuildCypherArgsReusedContextWindowPrecedence(t *testing.T) {
 		Server: CLIParams{Type: "agentic", Port: 8888},
 	}, "org/model", "", true, 32768)
 	want = []string{
-		"--base-url", "http://localhost:8888/v1",
+		"--base-url", "http://127.0.0.1:8888/v1",
 		"--model", "org/model",
 		"--context-window", "32768",
 	}
@@ -301,7 +301,7 @@ func TestBuildCypherArgsReusedContextWindowPrecedence(t *testing.T) {
 		Server: CLIParams{Type: "agentic", Port: 8888, ContextSize: &explicitCtx},
 	}, "org/model", "", true, 32768)
 	want = []string{
-		"--base-url", "http://localhost:8888/v1",
+		"--base-url", "http://127.0.0.1:8888/v1",
 		"--model", "org/model",
 		"--context-window", "16384",
 	}
@@ -315,7 +315,7 @@ func TestBuildCypherArgsReusedContextWindowPrecedence(t *testing.T) {
 		Args:   []string{"--context-window", "8192"},
 	}, "org/model", "", true, 32768)
 	want = []string{
-		"--base-url", "http://localhost:8888/v1",
+		"--base-url", "http://127.0.0.1:8888/v1",
 		"--model", "org/model",
 		"--context-window", "8192",
 	}
@@ -328,7 +328,7 @@ func TestBuildCypherArgsReusedContextWindowPrecedence(t *testing.T) {
 		Server: CLIParams{Type: "agentic", Port: 8888},
 	}, "org/model", "", true, 0)
 	want = []string{
-		"--base-url", "http://localhost:8888/v1",
+		"--base-url", "http://127.0.0.1:8888/v1",
 		"--model", "org/model",
 	}
 	if !reflect.DeepEqual(got, want) {
@@ -362,7 +362,7 @@ func TestRunCypherReusesPersistedContextSize(t *testing.T) {
 		t.Fatalf("runCypherWithDeps returned error: %v", err)
 	}
 	wantArgs := []string{
-		"--base-url", "http://localhost:8888/v1",
+		"--base-url", "http://127.0.0.1:8888/v1",
 		"--model", "org/model",
 		"--context-window", "32768",
 	}
@@ -397,7 +397,7 @@ func TestRunCypherWaitsForNotReadyInstanceBeforeExec(t *testing.T) {
 		execCypher: func(_ string, args []string) error {
 			order = append(order, "exec")
 			want := []string{
-				"--base-url", "http://localhost:9000/v1",
+				"--base-url", "http://127.0.0.1:9000/v1",
 				"--model", "org/model",
 				"--context-window", "65536",
 			}
@@ -550,7 +550,7 @@ func TestRunCypherReusesInstanceWithUnrelatedCorruptStateAndOmitsDefaultCtx(t *t
 		t.Fatal("did not expect startServer when valid running instance exists")
 	}
 	wantArgs := []string{
-		"--base-url", "http://localhost:8888/v1",
+		"--base-url", "http://127.0.0.1:8888/v1",
 		"--model", "voice/model",
 	}
 	if !reflect.DeepEqual(gotArgs, wantArgs) {

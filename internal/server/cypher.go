@@ -189,7 +189,7 @@ func resolvedServerContextSize(server CLIParams) int {
 }
 
 func buildCypherArgs(params CypherParams, probedModel, fallbackModel string, reused bool, reusedContextSize int) []string {
-	baseURL := fmt.Sprintf("http://localhost:%d/v1", params.Server.Port)
+	baseURL := fmt.Sprintf("http://127.0.0.1:%d/v1", params.Server.Port)
 	args := []string{"--base-url", baseURL}
 
 	model := strings.TrimSpace(probedModel)

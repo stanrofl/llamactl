@@ -61,7 +61,7 @@ func stopGracePeriodForEngine(e string) time.Duration {
 }
 
 func clientURL(port int) string {
-	return fmt.Sprintf("http://localhost:%d", port)
+	return fmt.Sprintf("http://127.0.0.1:%d", port)
 }
 
 // LookupModelName queries the server's /v1/models endpoint and returns the first model ID.

@@ -39,6 +39,14 @@ impl SandboxPolicy {
 
 pub trait SandboxRunner: Send + Sync {
     fn command(&self, program: &str, args: &[&str], policy: &SandboxPolicy) -> Result<Command>;
+
+    fn enforces_os_sandbox(&self) -> bool {
+        true
+    }
+}
+
+pub fn os_sandbox_supported() -> bool {
+    cfg!(any(target_os = "macos", target_os = "linux"))
 }
 
 pub fn default_runner() -> Box<dyn SandboxRunner> {
@@ -69,6 +77,10 @@ impl SandboxRunner for PassthroughRunner {
         let mut cmd = Command::new(program);
         cmd.args(args);
         Ok(cmd)
+    }
+
+    fn enforces_os_sandbox(&self) -> bool {
+        false
     }
 }
 

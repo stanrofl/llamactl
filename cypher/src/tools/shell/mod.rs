@@ -214,7 +214,8 @@ impl Tool for Shell {
             Some(seconds) => Duration::from_secs(seconds).min(self.max_timeout),
         };
         let policy = self.active_policy();
-        if context.escalated && policy.is_some() {
+        let enforces_sandbox = policy.is_some() && self.sandbox_runner.enforces_os_sandbox();
+        if context.escalated && enforces_sandbox {
             return run_one_off(
                 &args.command,
                 timeout,
@@ -241,7 +242,7 @@ impl Tool for Shell {
         })?;
         match result {
             Ok(response)
-                if policy.is_some()
+                if enforces_sandbox
                     && response.is_error
                     && is_sandbox_denial(&response.content, 1) =>
             {
@@ -2475,5 +2476,45 @@ Remove-Item -LiteralPath $file.FullName"#;
             gone,
             "grandchild process {grandchild_pid} survived future drop"
         );
+    }
+
+    struct NonEnforcingRunner;
+
+    impl super::sandbox::SandboxRunner for NonEnforcingRunner {
+        fn command(
+            &self,
+            program: &str,
+            args: &[&str],
+            _policy: &super::sandbox::SandboxPolicy,
+        ) -> anyhow::Result<tokio::process::Command> {
+            let mut cmd = tokio::process::Command::new(program);
+            cmd.args(args);
+            Ok(cmd)
+        }
+
+        fn enforces_os_sandbox(&self) -> bool {
+            false
+        }
+    }
+
+    #[tokio::test]
+    async fn non_enforcing_sandbox_does_not_classify_permission_errors_as_sandbox_denied() {
+        let temp = TempWorkspace::new();
+        let workspace = Workspace::new(&temp.0).unwrap();
+        let mut shell = Shell::new(workspace, Duration::from_secs(10), 4096)
+            .with_sandbox_mode(SandboxMode::WorkspaceWrite);
+        shell.sandbox_runner = std::sync::Arc::new(NonEnforcingRunner);
+        let (output, _rx) = tokio::sync::mpsc::channel(8);
+        let context = ToolContext::new(CancellationToken::new(), output);
+        #[cfg(windows)]
+        let cmd = "Write-Error 'permission denied'; $global:LASTEXITCODE = 1; cmd /c exit 1";
+        #[cfg(not(windows))]
+        let cmd = "echo 'permission denied' >&2; false";
+        let result = shell.execute(json!({"command": cmd}), context).await;
+        shell.shutdown().await;
+        match result {
+            Ok(response) => assert!(response.is_error),
+            Err(other) => panic!("expected Ok(is_error: true), got {other:?}"),
+        }
     }
 }

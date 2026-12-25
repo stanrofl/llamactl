@@ -11,4 +11,8 @@ impl SandboxRunner for WindowsSandboxRunner {
         command.args(args);
         Ok(command)
     }
+
+    fn enforces_os_sandbox(&self) -> bool {
+        false
+    }
 }

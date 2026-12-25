@@ -15,6 +15,19 @@ struct GitInfo {
     branch: Option<String>,
 }
 
+fn format_sandbox_context(sandbox_mode: SandboxMode, os_sandbox_supported: bool) -> String {
+    if sandbox_mode == SandboxMode::Off {
+        "off (network enabled)".to_owned()
+    } else if os_sandbox_supported {
+        format!("{} (network disabled)", sandbox_mode.as_str())
+    } else {
+        format!(
+            "{} (OS shell sandbox unavailable; network unrestricted)",
+            sandbox_mode.as_str()
+        )
+    }
+}
+
 /// Builds the `<environment_context>` and discovered `AGENTS.md` instructions injected into
 /// agent-mode LLM requests without altering the persisted `Session` system prompt.
 pub fn build_agent_context(workspace_root: &Path, sandbox_mode: SandboxMode) -> String {
@@ -28,22 +41,17 @@ pub(crate) fn build_agent_context_with_env(
 ) -> String {
     let git = find_git_info(workspace_root);
     let shell = if cfg!(windows) { "pwsh" } else { "bash" };
-    let network = if sandbox_mode == SandboxMode::Off {
-        "enabled"
-    } else {
-        "disabled"
-    };
+    let sandbox_desc = format_sandbox_context(
+        sandbox_mode,
+        crate::tools::shell::sandbox::os_sandbox_supported(),
+    );
 
     let mut out = String::new();
     out.push_str("<environment_context>\n");
     let _ = writeln!(out, "os: {} ({})", env::consts::OS, env::consts::ARCH);
     let _ = writeln!(out, "workspace_root: {}", workspace_root.display());
     let _ = writeln!(out, "shell: {shell}");
-    let _ = writeln!(
-        out,
-        "sandbox_mode: {} (network {network})",
-        sandbox_mode.as_str()
-    );
+    let _ = writeln!(out, "sandbox_mode: {sandbox_desc}");
     if let Some(branch) = git.as_ref().and_then(|info| info.branch.as_deref()) {
         let _ = writeln!(out, "git_branch: {branch}");
     }
@@ -315,5 +323,35 @@ mod tests {
         let ctx = build_agent_context_with_env(&temp.0, SandboxMode::WorkspaceWrite, |_| None);
         assert!(ctx.contains("[truncated]"));
         assert!(ctx.len() < MAX_INSTRUCTIONS_BYTES + 1024);
+    }
+
+    #[test]
+    fn formats_sandbox_context_for_supported_and_unsupported_platforms() {
+        use super::format_sandbox_context;
+
+        assert_eq!(
+            format_sandbox_context(SandboxMode::Off, true),
+            "off (network enabled)"
+        );
+        assert_eq!(
+            format_sandbox_context(SandboxMode::Off, false),
+            "off (network enabled)"
+        );
+        assert_eq!(
+            format_sandbox_context(SandboxMode::WorkspaceWrite, true),
+            "workspace-write (network disabled)"
+        );
+        assert_eq!(
+            format_sandbox_context(SandboxMode::ReadOnly, true),
+            "read-only (network disabled)"
+        );
+        assert_eq!(
+            format_sandbox_context(SandboxMode::WorkspaceWrite, false),
+            "workspace-write (OS shell sandbox unavailable; network unrestricted)"
+        );
+        assert_eq!(
+            format_sandbox_context(SandboxMode::ReadOnly, false),
+            "read-only (OS shell sandbox unavailable; network unrestricted)"
+        );
     }
 }

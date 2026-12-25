@@ -277,7 +277,11 @@ impl Editor {
         let (prefix, suffix) = content.split_at(offset);
         let ending = line_ending(&content);
         let mut inserted = normalize_newlines(text, &content);
-        if !prefix.is_empty() && !prefix.ends_with('\n') && !inserted.starts_with('\n') {
+        if !prefix.is_empty()
+            && !prefix.ends_with('\n')
+            && !inserted.starts_with('\n')
+            && !inserted.starts_with("\r\n")
+        {
             inserted.insert_str(0, ending);
         }
         if !suffix.is_empty() && !inserted.ends_with('\n') {
@@ -1550,5 +1554,28 @@ mod tests {
         let mode = fs::metadata(&secret).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode, 0o600);
         assert_eq!(fs::read_to_string(&secret).unwrap(), "KEY=new\n");
+    }
+
+    #[tokio::test]
+    async fn insert_newline_prefixed_text_into_crlf_without_trailing_newline_does_not_duplicate() {
+        let temp = TempWorkspace::new();
+        let file = temp.0.join("crlf.txt");
+        fs::write(&file, "a\r\nb").unwrap();
+
+        let editor = Editor::new(Workspace::new(&temp.0).unwrap(), 1024);
+        editor
+            .execute(
+                json!({
+                    "command": "insert",
+                    "path": "crlf.txt",
+                    "insert_line": 2,
+                    "new_str": "\nc",
+                    "expected_before": "b"
+                }),
+                context(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(fs::read_to_string(&file).unwrap(), "a\r\nb\r\nc");
     }
 }

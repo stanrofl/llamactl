@@ -118,8 +118,8 @@ func run(params CLIParams) (LaunchResult, error) {
 		return LaunchResult{}, err
 	}
 
-	// Check if the port is available before proceeding
-	if err := CheckPortAvailable(params.Port); err != nil {
+	// Check managed instance state and port availability under the state lock before launching.
+	if err := instance.CheckPortReadyForLaunch(params.Port); err != nil {
 		return LaunchResult{}, err
 	}
 

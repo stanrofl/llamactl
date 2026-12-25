@@ -390,6 +390,50 @@ func TestStartBackgroundDeferredWaitReapsEarlyExit(t *testing.T) {
 	}
 }
 
+func TestCheckPortReadyForLaunchDetectsLoadingInstanceAndCleansStaleState(t *testing.T) {
+	home := useTempHome(t)
+	port := freeTestPort(t)
+	selfIdentity, err := inspectProcess(os.Getpid())
+	if err != nil {
+		t.Fatal(err)
+	}
+	token, err := newLaunchToken()
+	if err != nil {
+		t.Fatal(err)
+	}
+	statePath := instancePath(filepath.Join(home, ".llamactl"), port)
+	ref := instanceRef{
+		path: statePath,
+		state: instanceState{
+			Version:  1,
+			Engine:   "llama.cpp",
+			Port:     port,
+			PID:      os.Getpid(),
+			Identity: selfIdentity,
+			Token:    token,
+			Status:   "running",
+		},
+	}
+	if err := withStateLock(func(string) error { return saveState(ref) }); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := CheckPortReadyForLaunch(port); err == nil || !strings.Contains(err.Error(), "already running") {
+		t.Fatalf("expected already running error for loading managed instance, got %v", err)
+	}
+
+	ref.state.Identity.Started = "stale-start-time"
+	if err := withStateLock(func(string) error { return saveState(ref) }); err != nil {
+		t.Fatal(err)
+	}
+	if err := CheckPortReadyForLaunch(port); err != nil {
+		t.Fatalf("expected stale state to be cleaned and port available, got %v", err)
+	}
+	if got := readTestInstance(t, port); got != nil {
+		t.Fatalf("expected stale state file to be removed, got %+v", got)
+	}
+}
+
 func TestLegacyInstanceIsPortMatched(t *testing.T) {
 	for _, legacyPort := range []int{8888, freeTestPort(t)} {
 		t.Run(strconv.Itoa(legacyPort), func(t *testing.T) {

@@ -21,6 +21,35 @@ func (launch backgroundLaunch) ref() instanceRef {
 	return instanceRef{path: launch.path, state: launch.state}
 }
 
+func ensurePortAvailableLocked(dir string, port int) error {
+	existing, err := findInstance(dir, port)
+	if err != nil {
+		return err
+	}
+	if existing != nil {
+		if _, err := matchingProcess(existing.state); err == nil {
+			return fmt.Errorf("a managed %s is already running on port %d (PID %d)", serverLabel(existing.state.Engine), port, existing.state.PID)
+		} else if !errors.Is(err, errProcessNotFound) {
+			return fmt.Errorf("inspect existing instance on port %d: %w", port, err)
+		}
+		if err := removeState(existing.path); err != nil {
+			return err
+		}
+	}
+	return CheckPortAvailable(port)
+}
+
+// CheckPortReadyForLaunch verifies under the state lock that no managed instance
+// owns port (cleaning up stale state) and that port is available to bind.
+func CheckPortReadyForLaunch(port int) error {
+	if err := validatePort(port); err != nil {
+		return err
+	}
+	return withStateLock(func(dir string) error {
+		return ensurePortAvailableLocked(dir, port)
+	})
+}
+
 func startBackgroundForEngine(binary string, args []string, opts LaunchOptions) (backgroundLaunch, error) {
 	var launch backgroundLaunch
 	if err := validatePort(opts.Port); err != nil {
@@ -31,21 +60,7 @@ func startBackgroundForEngine(binary string, args []string, opts LaunchOptions) 
 	}
 	label := serverLabel(opts.Engine)
 	err := withStateLock(func(dir string) error {
-		existing, err := findInstance(dir, opts.Port)
-		if err != nil {
-			return err
-		}
-		if existing != nil {
-			if _, err := matchingProcess(existing.state); err == nil {
-				return fmt.Errorf("a managed %s is already running on port %d (PID %d)", serverLabel(existing.state.Engine), opts.Port, existing.state.PID)
-			} else if !errors.Is(err, errProcessNotFound) {
-				return fmt.Errorf("inspect existing instance on port %d: %w", opts.Port, err)
-			}
-			if err := removeState(existing.path); err != nil {
-				return err
-			}
-		}
-		if err := CheckPortAvailable(opts.Port); err != nil {
+		if err := ensurePortAvailableLocked(dir, opts.Port); err != nil {
 			return err
 		}
 		token, err := newLaunchToken()

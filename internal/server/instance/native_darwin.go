@@ -46,14 +46,10 @@ func inspectProcessForMatch(pid int, expected processIdentity) (processIdentity,
 			return processIdentity{}, processExecutableQueryError(pid, started, err, darwinProcessStart)
 		}
 		// KERN_PROCARGS2 starts with an int32 argc followed by the executable path.
-		if len(args) < 5 {
-			return processIdentity{}, fmt.Errorf("short executable query for process %d", pid)
+		executable, err = parseDarwinProcArgsExecutable(args)
+		if err != nil {
+			return processIdentity{}, processExecutableQueryError(pid, started, err, darwinProcessStart)
 		}
-		end := bytes.IndexByte(args[4:], 0)
-		if end <= 0 {
-			return processIdentity{}, fmt.Errorf("invalid executable query for process %d", pid)
-		}
-		executable = string(args[4 : 4+end])
 	}
 	if !filepath.IsAbs(executable) {
 		if expected.Started != "" {
@@ -89,6 +85,17 @@ func inspectProcessForMatch(pid int, expected processIdentity) (processIdentity,
 		return processIdentity{}, fmt.Errorf("process %d was replaced: %w", pid, errProcessNotFound)
 	}
 	return processIdentity{Executable: filepath.Clean(resolved), ExecPath: execPath, Started: started}, nil
+}
+
+func parseDarwinProcArgsExecutable(args []byte) (string, error) {
+	if len(args) < 5 {
+		return "", errors.New("short executable query")
+	}
+	end := bytes.IndexByte(args[4:], 0)
+	if end <= 0 {
+		return "", errors.New("invalid executable query")
+	}
+	return string(args[4 : 4+end]), nil
 }
 
 func darwinRelativeExecMatchesExpected(relPath string, expected processIdentity) bool {

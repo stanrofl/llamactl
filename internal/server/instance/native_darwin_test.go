@@ -169,6 +169,21 @@ func TestNativeDarwinLegacyPIDReusedByPID1(t *testing.T) {
 	}
 }
 
+func TestNativeDarwinShortProcArgsRechecksExit(t *testing.T) {
+	for _, raw := range [][]byte{{}, {1, 2, 3, 4}, {1, 0, 0, 0, 0}, {1, 0, 0, 0, 'a'}} {
+		_, parseErr := parseDarwinProcArgsExecutable(raw)
+		if parseErr == nil {
+			t.Fatalf("expected parse error for %v", raw)
+		}
+		err := processExecutableQueryError(999, "100:000000", parseErr, func(int) (string, error) {
+			return "", errProcessNotFound
+		})
+		if !errors.Is(err, errProcessNotFound) {
+			t.Fatalf("expected errProcessNotFound when process exited, got %v", err)
+		}
+	}
+}
+
 func TestNativeDarwinWaitStdinHelper(t *testing.T) {
 	if os.Getenv("LLAMACTL_TEST_WAIT_STDIN") == "" {
 		return

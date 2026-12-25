@@ -665,7 +665,7 @@ fn raw_outside_target(workspace: &Workspace, path: &Path) -> PathBuf {
 }
 
 fn is_inside_git_dir(workspace: &Workspace, resolved: &Path) -> bool {
-    if let Ok(rel) = resolved.strip_prefix(workspace.root()) {
+    if let Some(rel) = crate::workspace::relative_to_root(workspace.root(), resolved) {
         if rel.components().any(|component| {
             matches!(
                 component,
@@ -677,7 +677,7 @@ fn is_inside_git_dir(workspace: &Workspace, resolved: &Path) -> bool {
         }
     }
     worktree_gitdir_within_workspace(workspace.root())
-        .is_some_and(|gitdir| resolved.starts_with(&gitdir))
+        .is_some_and(|gitdir| crate::workspace::path_within_root(&gitdir, resolved))
 }
 
 fn worktree_gitdir_within_workspace(workspace: &Path) -> Option<PathBuf> {
@@ -699,8 +699,8 @@ fn worktree_gitdir_within_workspace(workspace: &Path) -> Option<PathBuf> {
     } else {
         workspace.join(target)
     };
-    let canonical = candidate.canonicalize().ok()?;
-    canonical.starts_with(workspace).then_some(canonical)
+    let canonical = crate::workspace::canonical_simplified(&candidate).ok()?;
+    crate::workspace::path_within_root(workspace, &canonical).then_some(canonical)
 }
 
 fn is_outside_workspace_error(error: &anyhow::Error) -> bool {

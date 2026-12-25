@@ -743,3 +743,30 @@ func hasArg(args []string, expected string) bool {
 	}
 	return false
 }
+
+func TestValidateLoraForEngineAllowsHFRefsWhenLocalPathComponentIsFile(t *testing.T) {
+	dir := t.TempDir()
+	// Create a regular file named "org" so os.Stat("org/adapter") returns ENOTDIR on Unix.
+	if err := os.WriteFile(filepath.Join(dir, "org"), []byte("file"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	origDir, err := os.Getwd()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chdir(dir); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chdir(origDir) })
+
+	if err := validateLoraForEngine(EngineSplash, "org/adapter"); err != nil {
+		t.Fatalf("expected splash HF ref to succeed, got %v", err)
+	}
+	if err := validateLoraForEngine(EngineSplash, "org/adapter:sub/dir"); err != nil {
+		t.Fatalf("expected splash HF ref with subpath to succeed, got %v", err)
+	}
+	err = validateLoraForEngine(EngineLlamaCPP, "org/adapter")
+	if err == nil || !strings.Contains(err.Error(), "Hugging Face") {
+		t.Fatalf("expected llama.cpp HF error, got %v", err)
+	}
+}

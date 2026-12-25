@@ -99,6 +99,19 @@ impl Editor {
                 .with_context(|| format!("cannot replace {}", path.display()))
         })();
         if result.is_err() {
+            if let Ok(meta) = fs::metadata(&temporary) {
+                let mut perms = meta.permissions();
+                if perms.readonly() {
+                    #[cfg(unix)]
+                    {
+                        use std::os::unix::fs::PermissionsExt;
+                        perms.set_mode(perms.mode() | 0o200);
+                    }
+                    #[cfg(not(unix))]
+                    perms.set_readonly(false);
+                    let _ = fs::set_permissions(&temporary, perms);
+                }
+            }
             let _ = fs::remove_file(&temporary);
         }
         result
@@ -995,6 +1008,25 @@ mod tests {
         assert!(result.is_err());
         assert!(target.is_dir());
         assert_eq!(fs::read_dir(&temp.0).unwrap().count(), 1);
+
+        // Read-only target permissions copied onto the staging file must be cleared before cleanup.
+        let readonly_file = temp.0.join("readonly_dir");
+        fs::create_dir(&readonly_file).unwrap();
+        let mut perms = fs::metadata(&readonly_file).unwrap().permissions();
+        perms.set_readonly(true);
+        fs::set_permissions(&readonly_file, perms).unwrap();
+        let ro_res = editor.write_replacement(&readonly_file, "new text");
+        let mut restore = fs::metadata(&readonly_file).unwrap().permissions();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            restore.set_mode(restore.mode() | 0o200);
+        }
+        #[cfg(not(unix))]
+        restore.set_readonly(false);
+        fs::set_permissions(&readonly_file, restore).unwrap();
+        assert!(ro_res.is_err());
+        assert_eq!(fs::read_dir(&temp.0).unwrap().count(), 2);
     }
 
     #[tokio::test]

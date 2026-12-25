@@ -1011,7 +1011,8 @@ fn default_sessions_dir_with(var: impl Fn(&str) -> Option<OsString>) -> Option<P
 
 pub fn validate_session_name(raw: &str) -> Result<String> {
     let trimmed = raw.trim();
-    let name = if trimmed.len() >= 6 && trimmed[trimmed.len() - 6..].eq_ignore_ascii_case(".jsonl")
+    let name = if trimmed.len() >= 6
+        && trimmed.as_bytes()[trimmed.len() - 6..].eq_ignore_ascii_case(b".jsonl")
     {
         &trimmed[..trimmed.len() - 6]
     } else {
@@ -1668,6 +1669,10 @@ mod tests {
             "-leading-dash",
             ".hidden",
             "bad@name",
+            "aé12345",
+            "日本語a",
+            "café.jsonl",
+            "aé.jsonl",
         ] {
             assert!(validate_session_name(bad).is_err(), "should reject {bad:?}");
         }

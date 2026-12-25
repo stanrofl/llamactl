@@ -1,10 +1,8 @@
 package instance
 
 import (
-	"errors"
 	"fmt"
 	"net"
-	"syscall"
 	"time"
 )
 
@@ -29,7 +27,7 @@ func CheckPortAvailable(port int) error {
 	// Any dial failure means nothing accepted the connection, so check by binding
 	listener, err := net.Listen("tcp4", fmt.Sprintf("0.0.0.0:%d", port))
 	if err != nil {
-		if errors.Is(err, syscall.EADDRINUSE) {
+		if isAddrInUse(err) {
 			return fmt.Errorf("port %d is already in use: %w", port, err)
 		}
 		return fmt.Errorf("could not check port %d: %w", port, err)

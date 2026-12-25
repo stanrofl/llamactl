@@ -61,7 +61,7 @@ func stopGracePeriodForEngine(e string) time.Duration {
 }
 
 func clientURL(port int) string {
-	return fmt.Sprintf("http://localhost:%d", port)
+	return fmt.Sprintf("http://127.0.0.1:%d", port)
 }
 
 // LookupModelName queries the server's /v1/models endpoint and returns the first model ID.
@@ -165,6 +165,10 @@ func waitUntilInstanceReady(ctx context.Context, port int, expectedToken string,
 	if pollInterval <= 0 {
 		pollInterval = readyPollInterval
 	}
+	var hasInitial bool
+	var initialPID int
+	var initialToken string
+	var initialIdentity processIdentity
 	inspectWaitingInstance := func() (instanceState, error) {
 		var state instanceState
 		err := withStateLock(func(dir string) error {
@@ -178,11 +182,22 @@ func waitUntilInstanceReady(ctx context.Context, port int, expectedToken string,
 			if existing.state.Status == "stopping" {
 				return fmt.Errorf("instance on port %d is stopping", port)
 			}
-			if _, err := matchingProcess(existing.state); err != nil {
+			matchedIdentity, err := matchingProcess(existing.state)
+			if err != nil {
 				if errors.Is(err, errProcessNotFound) {
 					return fmt.Errorf("%s on port %d exited before becoming ready", serverLabel(existing.state.Engine), port)
 				}
 				return fmt.Errorf("inspect instance on port %d: %w", port, err)
+			}
+			if hasInitial {
+				if existing.state.PID != initialPID || existing.state.Token != initialToken || !sameProcessIdentity(initialIdentity, matchedIdentity) {
+					return fmt.Errorf("instance on port %d was stopped or replaced while waiting for readiness", port)
+				}
+			} else {
+				hasInitial = true
+				initialPID = existing.state.PID
+				initialToken = existing.state.Token
+				initialIdentity = matchedIdentity
 			}
 			state = existing.state
 			return nil
@@ -306,6 +321,7 @@ func isHealthyAt(client *http.Client, baseURL, healthPath string) bool {
 		return false
 	}
 	defer resp.Body.Close()
+	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 1<<16))
 	return resp.StatusCode == http.StatusOK
 }
 
@@ -319,11 +335,32 @@ func LaunchForegroundForEngine(selectedEngine, binary string, args []string) err
 	cmd.Stdout = os.Stdout
 	cmd.Stderr = os.Stderr
 
-	sigCh := make(chan os.Signal, 1)
-	signal.Notify(sigCh, os.Interrupt)
-	defer signal.Stop(sigCh)
+	if err := cmd.Start(); err != nil {
+		return fmt.Errorf("failed to start %s: %w", label, err)
+	}
 
-	if err := cmd.Run(); err != nil {
+	sigCh := make(chan os.Signal, 1)
+	signal.Notify(sigCh, foregroundSignals()...)
+	done := make(chan struct{})
+	forwardDone := make(chan struct{})
+	go func() {
+		defer close(forwardDone)
+		for {
+			select {
+			case sig := <-sigCh:
+				forwardForegroundSignal(cmd.Process, sig)
+			case <-done:
+				return
+			}
+		}
+	}()
+
+	err := cmd.Wait()
+	signal.Stop(sigCh)
+	close(done)
+	<-forwardDone
+
+	if err != nil {
 		exitErr, ok := err.(*exec.ExitError)
 		if !ok {
 			return fmt.Errorf("failed to start %s: %w", label, err)

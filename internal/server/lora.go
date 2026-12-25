@@ -43,7 +43,7 @@ func validateLoraForEngine(selectedEngine, lora string) error {
 			}
 			return nil
 		}
-		if !errors.Is(err, os.ErrNotExist) {
+		if !isNonExistingOrInvalidHFStat(lora, err) {
 			return fmt.Errorf("inspect --lora %q: %w", lora, err)
 		}
 		if looksLikeHuggingFaceRef(lora) {
@@ -68,7 +68,7 @@ func validateLoraForEngine(selectedEngine, lora string) error {
 			}
 			return fmt.Errorf("--lora %q is a file, not a PEFT adapter directory; pass the directory containing adapter_config.json for splash", lora)
 		}
-		if !errors.Is(err, os.ErrNotExist) {
+		if !isNonExistingOrInvalidHFStat(lora, err) {
 			return fmt.Errorf("inspect --lora %q: %w", lora, err)
 		}
 		if looksLikeHuggingFaceRef(lora) {
@@ -79,6 +79,16 @@ func validateLoraForEngine(selectedEngine, lora string) error {
 	default:
 		return fmt.Errorf("unsupported engine: %s", selectedEngine)
 	}
+}
+
+func isNonExistingOrInvalidHFStat(lora string, err error) bool {
+	if errors.Is(err, os.ErrNotExist) {
+		return true
+	}
+	if errors.Is(err, os.ErrPermission) {
+		return false
+	}
+	return looksLikeHuggingFaceRef(lora)
 }
 
 func looksLikeHuggingFaceRef(value string) bool {

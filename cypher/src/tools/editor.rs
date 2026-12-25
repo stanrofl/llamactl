@@ -99,6 +99,19 @@ impl Editor {
                 .with_context(|| format!("cannot replace {}", path.display()))
         })();
         if result.is_err() {
+            if let Ok(meta) = fs::metadata(&temporary) {
+                let mut perms = meta.permissions();
+                if perms.readonly() {
+                    #[cfg(unix)]
+                    {
+                        use std::os::unix::fs::PermissionsExt;
+                        perms.set_mode(perms.mode() | 0o200);
+                    }
+                    #[cfg(not(unix))]
+                    perms.set_readonly(false);
+                    let _ = fs::set_permissions(&temporary, perms);
+                }
+            }
             let _ = fs::remove_file(&temporary);
         }
         result
@@ -277,7 +290,11 @@ impl Editor {
         let (prefix, suffix) = content.split_at(offset);
         let ending = line_ending(&content);
         let mut inserted = normalize_newlines(text, &content);
-        if !prefix.is_empty() && !prefix.ends_with('\n') && !inserted.starts_with('\n') {
+        if !prefix.is_empty()
+            && !prefix.ends_with('\n')
+            && !inserted.starts_with('\n')
+            && !inserted.starts_with("\r\n")
+        {
             inserted.insert_str(0, ending);
         }
         if !suffix.is_empty() && !inserted.ends_with('\n') {
@@ -665,7 +682,7 @@ fn raw_outside_target(workspace: &Workspace, path: &Path) -> PathBuf {
 }
 
 fn is_inside_git_dir(workspace: &Workspace, resolved: &Path) -> bool {
-    if let Ok(rel) = resolved.strip_prefix(workspace.root()) {
+    if let Some(rel) = crate::workspace::relative_to_root(workspace.root(), resolved) {
         if rel.components().any(|component| {
             matches!(
                 component,
@@ -677,7 +694,7 @@ fn is_inside_git_dir(workspace: &Workspace, resolved: &Path) -> bool {
         }
     }
     worktree_gitdir_within_workspace(workspace.root())
-        .is_some_and(|gitdir| resolved.starts_with(&gitdir))
+        .is_some_and(|gitdir| crate::workspace::path_within_root(&gitdir, resolved))
 }
 
 fn worktree_gitdir_within_workspace(workspace: &Path) -> Option<PathBuf> {
@@ -699,8 +716,8 @@ fn worktree_gitdir_within_workspace(workspace: &Path) -> Option<PathBuf> {
     } else {
         workspace.join(target)
     };
-    let canonical = candidate.canonicalize().ok()?;
-    canonical.starts_with(workspace).then_some(canonical)
+    let canonical = crate::workspace::canonical_simplified(&candidate).ok()?;
+    crate::workspace::path_within_root(workspace, &canonical).then_some(canonical)
 }
 
 fn is_outside_workspace_error(error: &anyhow::Error) -> bool {
@@ -991,6 +1008,25 @@ mod tests {
         assert!(result.is_err());
         assert!(target.is_dir());
         assert_eq!(fs::read_dir(&temp.0).unwrap().count(), 1);
+
+        // Read-only target permissions copied onto the staging file must be cleared before cleanup.
+        let readonly_file = temp.0.join("readonly_dir");
+        fs::create_dir(&readonly_file).unwrap();
+        let mut perms = fs::metadata(&readonly_file).unwrap().permissions();
+        perms.set_readonly(true);
+        fs::set_permissions(&readonly_file, perms).unwrap();
+        let ro_res = editor.write_replacement(&readonly_file, "new text");
+        let mut restore = fs::metadata(&readonly_file).unwrap().permissions();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            restore.set_mode(restore.mode() | 0o200);
+        }
+        #[cfg(not(unix))]
+        restore.set_readonly(false);
+        fs::set_permissions(&readonly_file, restore).unwrap();
+        assert!(ro_res.is_err());
+        assert_eq!(fs::read_dir(&temp.0).unwrap().count(), 2);
     }
 
     #[tokio::test]
@@ -1550,5 +1586,28 @@ mod tests {
         let mode = fs::metadata(&secret).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode, 0o600);
         assert_eq!(fs::read_to_string(&secret).unwrap(), "KEY=new\n");
+    }
+
+    #[tokio::test]
+    async fn insert_newline_prefixed_text_into_crlf_without_trailing_newline_does_not_duplicate() {
+        let temp = TempWorkspace::new();
+        let file = temp.0.join("crlf.txt");
+        fs::write(&file, "a\r\nb").unwrap();
+
+        let editor = Editor::new(Workspace::new(&temp.0).unwrap(), 1024);
+        editor
+            .execute(
+                json!({
+                    "command": "insert",
+                    "path": "crlf.txt",
+                    "insert_line": 2,
+                    "new_str": "\nc",
+                    "expected_before": "b"
+                }),
+                context(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(fs::read_to_string(&file).unwrap(), "a\r\nb\r\nc");
     }
 }

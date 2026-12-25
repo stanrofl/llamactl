@@ -1,6 +1,7 @@
 package server
 
 import (
+	"errors"
 	"io"
 	"os"
 	"path/filepath"
@@ -124,7 +125,7 @@ func TestBuildArgsUsesConfiguredLoadMode(t *testing.T) {
 	for modelType, want := range map[string]string{
 		"voice":    "mlock",
 		"agentic":  "mlock",
-		"thinking": "mlock",
+		"thinking": "mmap",
 		"writing":  "mlock",
 	} {
 		args := buildArgsForConfig(modelConfigs[modelType], 4096, 0.7, 9000, "", "", false, false, "")
@@ -138,7 +139,7 @@ func TestBuildArgsUsesConfiguredLazyMode(t *testing.T) {
 	for modelType, want := range map[string]string{
 		"voice":    "off",
 		"agentic":  "off",
-		"thinking": "off",
+		"thinking": "on",
 		"writing":  "off",
 	} {
 		args := buildArgsForConfig(modelConfigs[modelType], 4096, 0.7, 9000, "", "", false, false, "")
@@ -301,23 +302,22 @@ func TestBuildArgsSupportsLlamaCPPKVCacheOverrides(t *testing.T) {
 }
 
 func TestBuildArgsScopesSpeculativeDecodingToProfiles(t *testing.T) {
-	mtpArgs := buildArgsForConfig(modelConfigs["voice"], 4096, 0.7, 9000, "", "", false, false, "")
-	if !hasArgPair(mtpArgs, "--spec-type", "draft-mtp") || !hasArgPair(mtpArgs, "--spec-draft-n-max", "2") {
-		t.Fatalf("expected MTP flags for voice profile: %v", mtpArgs)
+	for _, profile := range []string{"thinking", "voice"} {
+		mtpArgs := buildArgsForConfig(modelConfigs[profile], 4096, 0.7, 9000, "", "", false, false, "")
+		if !hasArgPair(mtpArgs, "--spec-type", "draft-mtp") || !hasArgPair(mtpArgs, "--spec-draft-n-max", "2") {
+			t.Fatalf("expected MTP flags for %s profile: %v", profile, mtpArgs)
+		}
+		if hasArg(mtpArgs, "--spec-draft-hf") {
+			t.Fatalf("did not expect --spec-draft-hf for %s profile: %v", profile, mtpArgs)
+		}
 	}
 
-	for _, profile := range []string{"agentic", "thinking"} {
-		dflash2Args := buildArgsForConfig(modelConfigs[profile], 4096, 1.0, 9000, "", "", false, false, "")
-		if !hasArgPair(dflash2Args, "--spec-type", "draft-dflash2") || !hasArgPair(dflash2Args, "--spec-draft-n-max", "15") {
-			t.Fatalf("expected DFlash2 flags for %s profile: %v", profile, dflash2Args)
-		}
-		if profile == "thinking" {
-			if !hasArgPair(dflash2Args, "--spec-draft-hf", modelConfigs["thinking"].SDModel) {
-				t.Fatalf("expected configured DFlash2 draft model for thinking profile: %v", dflash2Args)
-			}
-		} else if hasArg(dflash2Args, "--spec-draft-hf") {
-			t.Fatalf("did not expect --spec-draft-hf for %s profile: %v", profile, dflash2Args)
-		}
+	agenticArgs := buildArgsForConfig(modelConfigs["agentic"], 4096, 1.0, 9000, "", "", false, false, "")
+	if !hasArgPair(agenticArgs, "--spec-type", "draft-dflash2") || !hasArgPair(agenticArgs, "--spec-draft-n-max", "15") {
+		t.Fatalf("expected DFlash2 flags for agentic profile: %v", agenticArgs)
+	}
+	if hasArg(agenticArgs, "--spec-draft-hf") {
+		t.Fatalf("did not expect --spec-draft-hf for agentic profile: %v", agenticArgs)
 	}
 
 	writingArgs := buildArgsForConfig(modelConfigs["writing"], 4096, 1.0, 9000, "", "", false, false, "")
@@ -438,18 +438,7 @@ func TestResolveEngineFallbacksAndOverrides(t *testing.T) {
 }
 
 func TestBuildSplashArgsForConfig(t *testing.T) {
-	config := ModelConfig{
-		Model: "org/splash-model",
-		TopK:  intPtr(20),
-		TopP:  floatPtr(0.95),
-		MinP:  floatPtr(0.0),
-		Splash: &SplashConfig{
-			KVFormat:     "bf16",
-			CachedStates: "exact",
-			Activations:  "bf16",
-			DisableANE:   true,
-		},
-	}
+	config := modelConfigs["thinking"]
 	args := buildSplashArgsForConfig(config, 262144, 1.0, 8888, "chat.jinja", "", true, false)
 
 	if len(args) == 0 || args[0] != "serve" {
@@ -511,10 +500,10 @@ func TestBuildSplashArgsForConfig(t *testing.T) {
 		}
 	}
 
-	thinkingArgs := buildSplashArgsForConfig(modelConfigs["thinking"], 262144, 1.0, 8888, "", "", false, false)
+	defaultSplashArgs := buildSplashArgsForConfig(ModelConfig{Model: "org/model", Splash: &SplashConfig{}}, 262144, 1.0, 8888, "", "", false, false)
 	for _, splashFlag := range []string{"--kv-format", "--cached-states", "--activations", "--disable-ane"} {
-		if hasArg(thinkingArgs, splashFlag) {
-			t.Errorf("did not expect %s when Splash overrides are unset: %v", splashFlag, thinkingArgs)
+		if hasArg(defaultSplashArgs, splashFlag) {
+			t.Errorf("did not expect %s when Splash overrides are unset: %v", splashFlag, defaultSplashArgs)
 		}
 	}
 
@@ -754,4 +743,72 @@ func hasArg(args []string, expected string) bool {
 		}
 	}
 	return false
+}
+
+func TestValidateLoraForEngineAllowsHFRefsWhenLocalPathComponentIsFile(t *testing.T) {
+	dir := t.TempDir()
+	// Create a regular file named "org" so os.Stat("org/adapter") returns ENOTDIR on Unix.
+	if err := os.WriteFile(filepath.Join(dir, "org"), []byte("file"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	origDir, err := os.Getwd()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chdir(dir); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chdir(origDir) })
+
+	if err := validateLoraForEngine(EngineSplash, "org/adapter"); err != nil {
+		t.Fatalf("expected splash HF ref to succeed, got %v", err)
+	}
+	if err := validateLoraForEngine(EngineSplash, "org/adapter:sub/dir"); err != nil {
+		t.Fatalf("expected splash HF ref with subpath to succeed, got %v", err)
+	}
+	err = validateLoraForEngine(EngineLlamaCPP, "org/adapter")
+	if err == nil || !strings.Contains(err.Error(), "Hugging Face") {
+		t.Fatalf("expected llama.cpp HF error, got %v", err)
+	}
+}
+
+func TestUpdateEngineAllHandlesSingleAndDualEngineInstalls(t *testing.T) {
+	run := func(llamaInst, splashInst bool, backend string, llamaErr error) (calledLlama, calledSplash bool, err error) {
+		deps := updateDeps{
+			llamaInstalled: func() bool { return llamaInst },
+			updateLlama: func(string, string, *int) error {
+				calledLlama = true
+				return llamaErr
+			},
+			splashInstalled: func() bool { return splashInst },
+			updateSplash: func(string) error {
+				calledSplash = true
+				return nil
+			},
+		}
+		err = updateWithDeps("all", backend, "", nil, deps)
+		return calledLlama, calledSplash, err
+	}
+
+	// Splash-only succeeds and updates only Splash.
+	if cl, cs, err := run(false, true, "", nil); err != nil || cl || !cs {
+		t.Fatalf("splash-only: calledLlama=%t calledSplash=%t err=%v", cl, cs, err)
+	}
+	// llama.cpp-only succeeds and updates only llama.cpp.
+	if cl, cs, err := run(true, false, "", nil); err != nil || !cl || cs {
+		t.Fatalf("llama-only: calledLlama=%t calledSplash=%t err=%v", cl, cs, err)
+	}
+	// Dual install updates both.
+	if cl, cs, err := run(true, true, "", nil); err != nil || !cl || !cs {
+		t.Fatalf("dual: calledLlama=%t calledSplash=%t err=%v", cl, cs, err)
+	}
+	// Splash-only with --backend still invokes updateLlama and returns its error.
+	sentinel := errors.New("not installed")
+	if cl, cs, err := run(false, true, "metal", sentinel); !errors.Is(err, sentinel) || !cl || cs {
+		t.Fatalf("splash-only with backend: calledLlama=%t calledSplash=%t err=%v", cl, cs, err)
+	}
+	// Neither installed invokes updateLlama and returns its error.
+	if cl, cs, err := run(false, false, "", sentinel); !errors.Is(err, sentinel) || !cl || cs {
+		t.Fatalf("neither installed: calledLlama=%t calledSplash=%t err=%v", cl, cs, err)
+	}
 }

@@ -330,7 +330,7 @@ impl Session {
             if let Some(path) = &persistence.path {
                 match append_record(path, &LogRecord::SystemPrompt { content: prompt }) {
                     Ok(()) => {
-                        if !had_system && has_system {
+                        if (!had_system || persistence.disk_message_count == 0) && has_system {
                             persistence.disk_message_count += 1;
                         } else if had_system && !has_system {
                             persistence.disk_message_count =
@@ -731,6 +731,7 @@ impl Session {
             }
         }
 
+        let disk_message_count = history.len();
         if history.is_empty() {
             if let Some(prompt) = fallback_system_prompt.filter(|p| !p.is_empty()) {
                 history.push(Message::System {
@@ -744,7 +745,6 @@ impl Session {
             .map(Path::to_path_buf)
             .unwrap_or_else(|| PathBuf::from("."));
 
-        let disk_message_count = history.len();
         let is_latest = is_latest_session(&id, path);
         Ok(Self {
             history,
@@ -1011,7 +1011,8 @@ fn default_sessions_dir_with(var: impl Fn(&str) -> Option<OsString>) -> Option<P
 
 pub fn validate_session_name(raw: &str) -> Result<String> {
     let trimmed = raw.trim();
-    let name = if trimmed.len() >= 6 && trimmed[trimmed.len() - 6..].eq_ignore_ascii_case(".jsonl")
+    let name = if trimmed.len() >= 6
+        && trimmed.as_bytes()[trimmed.len() - 6..].eq_ignore_ascii_case(b".jsonl")
     {
         &trimmed[..trimmed.len() - 6]
     } else {
@@ -1668,6 +1669,10 @@ mod tests {
             "-leading-dash",
             ".hidden",
             "bad@name",
+            "aé12345",
+            "日本語a",
+            "café.jsonl",
+            "aé.jsonl",
         ] {
             assert!(validate_session_name(bad).is_err(), "should reject {bad:?}");
         }
@@ -2106,5 +2111,45 @@ mod tests {
             .take_persistence_warning()
             .expect("unavailable warning should remain queued");
         assert!(warning.contains("cannot determine sessions directory"));
+    }
+
+    #[test]
+    fn loading_empty_session_with_fallback_prompt_keeps_rewind_disk_count_exact() {
+        let temp = TempWorkspace::new();
+        let path = temp.0.join("empty.jsonl");
+        let meta = serde_json::json!({
+            "type": "meta",
+            "id": "empty",
+            "created_at": 1,
+            "mode": "agent"
+        });
+        fs::write(&path, format!("{meta}\n")).unwrap();
+
+        let mut loaded = Session::load(&path, ToolRegistry::default(), Some("sys")).unwrap();
+        assert_eq!(loaded.persistence.as_ref().unwrap().disk_message_count, 0);
+        loaded.push_message(Message::User("hello".into()));
+        loaded.push_message(Message::Assistant {
+            content: Some("hi".into()),
+            reasoning_content: None,
+            tool_calls: vec![],
+        });
+        assert_eq!(loaded.rewind_last_user_turn().unwrap().content, "hello");
+        let reloaded = Session::load(&path, ToolRegistry::default(), None).unwrap();
+        assert!(reloaded.history.is_empty());
+
+        // Setting a system prompt on an empty-on-disk session with an in-memory fallback increments disk_message_count once.
+        let mut loaded2 = Session::load(&path, ToolRegistry::default(), Some("sys")).unwrap();
+        loaded2.set_system_prompt("custom sys");
+        assert_eq!(loaded2.persistence.as_ref().unwrap().disk_message_count, 1);
+        loaded2.push_message(Message::User("second".into()));
+        loaded2.push_message(Message::Assistant {
+            content: Some("reply".into()),
+            reasoning_content: None,
+            tool_calls: vec![],
+        });
+        assert_eq!(loaded2.rewind_last_user_turn().unwrap().content, "second");
+        let reloaded2 = Session::load(&path, ToolRegistry::default(), None).unwrap();
+        assert_eq!(reloaded2.history.len(), 1);
+        assert_eq!(reloaded2.system_prompt(), Some("custom sys"));
     }
 }

@@ -71,16 +71,33 @@ ldflags="-X main.version=$version"
 printf '%s\n' 'Building llamactl...'
 
 mkdir -p "$resolved_out_dir"
-printf 'Running: go build -o %s -ldflags %s ./cmd/llamactl\n' "$output_path" "$ldflags"
+llamactl_tmp=""
+cypher_tmp=""
+cleanup_staged() {
+    [ -n "$llamactl_tmp" ] && rm -f "$llamactl_tmp"
+    [ -n "$cypher_tmp" ] && rm -f "$cypher_tmp"
+}
+trap cleanup_staged EXIT INT TERM
+
+if [ "$release" -eq 1 ]; then
+    llamactl_build_path="$resolved_out_dir/.llamactl.tmp.$$"
+    llamactl_tmp="$llamactl_build_path"
+else
+    llamactl_build_path="$output_path"
+fi
+
+printf 'Running: go build -o %s -ldflags %s ./cmd/llamactl\n' "$llamactl_build_path" "$ldflags"
 printf 'Version: %s\n' "$version"
-if ! (cd "$project_root" && go build -o "$output_path" -ldflags "$ldflags" ./cmd/llamactl); then
+if ! (cd "$project_root" && go build -o "$llamactl_build_path" -ldflags "$ldflags" ./cmd/llamactl); then
     printf '%s\n' 'llamactl build failed.' >&2
     exit 1
 fi
 
+cypher_target_dir="$project_root/cypher/target"
+cypher_built="$cypher_target_dir/release/cypher"
 printf '\n%s\n' 'Building cypher...'
-printf 'Running: cargo build --release --locked --manifest-path %s\n' "$project_root/cypher/Cargo.toml"
-if ! cargo build --release --locked --manifest-path "$project_root/cypher/Cargo.toml"; then
+printf 'Running: cargo build --release --locked --manifest-path %s --target-dir %s\n' "$project_root/cypher/Cargo.toml" "$cypher_target_dir"
+if ! cargo build --release --locked --manifest-path "$project_root/cypher/Cargo.toml" --target-dir "$cypher_target_dir"; then
     printf '%s\n' 'cypher build failed.' >&2
     exit 1
 fi
@@ -88,11 +105,14 @@ fi
 if [ "$release" -eq 1 ]; then
     cypher_out="$resolved_out_dir/cypher"
     cypher_tmp="$resolved_out_dir/.cypher.tmp.$$"
-    cp "$project_root/cypher/target/release/cypher" "$cypher_tmp"
+    cp "$cypher_built" "$cypher_tmp"
     chmod +x "$cypher_tmp"
+    mv -f "$llamactl_tmp" "$output_path"
+    llamactl_tmp=""
     mv -f "$cypher_tmp" "$cypher_out"
+    cypher_tmp=""
 else
-    cypher_out="$project_root/cypher/target/release/cypher"
+    cypher_out="$cypher_built"
 fi
 
 path_has_dir() {

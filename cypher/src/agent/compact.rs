@@ -97,6 +97,16 @@ pub async fn compact_session(
     }))
 }
 
+fn is_compacted_summary_prefix(slice: &[Message]) -> bool {
+    matches!(
+        slice,
+        [
+            Message::User(prompt),
+            Message::Assistant { tool_calls, .. }
+        ] if prompt.content.starts_with("<compacted_history>\n") && tool_calls.is_empty()
+    )
+}
+
 /// Finds `(system_end, split_idx)` partitioning `history` into `[system]`, `[older]`, and
 /// `[preserved_recent_turns]` without ever splitting tool-call / tool-result pairs.
 pub(crate) fn partition_history(
@@ -109,8 +119,13 @@ pub(crate) fn partition_history(
     }
 
     // Prefer splitting at a User turn boundary so complete turns stay intact.
+    // Skip the boundary immediately after a previously compacted summary pair so an oversized
+    // current turn falls through to assistant step boundaries instead of re-compacting the summary.
     let user_boundaries: Vec<usize> = ((system_end + 1)..history.len())
-        .filter(|&i| matches!(history[i], Message::User(_)))
+        .filter(|&i| {
+            matches!(history[i], Message::User(_))
+                && !is_compacted_summary_prefix(&history[system_end..i])
+        })
         .collect();
 
     if let Some(&split) = user_boundaries
@@ -467,5 +482,130 @@ mod tests {
             reloaded.history.last(),
             Some(Message::Assistant { content: Some(reply), .. }) if reply == "done2"
         ));
+    }
+
+    #[test]
+    fn partition_skips_compacted_summary_boundary_on_oversized_current_turn() {
+        let mut history = vec![
+            Message::System {
+                content: "sys".into(),
+            },
+            Message::User("<compacted_history>\nsummary\n</compacted_history>".into()),
+            Message::Assistant {
+                content: Some("Understood. Continuing from compacted context.".into()),
+                reasoning_content: None,
+                tool_calls: vec![],
+            },
+            Message::User("huge current turn".into()),
+            Message::Assistant {
+                content: None,
+                reasoning_content: None,
+                tool_calls: vec![ToolCall::new("c1".into(), "bash".into(), "{}".into())],
+            },
+            Message::Tool {
+                tool_call_id: "c1".into(),
+                content: "x".repeat(4000),
+            },
+            Message::Assistant {
+                content: None,
+                reasoning_content: None,
+                tool_calls: vec![ToolCall::new("c2".into(), "bash".into(), "{}".into())],
+            },
+            Message::Tool {
+                tool_call_id: "c2".into(),
+                content: "y".repeat(4000),
+            },
+        ];
+
+        assert_eq!(partition_history(&history, 200), Some((1, 6)));
+
+        // After compacting through step c1, only one assistant/tool pair remains so stop.
+        history.splice(
+            1..6,
+            [Message::User(
+                "<compacted_history>\nupdated\n</compacted_history>".into(),
+            )],
+        );
+        assert_eq!(partition_history(&history, 200), None);
+    }
+
+    #[test]
+    fn partition_returns_none_for_compacted_prefix_with_single_user_message() {
+        let history = vec![
+            Message::System {
+                content: "sys".into(),
+            },
+            Message::User("<compacted_history>\nsummary\n</compacted_history>".into()),
+            Message::Assistant {
+                content: Some("Understood. Continuing from compacted context.".into()),
+                reasoning_content: None,
+                tool_calls: vec![],
+            },
+            Message::User("single question".into()),
+        ];
+
+        assert_eq!(partition_history(&history, 200), None);
+    }
+
+    #[tokio::test]
+    async fn compact_session_does_not_loop_on_oversized_compacted_turn() {
+        let mut session = Session::new("sys", ToolRegistry::default());
+        session.history.extend([
+            Message::User("<compacted_history>\nsummary\n</compacted_history>".into()),
+            Message::Assistant {
+                content: Some("Understood. Continuing from compacted context.".into()),
+                reasoning_content: None,
+                tool_calls: vec![],
+            },
+            Message::User("huge current turn".into()),
+            Message::Assistant {
+                content: None,
+                reasoning_content: None,
+                tool_calls: vec![ToolCall::new("c1".into(), "bash".into(), "{}".into())],
+            },
+            Message::Tool {
+                tool_call_id: "c1".into(),
+                content: "x".repeat(4000),
+            },
+            Message::Assistant {
+                content: None,
+                reasoning_content: None,
+                tool_calls: vec![ToolCall::new("c2".into(), "bash".into(), "{}".into())],
+            },
+            Message::Tool {
+                tool_call_id: "c2".into(),
+                content: "y".repeat(4000),
+            },
+        ]);
+
+        // Provide only one summary response so a second call would fail the test.
+        let provider = ScriptedProvider::new(vec![response(vec![
+            CompletionDelta::AssistantText("compact step 1".into()),
+            CompletionDelta::Finished(FinishReason::Stop),
+        ])]);
+
+        let first = compact_session(
+            &provider,
+            "local",
+            &mut session,
+            1000,
+            &CancellationToken::new(),
+        )
+        .await
+        .unwrap()
+        .expect("first compaction should fold earlier step of oversized turn");
+        assert!(first.after_tokens < first.before_tokens);
+        assert_eq!(first.compacted_messages, 5);
+
+        let second = compact_session(
+            &provider,
+            "local",
+            &mut session,
+            1000,
+            &CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+        assert!(second.is_none());
     }
 }

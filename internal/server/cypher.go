@@ -189,7 +189,7 @@ func resolvedServerContextSize(server CLIParams) int {
 }
 
 func buildCypherArgs(params CypherParams, probedModel, fallbackModel string, reused bool, reusedContextSize int) []string {
-	baseURL := fmt.Sprintf("http://localhost:%d/v1", params.Server.Port)
+	baseURL := fmt.Sprintf("http://127.0.0.1:%d/v1", params.Server.Port)
 	args := []string{"--base-url", baseURL}
 
 	model := strings.TrimSpace(probedModel)
@@ -222,13 +222,31 @@ func buildCypherArgs(params CypherParams, probedModel, fallbackModel string, reu
 	return append(args, params.Args...)
 }
 
+func cypherFlagTakesValue(flag string) bool {
+	switch flag {
+	case "--config", "--base-url", "--model", "--context-window", "--mode", "--preset",
+		"--root", "--system-prompt", "--max-iterations", "--command-timeout", "--sandbox", "--theme":
+		return true
+	default:
+		return false
+	}
+}
+
 func isCypherMetaCommand(args []string) bool {
-	for _, arg := range args {
+	for i := 0; i < len(args); i++ {
+		arg := args[i]
 		if arg == "--" {
 			break
 		}
 		if arg == "--help" || arg == "-h" || arg == "--list-sessions" {
 			return true
+		}
+		if cypherFlagTakesValue(arg) {
+			i++
+			continue
+		}
+		if arg == "--resume" && i+1 < len(args) && !strings.HasPrefix(args[i+1], "-") {
+			i++
 		}
 	}
 	return false
@@ -244,12 +262,20 @@ func defaultChatModeProfile(server CLIParams) bool {
 
 func hasCypherFlag(args []string, flag string) bool {
 	prefix := flag + "="
-	for _, arg := range args {
+	for i := 0; i < len(args); i++ {
+		arg := args[i]
 		if arg == "--" {
 			break
 		}
 		if arg == flag || strings.HasPrefix(arg, prefix) {
 			return true
+		}
+		if cypherFlagTakesValue(arg) {
+			i++
+			continue
+		}
+		if arg == "--resume" && i+1 < len(args) && !strings.HasPrefix(args[i+1], "-") {
+			i++
 		}
 	}
 	return false

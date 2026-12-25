@@ -744,6 +744,9 @@ impl App {
             };
         }
         if self.approval.is_some() {
+            let plain = !key
+                .modifiers
+                .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT);
             match key.code {
                 KeyCode::Up => self.scroll_up(1),
                 KeyCode::Down => self.scroll_down(1),
@@ -751,11 +754,14 @@ impl App {
                 KeyCode::PageDown => self.scroll_down(self.approval_view.page),
                 KeyCode::Home => self.approval_view.offset = 0,
                 KeyCode::End => self.approval_view.offset = self.approval_view.max_offset(),
-                KeyCode::Char('y' | 'Y') => return self.answer(ApprovalDecision::AllowOnce),
-                KeyCode::Char('a' | 'A') => return self.answer(ApprovalDecision::AllowForSession),
-                KeyCode::Char('n' | 'N') | KeyCode::Esc => {
-                    return self.answer(ApprovalDecision::Deny)
+                KeyCode::Char('y' | 'Y') if plain => {
+                    return self.answer(ApprovalDecision::AllowOnce)
                 }
+                KeyCode::Char('a' | 'A') if plain => {
+                    return self.answer(ApprovalDecision::AllowForSession)
+                }
+                KeyCode::Char('n' | 'N') if plain => return self.answer(ApprovalDecision::Deny),
+                KeyCode::Esc => return self.answer(ApprovalDecision::Deny),
                 _ => {}
             }
             return Action::None;
@@ -1060,6 +1066,7 @@ impl App {
         self.history_cursor = Some(next_idx);
         let value = self.input_history[next_idx].clone();
         self.set_input_text(&value);
+        self.completions_dismissed = true;
     }
 
     fn history_next(&mut self) {
@@ -1070,11 +1077,13 @@ impl App {
             self.history_cursor = None;
             let draft = std::mem::take(&mut self.history_draft);
             self.set_input_text(&draft);
+            self.completions_dismissed = true;
         } else {
             let next_idx = idx + 1;
             self.history_cursor = Some(next_idx);
             let value = self.input_history[next_idx].clone();
             self.set_input_text(&value);
+            self.completions_dismissed = true;
         }
     }
 
@@ -1100,6 +1109,7 @@ impl App {
     }
 
     pub fn paste(&mut self, text: &str) {
+        self.selection.cancel();
         if self.approval.is_some() || self.focused_tool.is_some() || self.theme_picker.is_some() {
             return;
         }
@@ -1826,6 +1836,16 @@ mod tests {
         app.begin_turn("run".into());
         assert_eq!(app.key(key(KeyCode::Char('y'))), Action::None);
         app.request_approval(approval_prompt());
+        for modifier in [KeyModifiers::CONTROL, KeyModifiers::ALT] {
+            for ch in ['y', 'Y', 'a', 'A', 'n', 'N'] {
+                assert_eq!(
+                    app.key(KeyEvent::new(KeyCode::Char(ch), modifier)),
+                    Action::None,
+                    "expected {modifier:?}+{ch} to be ignored in approval modal"
+                );
+                assert!(app.approval.is_some());
+            }
+        }
         assert_eq!(app.key(key(KeyCode::Char('x'))), Action::None);
         assert_eq!(
             app.key(key(KeyCode::Char('y'))),
@@ -1834,10 +1854,30 @@ mod tests {
         assert!(app.approval.is_none());
         app.request_approval(approval_prompt());
         assert_eq!(
+            app.key(key(KeyCode::Char('Y'))),
+            Action::Answer(ApprovalDecision::AllowOnce)
+        );
+        app.request_approval(approval_prompt());
+        assert_eq!(
             app.key(key(KeyCode::Char('a'))),
             Action::Answer(ApprovalDecision::AllowForSession)
         );
         assert!(app.approval.is_none());
+        app.request_approval(approval_prompt());
+        assert_eq!(
+            app.key(key(KeyCode::Char('A'))),
+            Action::Answer(ApprovalDecision::AllowForSession)
+        );
+        app.request_approval(approval_prompt());
+        assert_eq!(
+            app.key(key(KeyCode::Char('n'))),
+            Action::Answer(ApprovalDecision::Deny)
+        );
+        app.request_approval(approval_prompt());
+        assert_eq!(
+            app.key(key(KeyCode::Char('N'))),
+            Action::Answer(ApprovalDecision::Deny)
+        );
         app.request_approval(approval_prompt());
         assert_eq!(
             app.key(key(KeyCode::Esc)),
@@ -2095,5 +2135,92 @@ mod tests {
         assert_eq!(app.effective_theme(), ThemeName::Light);
         assert_eq!(app.key(key(KeyCode::Enter)), Action::Submit);
         assert_eq!(app.input_text(), "/theme light");
+    }
+
+    #[test]
+    fn input_history_traverses_slash_commands_and_file_mentions_without_getting_trapped() {
+        let mut app = App::new("local".into(), "bash".into());
+        app.workspace_files = vec!["Cargo.toml".into()];
+        for entry in ["first", "/help", "check @Cargo.toml"] {
+            app.set_input_text(entry);
+            app.take_input();
+        }
+
+        app.key(key(KeyCode::Up));
+        assert_eq!(app.input_text(), "check @Cargo.toml");
+        assert!(app.completions().is_empty());
+
+        app.key(key(KeyCode::Up));
+        assert_eq!(app.input_text(), "/help");
+        assert!(app.completions().is_empty());
+
+        app.key(key(KeyCode::Up));
+        assert_eq!(app.input_text(), "first");
+
+        app.key(key(KeyCode::Down));
+        assert_eq!(app.input_text(), "/help");
+        assert!(app.completions().is_empty());
+
+        app.key(key(KeyCode::Down));
+        assert_eq!(app.input_text(), "check @Cargo.toml");
+
+        app.key(key(KeyCode::Down));
+        assert_eq!(app.input_text(), "");
+
+        // Tab re-opens completions on a recalled slash command.
+        app.key(key(KeyCode::Up));
+        app.key(key(KeyCode::Up));
+        assert_eq!(app.input_text(), "/help");
+        assert!(app.completions().is_empty());
+        app.key(key(KeyCode::Tab));
+        assert!(!app.completions().is_empty());
+    }
+
+    #[test]
+    fn paste_cancels_active_transcript_mouse_drag() {
+        use crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
+        use ratatui::backend::TestBackend;
+        use ratatui::layout::Rect;
+        use ratatui::Terminal;
+
+        let mut app = App::new("local".into(), "bash".into());
+        let area = Rect::new(0, 0, 20, 4);
+        let mut terminal = Terminal::new(TestBackend::new(20, 4)).unwrap();
+        terminal
+            .draw(|frame| {
+                app.selection.render(
+                    frame,
+                    area,
+                    vec![ratatui::text::Line::raw("first")],
+                    0,
+                    vec![],
+                    vec![crate::tui::selection::CopyRow::Plain],
+                );
+            })
+            .unwrap();
+        app.selection.mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: 0,
+            row: 0,
+            modifiers: KeyModifiers::NONE,
+        });
+        app.paste("/h");
+        // If drag had remained active, Selection::render would keep the frozen "first" frame.
+        terminal
+            .draw(|frame| {
+                app.selection.render(
+                    frame,
+                    area,
+                    vec![ratatui::text::Line::raw("updated")],
+                    0,
+                    vec![],
+                    vec![crate::tui::selection::CopyRow::Plain],
+                );
+            })
+            .unwrap();
+        let row: String = (0..7)
+            .map(|x| terminal.backend().buffer()[(x, 0)].symbol())
+            .collect();
+        assert_eq!(row, "updated");
     }
 }

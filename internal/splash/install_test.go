@@ -378,6 +378,45 @@ func TestUpdateSplashUpgradesHomebrewInstallation(t *testing.T) {
 	}
 }
 
+func TestUpdateSplashErrorsWhenSourceShadowsHomebrewWithoutTooling(t *testing.T) {
+	paths := splashPathsForHome(t.TempDir())
+	if err := os.MkdirAll(filepath.Join(paths.repoDir, ".git"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	for _, artifact := range []string{paths.pythonBinary, paths.launcherScript, paths.engineBinary, paths.metallibFile} {
+		if err := os.MkdirAll(filepath.Dir(artifact), 0755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(artifact, []byte("mock"), 0755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	brewPrefix := t.TempDir()
+	createMockHomebrewArtifacts(t, brewPrefix)
+
+	var commands int
+	runner := func(string, ...string) error {
+		commands++
+		return nil
+	}
+	lookPath := func(file string) (string, error) { return "/opt/homebrew/bin/" + file, nil }
+	outputRunner := func(name string, args ...string) (string, error) {
+		if name == "brew" && reflect.DeepEqual(args, []string{"--prefix"}) {
+			return brewPrefix, nil
+		}
+		return "", nil
+	}
+	err := updateSplashWithState(paths, "darwin", "arm64", "", runner, outputRunner, lookPath, func(executil.PathLookup, executil.CommandOutputRunner) string {
+		return "missing Xcode tools"
+	})
+	if err == nil || !strings.Contains(err.Error(), paths.repoDir) {
+		t.Fatalf("expected error referencing source checkout %s, got %v", paths.repoDir, err)
+	}
+	if commands != 0 {
+		t.Fatalf("expected no brew upgrade command when source shadows Homebrew, got %d", commands)
+	}
+}
+
 func TestUpdateSplashRequiresInstalledArtifacts(t *testing.T) {
 	paths := splashPathsForHome(t.TempDir())
 	if err := os.MkdirAll(filepath.Join(paths.repoDir, ".git"), 0755); err != nil {
@@ -475,5 +514,32 @@ func TestFindInstalledSplashRejectsArtifactsWithoutGitCheckout(t *testing.T) {
 	}
 	if inst.pythonBinary != "" {
 		t.Fatalf("expected empty installation on error, got %+v", inst)
+	}
+}
+
+func TestSplashVersionArgsUsesDashBForHomebrew(t *testing.T) {
+	brewWithPrefix := splashInstallation{
+		kind:           installKindHomebrew,
+		launcherScript: "/opt/homebrew/opt/splash/launcher.py",
+		prefixArgs:     []string{"-B", "-u", "/opt/homebrew/opt/splash/launcher.py"},
+	}
+	if got, want := splashVersionArgs(brewWithPrefix), []string{"-B", "-u", "/opt/homebrew/opt/splash/launcher.py", "--version"}; !reflect.DeepEqual(got, want) {
+		t.Fatalf("splashVersionArgs(brewWithPrefix) = %v, want %v", got, want)
+	}
+
+	brewNoPrefix := splashInstallation{
+		kind:           installKindHomebrew,
+		launcherScript: "/opt/homebrew/opt/splash/launcher.py",
+	}
+	if got, want := splashVersionArgs(brewNoPrefix), []string{"-B", "/opt/homebrew/opt/splash/launcher.py", "--version"}; !reflect.DeepEqual(got, want) {
+		t.Fatalf("splashVersionArgs(brewNoPrefix) = %v, want %v", got, want)
+	}
+
+	source := splashInstallation{
+		kind:           installKindSource,
+		launcherScript: "/tmp/splash/launcher.py",
+	}
+	if got, want := splashVersionArgs(source), []string{"/tmp/splash/launcher.py", "--version"}; !reflect.DeepEqual(got, want) {
+		t.Fatalf("splashVersionArgs(source) = %v, want %v", got, want)
 	}
 }

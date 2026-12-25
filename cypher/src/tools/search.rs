@@ -643,14 +643,26 @@ pub(crate) fn glob_matches(pattern: &str, path: &str) -> bool {
 }
 
 fn match_segments(pat: &[&str], path: &[&str]) -> bool {
-    match (pat.first(), path.first()) {
-        (None, None) => true,
-        (Some(&"**"), _) => {
-            match_segments(&pat[1..], path) || (!path.is_empty() && match_segments(pat, &path[1..]))
+    let mut dp = vec![false; path.len() + 1];
+    dp[0] = true;
+    for &p in pat {
+        let mut next = vec![false; path.len() + 1];
+        if p == "**" {
+            let mut seen = false;
+            for j in 0..=path.len() {
+                seen |= dp[j];
+                next[j] = seen;
+            }
+        } else {
+            for j in 0..path.len() {
+                if dp[j] && wildcard_match(p, path[j]) {
+                    next[j + 1] = true;
+                }
+            }
         }
-        (Some(p), Some(s)) => wildcard_match(p, s) && match_segments(&pat[1..], &path[1..]),
-        _ => false,
+        dp = next;
     }
+    dp[path.len()]
 }
 
 fn wildcard_match(pattern: &str, text: &str) -> bool {
@@ -940,5 +952,18 @@ mod tests {
         let ws_files = super::collect_workspace_files(&temp.0, 200);
         assert!(ws_files.contains(&"src/keep.rs".to_owned()));
         assert!(!ws_files.contains(&"dist/bundle.js".to_owned()));
+    }
+
+    #[test]
+    fn glob_matches_handles_repeated_doublestar_without_backtracking() {
+        assert!(super::glob_matches("**/a.rs", "a.rs"));
+        assert!(super::glob_matches("**/a.rs", "x/y/a.rs"));
+        assert!(super::glob_matches("src/**/mod.rs", "src/mod.rs"));
+        assert!(super::glob_matches("src/**/mod.rs", "src/a/b/mod.rs"));
+        assert!(super::glob_matches("a/**", "a/b/c.rs"));
+        assert!(!super::glob_matches(
+            "**/**/**/**/**/**/**/**/**/**/missing.rs",
+            &format!("{}/file.rs", vec!["a"; 30].join("/"))
+        ));
     }
 }

@@ -3,6 +3,8 @@ package instance
 import (
 	"context"
 	"errors"
+	"fmt"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -169,5 +171,66 @@ func TestWaitUntilReadyUnboundedWaitsAndCancels(t *testing.T) {
 	ready, err = waitUntilReadyAt(ctx, alwaysLoading.URL, "/health", "llama-server", make(chan error), 0)
 	if ready || !errors.Is(err, context.Canceled) {
 		t.Fatalf("expected context.Canceled, got ready=%t err=%v", ready, err)
+	}
+}
+
+func TestClientURLUsesIPv4Loopback(t *testing.T) {
+	if got := clientURL(8080); got != "http://127.0.0.1:8080" {
+		t.Fatalf("expected http://127.0.0.1:8080, got %q", got)
+	}
+
+	v4Listener, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen tcp4: %v", err)
+	}
+	defer v4Listener.Close()
+	port := v4Listener.Addr().(*net.TCPAddr).Port
+
+	v4Server := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	})}
+	defer v4Server.Close()
+	go func() { _ = v4Server.Serve(v4Listener) }()
+
+	// If IPv6 loopback is available on the same port, ensure a failing decoy cannot hijack clientURL.
+	v6Listener, err := net.Listen("tcp6", fmt.Sprintf("[::1]:%d", port))
+	if err == nil {
+		defer v6Listener.Close()
+		v6Server := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(http.StatusInternalServerError)
+		})}
+		defer v6Server.Close()
+		go func() { _ = v6Server.Serve(v6Listener) }()
+	}
+
+	client := &http.Client{Timeout: 2 * time.Second}
+	if !isHealthyAt(client, clientURL(port), "/health") {
+		t.Fatalf("expected clientURL(%d) to probe IPv4 loopback server", port)
+	}
+}
+
+func TestIsHealthyAtReusesKeepAliveConnection(t *testing.T) {
+	var newConns atomic.Int32
+	server := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusServiceUnavailable)
+		_, _ = w.Write([]byte(`{"error":{"message":"loading model"}}`))
+	}))
+	server.Config.ConnState = func(_ net.Conn, state http.ConnState) {
+		if state == http.StateNew {
+			newConns.Add(1)
+		}
+	}
+	server.Start()
+	defer server.Close()
+
+	client := &http.Client{Timeout: 2 * time.Second}
+	for i := 0; i < 3; i++ {
+		if isHealthyAt(client, server.URL, "/health") {
+			t.Fatal("expected 503 response to report unhealthy")
+		}
+	}
+	if got := newConns.Load(); got != 1 {
+		t.Fatalf("expected 1 reused TCP connection across 3 health probes, got %d", got)
 	}
 }

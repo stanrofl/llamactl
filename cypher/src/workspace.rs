@@ -109,13 +109,30 @@ impl Workspace {
 }
 
 #[cfg(windows)]
-fn path_within_root(root: &Path, candidate: &Path) -> bool {
+pub(crate) fn path_within_root(root: &Path, candidate: &Path) -> bool {
     strip_verbatim_disk(candidate).starts_with(strip_verbatim_disk(root))
 }
 
 #[cfg(not(windows))]
-fn path_within_root(root: &Path, candidate: &Path) -> bool {
+pub(crate) fn path_within_root(root: &Path, candidate: &Path) -> bool {
     candidate.starts_with(root)
+}
+
+#[cfg(windows)]
+pub(crate) fn relative_to_root(root: &Path, candidate: &Path) -> Option<PathBuf> {
+    strip_verbatim_disk(candidate)
+        .strip_prefix(strip_verbatim_disk(root))
+        .ok()
+        .map(Path::to_path_buf)
+}
+
+#[cfg(not(windows))]
+pub(crate) fn relative_to_root(root: &Path, candidate: &Path) -> Option<PathBuf> {
+    candidate.strip_prefix(root).ok().map(Path::to_path_buf)
+}
+
+pub(crate) fn canonical_simplified(path: &Path) -> std::io::Result<PathBuf> {
+    canonical(path)
 }
 
 #[cfg(windows)]
@@ -351,5 +368,18 @@ mod tests {
         let outside = TempWorkspace::new();
         let outside_deep = outside.0.join("x".repeat(250));
         assert!(workspace.resolve_existing(&outside_deep).is_err());
+    }
+
+    #[test]
+    fn relative_to_root_returns_relative_subpath() {
+        let temp = TempWorkspace::new();
+        let workspace = Workspace::new(&temp.0).unwrap();
+        let nested = workspace.root().join(".git").join("config");
+        assert_eq!(
+            relative_to_root(workspace.root(), &nested),
+            Some(PathBuf::from(".git").join("config"))
+        );
+        let outside = TempWorkspace::new();
+        assert_eq!(relative_to_root(workspace.root(), &outside.0), None);
     }
 }

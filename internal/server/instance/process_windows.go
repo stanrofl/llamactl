@@ -30,3 +30,11 @@ func killLaunchedProcess(cmd *exec.Cmd) error {
 	}
 	return err
 }
+
+func foregroundSignals() []os.Signal {
+	return []os.Signal{os.Interrupt}
+}
+
+func forwardForegroundSignal(proc *os.Process, sig os.Signal) {
+	// Windows delivers console Ctrl+C to the process group and os.Process.Signal does not support os.Interrupt.
+}

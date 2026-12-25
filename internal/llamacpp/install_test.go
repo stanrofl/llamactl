@@ -169,6 +169,8 @@ func TestReadCachedBackend(t *testing.T) {
 		want    string
 	}{
 		{name: "missing file", missing: true, want: ""},
+		{name: "empty file", content: "", want: ""},
+		{name: "partial cache without ggml flags", content: "CMAKE_BUILD_TYPE:STRING=Release\n", want: ""},
 		{name: "cuda on", content: "# comment\nGGML_CUDA:BOOL=ON\nGGML_VULKAN:BOOL=OFF\n", want: BackendCUDA},
 		{name: "vulkan on", content: "GGML_CUDA:BOOL=OFF\nGGML_VULKAN:BOOL=ON\n", want: BackendVulkan},
 		{name: "metal on", content: "GGML_METAL:BOOL=TRUE\n", want: BackendMetal},
@@ -223,6 +225,14 @@ func TestVulkanAndCUDACMakeProbes(t *testing.T) {
 	}
 	if !strings.Contains(seenCUDA, "find_package(CUDAToolkit QUIET)") {
 		t.Fatalf("unexpected CUDA probe CMakeLists.txt: %q", seenCUDA)
+	}
+
+	failingRunner := func(name string, args ...string) (string, error) {
+		return "CMake Error: Vulkan glslc shader compiler not found\n", errors.New("exit status 1")
+	}
+	err := checkVulkanSDKWithRunner(failingRunner)
+	if err == nil || !strings.Contains(err.Error(), "Vulkan glslc shader compiler not found") {
+		t.Fatalf("expected CMake diagnostic output in error, got %v", err)
 	}
 }
 

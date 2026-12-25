@@ -6,6 +6,8 @@ import (
 	"os"
 	"strings"
 	"testing"
+
+	"golang.org/x/sys/unix"
 )
 
 func TestNativeParseLinuxProcessStat(t *testing.T) {
@@ -89,5 +91,47 @@ func TestNativeLinuxInspectForMatchSkipsExeOnStartTimeMismatch(t *testing.T) {
 	}
 	if exeCalled {
 		t.Fatal("readExe should not be called when start time does not match")
+	}
+}
+
+func TestNativeLinuxClassifyStatErrorAndLegacyCommFallback(t *testing.T) {
+	cases := []struct {
+		name     string
+		killErr  error
+		procOK   bool
+		wantGone bool
+	}{
+		{name: "esrch", killErr: unix.ESRCH, procOK: true, wantGone: true},
+		{name: "eperm hidepid=2", killErr: unix.EPERM, procOK: true, wantGone: true},
+		{name: "pid reuse with proc mounted", killErr: nil, procOK: true, wantGone: true},
+		{name: "proc unavailable", killErr: nil, procOK: false, wantGone: false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			err := classifyLinuxStatError(
+				42,
+				os.ErrNotExist,
+				func(int) error { return tc.killErr },
+				func() bool { return tc.procOK },
+			)
+			if got := errors.Is(err, errProcessNotFound); got != tc.wantGone {
+				t.Fatalf("classifyLinuxStatError() = %v (isNotFound=%v), want %v", err, got, tc.wantGone)
+			}
+		})
+	}
+
+	readStart := func(int) (string, error) { return "boot:100", nil }
+	readExePerm := func(int) (string, error) { return "", unix.EACCES }
+
+	if _, err := inspectLinuxProcessWithComm(1, processIdentity{}, readStart, readExePerm, func(int) (string, error) {
+		return "systemd", nil
+	}); !errors.Is(err, errProcessNotFound) {
+		t.Fatalf("expected legacy reuse by systemd to return errProcessNotFound, got %v", err)
+	}
+
+	if _, err := inspectLinuxProcessWithComm(1, processIdentity{}, readStart, readExePerm, func(int) (string, error) {
+		return "llama-server", nil
+	}); err == nil || errors.Is(err, errProcessNotFound) {
+		t.Fatalf("expected permission error for inaccessible llama-server, got %v", err)
 	}
 }

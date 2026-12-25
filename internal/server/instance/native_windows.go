@@ -3,6 +3,7 @@ package instance
 import (
 	"errors"
 	"fmt"
+	"os"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -56,18 +57,30 @@ func inspectNativeProcess(handle windows.Handle) (processIdentity, error) {
 		}
 		return processIdentity{}, fmt.Errorf("query process executable: %w", err)
 	}
-	executable, err := filepath.EvalSymlinks(windows.UTF16ToString(path[:size]))
-	if err != nil {
-		return processIdentity{}, fmt.Errorf("resolve process executable: %w", err)
+	execPath := filepath.Clean(windows.UTF16ToString(path[:size]))
+	if !filepath.IsAbs(execPath) {
+		return processIdentity{}, fmt.Errorf("non-absolute process executable: %q", execPath)
 	}
-	if !filepath.IsAbs(executable) {
-		return processIdentity{}, fmt.Errorf("non-absolute process executable: %q", executable)
+	resolved, err := filepath.EvalSymlinks(execPath)
+	if err != nil {
+		// A running binary or symlink can be renamed or deleted after launch while
+		// QueryFullProcessImageName still reports its original creation path.
+		if !errors.Is(err, os.ErrNotExist) &&
+			!errors.Is(err, windows.ERROR_FILE_NOT_FOUND) &&
+			!errors.Is(err, windows.ERROR_PATH_NOT_FOUND) {
+			return processIdentity{}, fmt.Errorf("resolve process executable: %w", err)
+		}
+		resolved = execPath
+	}
+	if !filepath.IsAbs(resolved) {
+		return processIdentity{}, fmt.Errorf("non-absolute process executable: %q", resolved)
 	}
 	if err := nativeProcessAlive(handle); err != nil {
 		return processIdentity{}, err
 	}
 	return processIdentity{
-		Executable: strings.ToLower(filepath.Clean(executable)),
+		Executable: strings.ToLower(filepath.Clean(resolved)),
+		ExecPath:   strings.ToLower(execPath),
 		Started:    fmt.Sprintf("%08x%08x", created.HighDateTime, created.LowDateTime),
 	}, nil
 }
@@ -86,13 +99,17 @@ func inspectProcessForMatch(pid int, expected processIdentity) (processIdentity,
 }
 
 func classifyWindowsOpenError(pid int, expected processIdentity, openErr error) error {
-	if errors.Is(openErr, windows.ERROR_ACCESS_DENIED) && expected.Executable != "" {
+	if errors.Is(openErr, windows.ERROR_ACCESS_DENIED) {
 		exeName, found, snapErr := windowsSnapshotExeName(pid)
 		if snapErr == nil {
 			if !found {
 				return fmt.Errorf("process %d: %w", pid, errProcessNotFound)
 			}
-			if !strings.EqualFold(exeName, filepath.Base(expected.Executable)) {
+			if expected.Executable != "" {
+				if !strings.EqualFold(exeName, filepath.Base(expected.Executable)) {
+					return fmt.Errorf("process %d reused by %s: %w", pid, exeName, errProcessNotFound)
+				}
+			} else if !isLlamaServerProcessName(exeName) {
 				return fmt.Errorf("process %d reused by %s: %w", pid, exeName, errProcessNotFound)
 			}
 		}

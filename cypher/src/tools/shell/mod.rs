@@ -214,7 +214,8 @@ impl Tool for Shell {
             Some(seconds) => Duration::from_secs(seconds).min(self.max_timeout),
         };
         let policy = self.active_policy();
-        if context.escalated && policy.is_some() {
+        let enforces_sandbox = policy.is_some() && self.sandbox_runner.enforces_os_sandbox();
+        if context.escalated && enforces_sandbox {
             return run_one_off(
                 &args.command,
                 timeout,
@@ -241,7 +242,7 @@ impl Tool for Shell {
         })?;
         match result {
             Ok(response)
-                if policy.is_some()
+                if enforces_sandbox
                     && response.is_error
                     && is_sandbox_denial(&response.content, 1) =>
             {
@@ -295,6 +296,18 @@ fn is_dangerous_env_var(key: &str) -> bool {
             | "RUSTC_WRAPPER"
             | "RUSTC_WORKSPACE_WRAPPER"
             | "CARGO_BUILD_RUSTC_WRAPPER"
+            | "RUSTC"
+            | "RUSTDOC"
+            | "RUSTFLAGS"
+            | "RUSTDOCFLAGS"
+            | "CARGO_ENCODED_RUSTFLAGS"
+            | "CARGO_ENCODED_RUSTDOCFLAGS"
+            | "CARGO_BUILD_RUSTC"
+            | "CARGO_BUILD_RUSTDOC"
+            | "CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER"
+            | "CARGO_BUILD_RUSTFLAGS"
+            | "CARGO_BUILD_RUSTDOCFLAGS"
+            | "NPM_CONFIG_SCRIPT_SHELL"
     ) || upper.starts_with("LD_")
         || upper.starts_with("DYLD_")
         || upper.starts_with("GIT_")
@@ -317,6 +330,51 @@ fn is_exact_git_flag(arg: &str) -> bool {
         || arg.starts_with("--work-tree=")
         || arg.starts_with("--upload-pack=")
         || arg.starts_with("--receive-pack=")
+}
+
+fn has_exact_subcommand_flag(prog_lower: &str, sub1: &str, args: &[String]) -> bool {
+    for arg in args {
+        if arg == "--" {
+            break;
+        }
+        let matched = match prog_lower {
+            "git" => {
+                matches!(
+                    arg.as_str(),
+                    "--upload-pack" | "--receive-pack" | "--config-env" | "--exec-path"
+                ) || arg.starts_with("--upload-pack=")
+                    || arg.starts_with("--receive-pack=")
+                    || arg.starts_with("--config-env=")
+                    || arg.starts_with("--exec-path=")
+                    || (sub1 == "clone"
+                        && (matches!(arg.as_str(), "-c" | "--config")
+                            || arg.starts_with("-c")
+                            || arg.starts_with("--config=")))
+                    || (sub1 == "rebase"
+                        && (matches!(arg.as_str(), "-x" | "--exec")
+                            || arg.starts_with("-x")
+                            || arg.starts_with("--exec=")))
+            }
+            "cargo" => {
+                matches!(arg.as_str(), "--config" | "-Z")
+                    || arg.starts_with("--config=")
+                    || arg.starts_with("-Z")
+            }
+            "npm" | "pnpm" | "yarn" => {
+                arg == "--script-shell" || arg.starts_with("--script-shell=")
+            }
+            "go" => {
+                matches!(arg.as_str(), "-exec" | "-toolexec")
+                    || arg.starts_with("-exec=")
+                    || arg.starts_with("-toolexec=")
+            }
+            _ => false,
+        };
+        if matched {
+            return true;
+        }
+    }
+    false
 }
 
 pub(crate) fn shell_session_pattern_for(prefix: &str, command: &str, powershell: bool) -> String {
@@ -429,15 +487,19 @@ pub(crate) fn shell_session_pattern_for(prefix: &str, command: &str, powershell:
                         i += 2;
                         continue;
                     }
+                    i += 1;
+                    continue;
                 }
-                i += 1;
-                continue;
+                return format!("{prefix}:exact:{normalized}");
             }
             break;
         }
         let Some(sub1) = rest.get(i) else {
             return format!("{prefix}:exact:{normalized}");
         };
+        if has_exact_subcommand_flag(&prog_lower, sub1, &rest[i + 1..]) {
+            return format!("{prefix}:exact:{normalized}");
+        }
         let needs_sub2 = (matches!(prog_lower.as_str(), "npm" | "pnpm" | "yarn" | "bun")
             && sub1 == "run")
             || (matches!(prog_lower.as_str(), "docker" | "podman") && sub1 == "compose")
@@ -740,6 +802,42 @@ async fn start_shell(
 
 /// Executes an approved escalated command in an isolated, unsandboxed one-off process so the
 /// persistent sandboxed worker stays confined.
+#[cfg(unix)]
+struct ProcessGroupGuard {
+    pid: Option<libc::pid_t>,
+}
+
+#[cfg(unix)]
+impl ProcessGroupGuard {
+    fn new(pid: Option<u32>) -> Self {
+        Self {
+            pid: pid
+                .and_then(|p| libc::pid_t::try_from(p).ok())
+                .filter(|&p| p > 0),
+        }
+    }
+
+    fn terminate(&mut self) {
+        if let Some(pid) = self.pid.take() {
+            // SAFETY: child was spawned with setsid(), so -pid targets its process group.
+            unsafe {
+                libc::kill(-pid, libc::SIGKILL);
+            }
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.pid = None;
+    }
+}
+
+#[cfg(unix)]
+impl Drop for ProcessGroupGuard {
+    fn drop(&mut self) {
+        self.terminate();
+    }
+}
+
 async fn run_one_off(
     shell_command: &str,
     timeout: Duration,
@@ -790,6 +888,9 @@ async fn run_one_off(
     let mut child = command.spawn().map_err(|error| {
         ToolError::Fatal(anyhow::Error::new(error).context("cannot start escalated shell"))
     })?;
+    // Declared after `child` so dropping this future terminates the process group before `child` is reaped.
+    #[cfg(unix)]
+    let mut pgid_guard = ProcessGroupGuard::new(child.id());
     #[cfg(windows)]
     let job = child
         .raw_handle()
@@ -853,22 +954,22 @@ async fn run_one_off(
     };
 
     match outcome {
-        Ok(status) => Ok(ToolResponse {
-            content: format!("exit code: {status}\n{}", capture.render()),
-            is_error: status != 0,
-            diff: None,
-        }),
+        Ok(status) => {
+            #[cfg(unix)]
+            pgid_guard.disarm();
+            Ok(ToolResponse {
+                content: format!("exit code: {status}\n{}", capture.render()),
+                is_error: status != 0,
+                diff: None,
+            })
+        }
         Err(error) => {
             #[cfg(windows)]
             if let Some(job) = &job {
                 job.terminate();
             }
             #[cfg(unix)]
-            if let Some(pid) = child.id() {
-                unsafe {
-                    libc::kill(-(pid as libc::pid_t), libc::SIGKILL);
-                }
-            }
+            pgid_guard.terminate();
             let _ = child.kill().await;
             let mut msg = format!("{error:#}");
             if !capture.is_empty() {
@@ -2277,6 +2378,26 @@ Remove-Item -LiteralPath $file.FullName"#;
             shell_session_pattern("sandbox", "RUSTC_WRAPPER=/tmp/x cargo test"),
             "sandbox:exact:RUSTC_WRAPPER=/tmp/x cargo test"
         );
+        for cmd in [
+            "git fetch --upload-pack=/tmp/evil origin",
+            "git clone --upload-pack=/tmp/evil https://example.com/repo.git",
+            "git clone -c core.fsmonitor=/tmp/evil https://example.com/repo.git",
+            "git push --receive-pack=/tmp/evil origin main",
+            "git rebase --exec=/tmp/evil main",
+            "cargo --config=build.rustc-wrapper=/tmp/evil test",
+            "cargo test --config build.rustc-wrapper=/tmp/evil",
+            "RUSTC=/tmp/evil cargo test",
+            "CARGO_BUILD_RUSTC=/tmp/evil cargo test",
+            "RUSTFLAGS=-C... cargo test",
+            "go test -exec=/tmp/evil ./...",
+            "npm --script-shell=/tmp/evil test",
+        ] {
+            assert_eq!(
+                shell_session_pattern("sandbox", cmd),
+                format!("sandbox:exact:{cmd}"),
+                "expected exact pattern for {cmd}"
+            );
+        }
         assert_eq!(
             shell_session_pattern("sandbox", "find . -exec rm {} +"),
             "sandbox:exact:find . -exec rm {} +"
@@ -2297,5 +2418,103 @@ Remove-Item -LiteralPath $file.FullName"#;
             super::shell_session_pattern_for("pwsh", "echo @(id)", true),
             "pwsh:exact:echo @(id)"
         );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn escalated_cancel_kills_process_group() {
+        let temp = TempWorkspace::new();
+        let workspace = Workspace::new(&temp.0).unwrap();
+        let pidfile = temp.0.join("grandchild.pid");
+        let cmd = format!("sleep 60 & echo $! > '{}'; wait", pidfile.display());
+        let (output, _rx) = tokio::sync::mpsc::channel(8);
+        let context = ToolContext::new(CancellationToken::new(), output);
+        let mut fut = Box::pin(super::run_one_off(
+            &cmd,
+            Duration::from_secs(30),
+            &workspace,
+            4096,
+            &context,
+        ));
+        let start = tokio::time::Instant::now();
+        let grandchild_pid: libc::pid_t = loop {
+            if let Ok(text) = std::fs::read_to_string(&pidfile) {
+                if let Ok(pid) = text.trim().parse::<libc::pid_t>() {
+                    if pid > 0 {
+                        break pid;
+                    }
+                }
+            }
+            assert!(
+                start.elapsed() < Duration::from_secs(5),
+                "timed out waiting for grandchild pidfile"
+            );
+            tokio::select! {
+                _ = &mut fut => panic!("run_one_off exited before grandchild wrote pidfile"),
+                _ = tokio::time::sleep(Duration::from_millis(20)) => {}
+            }
+        };
+
+        // Dropping the future simulates execute_tool_with_stream cancelling on Ctrl+C.
+        drop(fut);
+
+        let wait_start = tokio::time::Instant::now();
+        let gone = loop {
+            let rc = unsafe { libc::kill(grandchild_pid, 0) };
+            if rc == -1 && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH) {
+                break true;
+            }
+            if wait_start.elapsed() >= Duration::from_secs(2) {
+                unsafe {
+                    libc::kill(grandchild_pid, libc::SIGKILL);
+                }
+                break false;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        };
+        assert!(
+            gone,
+            "grandchild process {grandchild_pid} survived future drop"
+        );
+    }
+
+    struct NonEnforcingRunner;
+
+    impl super::sandbox::SandboxRunner for NonEnforcingRunner {
+        fn command(
+            &self,
+            program: &str,
+            args: &[&str],
+            _policy: &super::sandbox::SandboxPolicy,
+        ) -> anyhow::Result<tokio::process::Command> {
+            let mut cmd = tokio::process::Command::new(program);
+            cmd.args(args);
+            Ok(cmd)
+        }
+
+        fn enforces_os_sandbox(&self) -> bool {
+            false
+        }
+    }
+
+    #[tokio::test]
+    async fn non_enforcing_sandbox_does_not_classify_permission_errors_as_sandbox_denied() {
+        let temp = TempWorkspace::new();
+        let workspace = Workspace::new(&temp.0).unwrap();
+        let mut shell = Shell::new(workspace, Duration::from_secs(10), 4096)
+            .with_sandbox_mode(SandboxMode::WorkspaceWrite);
+        shell.sandbox_runner = std::sync::Arc::new(NonEnforcingRunner);
+        let (output, _rx) = tokio::sync::mpsc::channel(8);
+        let context = ToolContext::new(CancellationToken::new(), output);
+        #[cfg(windows)]
+        let cmd = "Write-Error 'permission denied'; $global:LASTEXITCODE = 1; cmd /c exit 1";
+        #[cfg(not(windows))]
+        let cmd = "echo 'permission denied' >&2; false";
+        let result = shell.execute(json!({"command": cmd}), context).await;
+        shell.shutdown().await;
+        match result {
+            Ok(response) => assert!(response.is_error),
+            Err(other) => panic!("expected Ok(is_error: true), got {other:?}"),
+        }
     }
 }

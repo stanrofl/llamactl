@@ -36,3 +36,13 @@ func killLaunchedProcess(cmd *exec.Cmd) error {
 	}
 	return err
 }
+
+func foregroundSignals() []os.Signal {
+	return []os.Signal{os.Interrupt, syscall.SIGTERM}
+}
+
+func forwardForegroundSignal(proc *os.Process, sig os.Signal) {
+	if proc != nil {
+		_ = proc.Signal(sig)
+	}
+}

@@ -206,8 +206,18 @@ func IsInstalled() bool {
 	return err == nil
 }
 
+func splashVersionArgs(inst splashInstallation) []string {
+	if len(inst.prefixArgs) > 0 {
+		return append(append([]string(nil), inst.prefixArgs...), "--version")
+	}
+	if inst.kind == installKindHomebrew {
+		return []string{"-B", inst.launcherScript, "--version"}
+	}
+	return []string{inst.launcherScript, "--version"}
+}
+
 func readSplashVersion(inst splashInstallation) (string, error) {
-	cmd := exec.Command(inst.pythonBinary, inst.launcherScript, "--version")
+	cmd := exec.Command(inst.pythonBinary, splashVersionArgs(inst)...)
 	output, err := cmd.CombinedOutput()
 	if err != nil {
 		return "", err
@@ -216,7 +226,7 @@ func readSplashVersion(inst splashInstallation) (string, error) {
 	switch inst.kind {
 	case installKindSource:
 		if inst.repoDir != "" {
-			if commitOut, gitErr := exec.Command("git", "-C", inst.repoDir, "rev-parse", "--short", "HEAD").CombinedOutput(); gitErr == nil {
+			if commitOut, gitErr := exec.Command("git", "-C", inst.repoDir, "rev-parse", "--short", "HEAD").Output(); gitErr == nil {
 				if commit := strings.TrimSpace(string(commitOut)); commit != "" {
 					version = fmt.Sprintf("%s (%s)", version, commit)
 				}

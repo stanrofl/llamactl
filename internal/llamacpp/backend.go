@@ -73,7 +73,10 @@ func runCMakeProbe(label, cmakeLists string, outputRunner executil.CommandOutput
 		return fmt.Errorf("write %s check project: %w", label, err)
 	}
 
-	if _, err := outputRunner("cmake", "-S", dir, "-B", filepath.Join(dir, "build")); err != nil {
+	if output, err := outputRunner("cmake", "-S", dir, "-B", filepath.Join(dir, "build")); err != nil {
+		if detail := strings.TrimSpace(output); detail != "" {
+			return fmt.Errorf("%s check failed: %w: %s", label, err, detail)
+		}
 		return fmt.Errorf("%s check failed: %w", label, err)
 	}
 	return nil
@@ -263,7 +266,7 @@ func readCachedBackend(buildDir string) string {
 	if err != nil {
 		return ""
 	}
-	var metalOn, cudaOn, vulkanOn bool
+	var metalOn, cudaOn, vulkanOn, sawBackendFlag bool
 	for _, line := range strings.Split(string(data), "\n") {
 		line = strings.TrimSpace(line)
 		if line == "" || strings.HasPrefix(line, "#") || strings.HasPrefix(line, "//") {
@@ -277,11 +280,17 @@ func readCachedBackend(buildDir string) string {
 		switch name {
 		case "GGML_CUDA":
 			cudaOn = isCMakeBoolTrue(val)
+			sawBackendFlag = true
 		case "GGML_VULKAN":
 			vulkanOn = isCMakeBoolTrue(val)
+			sawBackendFlag = true
 		case "GGML_METAL":
 			metalOn = isCMakeBoolTrue(val)
+			sawBackendFlag = true
 		}
+	}
+	if !sawBackendFlag {
+		return ""
 	}
 	switch {
 	case cudaOn:

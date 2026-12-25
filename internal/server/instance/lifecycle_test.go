@@ -363,6 +363,77 @@ func TestFailedBackgroundLaunchAndEarlyExitCleanupState(t *testing.T) {
 	}
 }
 
+func TestStartBackgroundDeferredWaitReapsEarlyExit(t *testing.T) {
+	useTempHome(t)
+	port := freeTestPort(t)
+	launch, err := startBackgroundForEngine(testBinary(t), helperArgs("exit", port, ""), LaunchOptions{Port: port})
+	if err != nil {
+		if ref := readTestInstance(t, port); ref != nil {
+			t.Fatalf("failed start left state after error %v", err)
+		}
+		return
+	}
+	select {
+	case waitErr := <-launch.exited:
+		if waitErr == nil {
+			t.Fatal("expected non-zero exit error from helper")
+		}
+	case <-time.After(5 * time.Second):
+		_ = terminateProcess(launch.state.PID, launch.state.Identity, true)
+		t.Fatal("timed out waiting for early-exit helper to be reaped")
+	}
+	if err := cleanupInstance(launch.ref()); err != nil {
+		t.Fatalf("cleanup failed: %v", err)
+	}
+	if ref := readTestInstance(t, port); ref != nil {
+		t.Fatal("early exit left state after cleanup")
+	}
+}
+
+func TestCheckPortReadyForLaunchDetectsLoadingInstanceAndCleansStaleState(t *testing.T) {
+	home := useTempHome(t)
+	port := freeTestPort(t)
+	selfIdentity, err := inspectProcess(os.Getpid())
+	if err != nil {
+		t.Fatal(err)
+	}
+	token, err := newLaunchToken()
+	if err != nil {
+		t.Fatal(err)
+	}
+	statePath := instancePath(filepath.Join(home, ".llamactl"), port)
+	ref := instanceRef{
+		path: statePath,
+		state: instanceState{
+			Version:  1,
+			Engine:   "llama.cpp",
+			Port:     port,
+			PID:      os.Getpid(),
+			Identity: selfIdentity,
+			Token:    token,
+			Status:   "running",
+		},
+	}
+	if err := withStateLock(func(string) error { return saveState(ref) }); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := CheckPortReadyForLaunch(port); err == nil || !strings.Contains(err.Error(), "already running") {
+		t.Fatalf("expected already running error for loading managed instance, got %v", err)
+	}
+
+	ref.state.Identity.Started = "stale-start-time"
+	if err := withStateLock(func(string) error { return saveState(ref) }); err != nil {
+		t.Fatal(err)
+	}
+	if err := CheckPortReadyForLaunch(port); err != nil {
+		t.Fatalf("expected stale state to be cleaned and port available, got %v", err)
+	}
+	if got := readTestInstance(t, port); got != nil {
+		t.Fatalf("expected stale state file to be removed, got %+v", got)
+	}
+}
+
 func TestLegacyInstanceIsPortMatched(t *testing.T) {
 	for _, legacyPort := range []int{8888, freeTestPort(t)} {
 		t.Run(strconv.Itoa(legacyPort), func(t *testing.T) {
@@ -785,5 +856,49 @@ func TestWaitUntilInstanceReadyStates(t *testing.T) {
 	}
 	if err := waitUntilInstanceReady(context.Background(), loadingPort, loading.state.Token, 25*time.Millisecond); err == nil || !strings.Contains(err.Error(), "exited") {
 		t.Fatalf("expected exited error, got %v", err)
+	}
+}
+
+func TestWaitUntilInstanceReadyDetectsReplacementWithEmptyToken(t *testing.T) {
+	home := useTempHome(t)
+	port := freeTestPort(t)
+	stateDirPath := filepath.Join(home, ".llamactl")
+	if err := os.MkdirAll(stateDirPath, 0700); err != nil {
+		t.Fatal(err)
+	}
+
+	// Copy the test binary as "llama-server" so legacy Version 0 matching recognizes it.
+	fakeBinary := filepath.Join(t.TempDir(), "llama-server")
+	copyTestBinary(t, fakeBinary)
+	loading := startTestServer(t, fakeBinary, "loading", port, "legacy-1")
+	t.Cleanup(func() {
+		_ = terminateProcess(loading.state.PID, loading.state.Identity, true)
+		<-loading.exited
+	})
+	// Replace the v1 state record with a legacy two-line PID file (Version 0, empty Token).
+	if err := removeState(loading.path); err != nil {
+		t.Fatal(err)
+	}
+	legacyPath := filepath.Join(stateDirPath, pidFileName)
+	if err := os.WriteFile(legacyPath, []byte(fmt.Sprintf("%d\n%d\n", loading.state.PID, port)), 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	// Start a separate replacement process and swap the legacy PID file while waiting.
+	replacement := startTestServer(t, fakeBinary, "loading", freeTestPort(t), "legacy-2")
+	t.Cleanup(func() {
+		_ = terminateProcess(replacement.state.PID, replacement.state.Identity, true)
+		<-replacement.exited
+	})
+	go func() {
+		time.Sleep(80 * time.Millisecond)
+		_ = withStateLock(func(string) error {
+			return os.WriteFile(legacyPath, []byte(fmt.Sprintf("%d\n%d\n", replacement.state.PID, port)), 0600)
+		})
+	}()
+
+	err := waitUntilInstanceReady(context.Background(), port, "", 25*time.Millisecond)
+	if err == nil || !strings.Contains(err.Error(), "stopped or replaced") {
+		t.Fatalf("expected stopped or replaced error for empty-token wait, got %v", err)
 	}
 }

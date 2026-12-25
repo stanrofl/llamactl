@@ -272,14 +272,18 @@ impl Input {
         }
         let width = usize::from(area.width);
         let cursor_col = display_width(&self.text[..self.cursor]);
+        let cursor_w = self.cursor_display_width().max(1).min(width);
         if cursor_col < self.scroll_x {
             self.scroll_x = cursor_col;
-        } else if cursor_col >= self.scroll_x + width {
-            self.scroll_x = cursor_col - width + 1;
+        } else if cursor_col + cursor_w > self.scroll_x + width {
+            self.scroll_x = (cursor_col + cursor_w).saturating_sub(width);
         }
         let max_col = display_width(&self.text);
         if max_col < self.scroll_x + width && self.cursor < self.text.len() {
             self.scroll_x = max_col.saturating_sub(width);
+            if cursor_col + cursor_w > self.scroll_x + width {
+                self.scroll_x = (cursor_col + cursor_w).saturating_sub(width);
+            }
         }
 
         let mut visible = String::new();
@@ -455,14 +459,36 @@ impl Input {
             .map_or(self.text.len(), |g| self.cursor + g.symbol.len())
     }
 
+    fn grapheme_ranges(&self) -> Vec<(usize, usize, bool)> {
+        let mut out = Vec::new();
+        let mut offset = 0usize;
+        for (line_idx, line) in self.text.split('\n').enumerate() {
+            if line_idx > 0 {
+                out.push((offset, offset + 1, false));
+                offset += 1;
+            }
+            for glyph in Span::raw(line).styled_graphemes(Style::default()) {
+                let start = offset;
+                offset += glyph.symbol.len();
+                let is_word = glyph.symbol.chars().next().is_some_and(is_word_char);
+                out.push((start, offset, is_word));
+            }
+        }
+        out
+    }
+
     fn prev_word_start(&self) -> usize {
-        let mut iter = self.text[..self.cursor].char_indices().rev();
-        while let Some((i, ch)) = iter.next() {
-            if is_word_char(ch) {
-                let mut idx = i;
-                for (j, prev) in iter {
-                    if is_word_char(prev) {
-                        idx = j;
+        let mut iter = self
+            .grapheme_ranges()
+            .into_iter()
+            .rev()
+            .filter(|&(start, _, _)| start < self.cursor);
+        while let Some((start, _, is_word)) = iter.next() {
+            if is_word {
+                let mut idx = start;
+                for (prev_start, _, prev_is_word) in iter {
+                    if prev_is_word {
+                        idx = prev_start;
                     } else {
                         return idx;
                     }
@@ -474,17 +500,22 @@ impl Input {
     }
 
     fn next_word_end(&self) -> usize {
-        let mut iter = self.text[self.cursor..].char_indices();
-        while let Some((i, ch)) = iter.next() {
-            if is_word_char(ch) {
-                for (j, next) in iter {
-                    if !is_word_char(next) {
-                        return self.cursor + j;
+        let mut iter = self
+            .grapheme_ranges()
+            .into_iter()
+            .filter(|&(_, end, _)| end > self.cursor);
+        while let Some((_, end, is_word)) = iter.next() {
+            if is_word {
+                let mut idx = end;
+                for (_, next_end, next_is_word) in iter {
+                    if next_is_word {
+                        idx = next_end;
+                    } else {
+                        return idx;
                     }
                 }
                 return self.text.len();
             }
-            let _ = i;
         }
         self.text.len()
     }
@@ -634,5 +665,51 @@ mod tests {
         let line: String = (0..6).map(|x| buf[(x, 0)].symbol()).collect();
         assert_eq!(line, "012345");
         assert!(buf[(0, 0)].modifier.contains(Modifier::REVERSED));
+    }
+
+    #[test]
+    fn single_line_render_scrolls_wide_char_under_cursor_into_view() {
+        let mut input = Input::new();
+        input.set_text("abcd中");
+        input.move_left();
+        assert_eq!(input.cursor, 4);
+        let mut terminal = Terminal::new(TestBackend::new(5, 1)).unwrap();
+        let cursor_style = Style::default().add_modifier(Modifier::REVERSED);
+        terminal
+            .draw(|frame| input.render_single_line(frame, frame.area(), cursor_style))
+            .unwrap();
+        let buf = terminal.backend().buffer();
+        let line: String = (0..5).map(|x| buf[(x, 0)].symbol()).collect();
+        assert!(
+            line.contains('中'),
+            "expected '中' to be visible in {line:?}"
+        );
+    }
+
+    #[test]
+    fn word_navigation_and_deletion_preserve_combining_mark_clusters() {
+        let mut input = Input::new();
+        input.set_text("cafe\u{0301} bar");
+        input.move_line_start();
+        input.move_word_right();
+        assert_eq!(&input.text()[..input.cursor], "cafe\u{0301}");
+
+        input.move_word_right();
+        assert_eq!(input.cursor, input.text().len());
+
+        input.move_word_left();
+        assert_eq!(&input.text()[input.cursor..], "bar");
+
+        input.move_word_left();
+        assert_eq!(input.cursor, 0);
+
+        input.delete_word_right();
+        assert_eq!(input.text(), " bar");
+
+        input.set_text("cafe\u{0301} bar");
+        input.move_line_start();
+        input.move_word_right();
+        input.delete_word_left();
+        assert_eq!(input.text(), " bar");
     }
 }

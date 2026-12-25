@@ -801,6 +801,42 @@ async fn start_shell(
 
 /// Executes an approved escalated command in an isolated, unsandboxed one-off process so the
 /// persistent sandboxed worker stays confined.
+#[cfg(unix)]
+struct ProcessGroupGuard {
+    pid: Option<libc::pid_t>,
+}
+
+#[cfg(unix)]
+impl ProcessGroupGuard {
+    fn new(pid: Option<u32>) -> Self {
+        Self {
+            pid: pid
+                .and_then(|p| libc::pid_t::try_from(p).ok())
+                .filter(|&p| p > 0),
+        }
+    }
+
+    fn terminate(&mut self) {
+        if let Some(pid) = self.pid.take() {
+            // SAFETY: child was spawned with setsid(), so -pid targets its process group.
+            unsafe {
+                libc::kill(-pid, libc::SIGKILL);
+            }
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.pid = None;
+    }
+}
+
+#[cfg(unix)]
+impl Drop for ProcessGroupGuard {
+    fn drop(&mut self) {
+        self.terminate();
+    }
+}
+
 async fn run_one_off(
     shell_command: &str,
     timeout: Duration,
@@ -851,6 +887,9 @@ async fn run_one_off(
     let mut child = command.spawn().map_err(|error| {
         ToolError::Fatal(anyhow::Error::new(error).context("cannot start escalated shell"))
     })?;
+    // Declared after `child` so dropping this future terminates the process group before `child` is reaped.
+    #[cfg(unix)]
+    let mut pgid_guard = ProcessGroupGuard::new(child.id());
     #[cfg(windows)]
     let job = child
         .raw_handle()
@@ -914,22 +953,22 @@ async fn run_one_off(
     };
 
     match outcome {
-        Ok(status) => Ok(ToolResponse {
-            content: format!("exit code: {status}\n{}", capture.render()),
-            is_error: status != 0,
-            diff: None,
-        }),
+        Ok(status) => {
+            #[cfg(unix)]
+            pgid_guard.disarm();
+            Ok(ToolResponse {
+                content: format!("exit code: {status}\n{}", capture.render()),
+                is_error: status != 0,
+                diff: None,
+            })
+        }
         Err(error) => {
             #[cfg(windows)]
             if let Some(job) = &job {
                 job.terminate();
             }
             #[cfg(unix)]
-            if let Some(pid) = child.id() {
-                unsafe {
-                    libc::kill(-(pid as libc::pid_t), libc::SIGKILL);
-                }
-            }
+            pgid_guard.terminate();
             let _ = child.kill().await;
             let mut msg = format!("{error:#}");
             if !capture.is_empty() {
@@ -2377,6 +2416,64 @@ Remove-Item -LiteralPath $file.FullName"#;
         assert_eq!(
             super::shell_session_pattern_for("pwsh", "echo @(id)", true),
             "pwsh:exact:echo @(id)"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn escalated_cancel_kills_process_group() {
+        let temp = TempWorkspace::new();
+        let workspace = Workspace::new(&temp.0).unwrap();
+        let pidfile = temp.0.join("grandchild.pid");
+        let cmd = format!("sleep 60 & echo $! > '{}'; wait", pidfile.display());
+        let (output, _rx) = tokio::sync::mpsc::channel(8);
+        let context = ToolContext::new(CancellationToken::new(), output);
+        let mut fut = Box::pin(super::run_one_off(
+            &cmd,
+            Duration::from_secs(30),
+            &workspace,
+            4096,
+            &context,
+        ));
+        let start = tokio::time::Instant::now();
+        let grandchild_pid: libc::pid_t = loop {
+            if let Ok(text) = std::fs::read_to_string(&pidfile) {
+                if let Ok(pid) = text.trim().parse::<libc::pid_t>() {
+                    if pid > 0 {
+                        break pid;
+                    }
+                }
+            }
+            assert!(
+                start.elapsed() < Duration::from_secs(5),
+                "timed out waiting for grandchild pidfile"
+            );
+            tokio::select! {
+                _ = &mut fut => panic!("run_one_off exited before grandchild wrote pidfile"),
+                _ = tokio::time::sleep(Duration::from_millis(20)) => {}
+            }
+        };
+
+        // Dropping the future simulates execute_tool_with_stream cancelling on Ctrl+C.
+        drop(fut);
+
+        let wait_start = tokio::time::Instant::now();
+        let gone = loop {
+            let rc = unsafe { libc::kill(grandchild_pid, 0) };
+            if rc == -1 && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH) {
+                break true;
+            }
+            if wait_start.elapsed() >= Duration::from_secs(2) {
+                unsafe {
+                    libc::kill(grandchild_pid, libc::SIGKILL);
+                }
+                break false;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        };
+        assert!(
+            gone,
+            "grandchild process {grandchild_pid} survived future drop"
         );
     }
 }

@@ -96,7 +96,7 @@ In `agent` mode (the default), `cypher` injects `<environment_context>` plus any
 **Platform behavior:**
 
 - **macOS:** Enforced with `/usr/bin/sandbox-exec` using a generated Seatbelt profile (including read-only protection for `.git/` in `workspace-write` mode).
-- **Linux:** Enforced with Landlock (`ABI::V5`) and seccomp network filtering (fails closed if Landlock is unsupported by the kernel—pass `--sandbox off` to opt out; `.git/` write protection is enforced at the `str_replace_editor` approval layer).
+- **Linux:** Enforced with Landlock (`ABI::V6`) and seccomp network filtering (fails closed if Landlock is unsupported by the kernel—pass `--sandbox off` to opt out; `.git/` write protection is enforced at the `str_replace_editor` approval layer).
 - **Windows:** No OS-level sandboxing is applied; shell commands run directly (use `--confirm` if interactive approval is needed).
 
 ## Session Persistence & Context Compaction
@@ -108,7 +108,7 @@ In `agent` mode (the default), `cypher` injects `<environment_context>` plus any
 - **Persistence failures & header badge:** Named sessions show `session <name>` in the TUI header, while unsaved sessions show no session label. If session storage is unavailable or a write fails, `cypher` surfaces a warning (`[warning]` on `stderr` in headless mode; a yellow transcript warning and `[not saved]` header badge in the TUI) while continuing the conversation in memory.
 - **Listing & resuming:** Run `cypher --list-sessions` (or `/sessions` in the TUI) to inspect saved sessions and rolling `latest (unsaved)`. Run `cypher --resume` (or `/resume`) to resume the most recently modified session, `cypher --resume latest` (or `/resume latest`) to prefer the rolling `latest.jsonl` recovery file, or `cypher --resume <NAME|PATH>` to resume a specific session by full path, filename, name, or unique prefix. In the TUI, type `/resume ` and press `Tab` to complete saved session names.
 - **Compaction:** When token usage reaches 85% of `llm.context_window` (or when you run `/compact`), `cypher` summarizes older turns in memory into a structured handoff while keeping recent turns verbatim and leaving the on-disk `.jsonl` log uncompacted.
-- **Incomplete summaries:** Only a nonempty summary that finishes normally can replace history. A truncated stream or unexpected tool call produces a warning during automatic compaction or an error for `/compact`. Existing history budget limits still apply.
+- **Incomplete summaries:** Only a nonempty summary that finishes normally can replace history. A truncated stream or unexpected tool call produces a status notice during automatic compaction or an error for `/compact`. Existing history budget limits still apply.
 
 ---
 

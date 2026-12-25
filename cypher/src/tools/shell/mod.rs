@@ -295,6 +295,18 @@ fn is_dangerous_env_var(key: &str) -> bool {
             | "RUSTC_WRAPPER"
             | "RUSTC_WORKSPACE_WRAPPER"
             | "CARGO_BUILD_RUSTC_WRAPPER"
+            | "RUSTC"
+            | "RUSTDOC"
+            | "RUSTFLAGS"
+            | "RUSTDOCFLAGS"
+            | "CARGO_ENCODED_RUSTFLAGS"
+            | "CARGO_ENCODED_RUSTDOCFLAGS"
+            | "CARGO_BUILD_RUSTC"
+            | "CARGO_BUILD_RUSTDOC"
+            | "CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER"
+            | "CARGO_BUILD_RUSTFLAGS"
+            | "CARGO_BUILD_RUSTDOCFLAGS"
+            | "NPM_CONFIG_SCRIPT_SHELL"
     ) || upper.starts_with("LD_")
         || upper.starts_with("DYLD_")
         || upper.starts_with("GIT_")
@@ -317,6 +329,51 @@ fn is_exact_git_flag(arg: &str) -> bool {
         || arg.starts_with("--work-tree=")
         || arg.starts_with("--upload-pack=")
         || arg.starts_with("--receive-pack=")
+}
+
+fn has_exact_subcommand_flag(prog_lower: &str, sub1: &str, args: &[String]) -> bool {
+    for arg in args {
+        if arg == "--" {
+            break;
+        }
+        let matched = match prog_lower {
+            "git" => {
+                matches!(
+                    arg.as_str(),
+                    "--upload-pack" | "--receive-pack" | "--config-env" | "--exec-path"
+                ) || arg.starts_with("--upload-pack=")
+                    || arg.starts_with("--receive-pack=")
+                    || arg.starts_with("--config-env=")
+                    || arg.starts_with("--exec-path=")
+                    || (sub1 == "clone"
+                        && (matches!(arg.as_str(), "-c" | "--config")
+                            || arg.starts_with("-c")
+                            || arg.starts_with("--config=")))
+                    || (sub1 == "rebase"
+                        && (matches!(arg.as_str(), "-x" | "--exec")
+                            || arg.starts_with("-x")
+                            || arg.starts_with("--exec=")))
+            }
+            "cargo" => {
+                matches!(arg.as_str(), "--config" | "-Z")
+                    || arg.starts_with("--config=")
+                    || arg.starts_with("-Z")
+            }
+            "npm" | "pnpm" | "yarn" => {
+                arg == "--script-shell" || arg.starts_with("--script-shell=")
+            }
+            "go" => {
+                matches!(arg.as_str(), "-exec" | "-toolexec")
+                    || arg.starts_with("-exec=")
+                    || arg.starts_with("-toolexec=")
+            }
+            _ => false,
+        };
+        if matched {
+            return true;
+        }
+    }
+    false
 }
 
 pub(crate) fn shell_session_pattern_for(prefix: &str, command: &str, powershell: bool) -> String {
@@ -429,15 +486,19 @@ pub(crate) fn shell_session_pattern_for(prefix: &str, command: &str, powershell:
                         i += 2;
                         continue;
                     }
+                    i += 1;
+                    continue;
                 }
-                i += 1;
-                continue;
+                return format!("{prefix}:exact:{normalized}");
             }
             break;
         }
         let Some(sub1) = rest.get(i) else {
             return format!("{prefix}:exact:{normalized}");
         };
+        if has_exact_subcommand_flag(&prog_lower, sub1, &rest[i + 1..]) {
+            return format!("{prefix}:exact:{normalized}");
+        }
         let needs_sub2 = (matches!(prog_lower.as_str(), "npm" | "pnpm" | "yarn" | "bun")
             && sub1 == "run")
             || (matches!(prog_lower.as_str(), "docker" | "podman") && sub1 == "compose")
@@ -2277,6 +2338,26 @@ Remove-Item -LiteralPath $file.FullName"#;
             shell_session_pattern("sandbox", "RUSTC_WRAPPER=/tmp/x cargo test"),
             "sandbox:exact:RUSTC_WRAPPER=/tmp/x cargo test"
         );
+        for cmd in [
+            "git fetch --upload-pack=/tmp/evil origin",
+            "git clone --upload-pack=/tmp/evil https://example.com/repo.git",
+            "git clone -c core.fsmonitor=/tmp/evil https://example.com/repo.git",
+            "git push --receive-pack=/tmp/evil origin main",
+            "git rebase --exec=/tmp/evil main",
+            "cargo --config=build.rustc-wrapper=/tmp/evil test",
+            "cargo test --config build.rustc-wrapper=/tmp/evil",
+            "RUSTC=/tmp/evil cargo test",
+            "CARGO_BUILD_RUSTC=/tmp/evil cargo test",
+            "RUSTFLAGS=-C... cargo test",
+            "go test -exec=/tmp/evil ./...",
+            "npm --script-shell=/tmp/evil test",
+        ] {
+            assert_eq!(
+                shell_session_pattern("sandbox", cmd),
+                format!("sandbox:exact:{cmd}"),
+                "expected exact pattern for {cmd}"
+            );
+        }
         assert_eq!(
             shell_session_pattern("sandbox", "find . -exec rm {} +"),
             "sandbox:exact:find . -exec rm {} +"

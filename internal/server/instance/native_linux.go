@@ -17,12 +17,25 @@ func inspectProcess(pid int) (processIdentity, error) {
 }
 
 func inspectProcessForMatch(pid int, expected processIdentity) (processIdentity, error) {
-	return inspectLinuxProcess(pid, expected, linuxProcessStart, func(pid int) (string, error) {
-		return os.Readlink(fmt.Sprintf("/proc/%d/exe", pid))
-	})
+	return inspectLinuxProcessWithComm(
+		pid,
+		expected,
+		linuxProcessStart,
+		func(pid int) (string, error) {
+			return os.Readlink(fmt.Sprintf("/proc/%d/exe", pid))
+		},
+		func(pid int) (string, error) {
+			data, err := os.ReadFile(fmt.Sprintf("/proc/%d/comm", pid))
+			return strings.TrimSpace(string(data)), err
+		},
+	)
 }
 
 func inspectLinuxProcess(pid int, expected processIdentity, readStart func(int) (string, error), readExe func(int) (string, error)) (processIdentity, error) {
+	return inspectLinuxProcessWithComm(pid, expected, readStart, readExe, nil)
+}
+
+func inspectLinuxProcessWithComm(pid int, expected processIdentity, readStart func(int) (string, error), readExe func(int) (string, error), readComm func(int) (string, error)) (processIdentity, error) {
 	if pid <= 0 {
 		return processIdentity{}, fmt.Errorf("invalid process ID %d", pid)
 	}
@@ -35,6 +48,12 @@ func inspectLinuxProcess(pid int, expected processIdentity, readStart func(int) 
 	}
 	executable, err := readExe(pid)
 	if err != nil {
+		if expected.Started == "" && expected.Executable == "" && readComm != nil &&
+			(errors.Is(err, os.ErrPermission) || errors.Is(err, unix.EACCES) || errors.Is(err, unix.EPERM)) {
+			if comm, commErr := readComm(pid); commErr == nil && comm != "" && !isLlamaServerProcessName(comm) {
+				return processIdentity{}, fmt.Errorf("process %d reused by %s: %w", pid, comm, errProcessNotFound)
+			}
+		}
 		// A live zombie also loses its exe link; distinguish it from a query failure.
 		return processIdentity{}, processExecutableQueryError(pid, started, err, readStart)
 	}
@@ -61,13 +80,28 @@ func normalizeLinuxExecutablePath(raw string) string {
 	return filepath.Clean(cleaned)
 }
 
+func classifyLinuxStatError(pid int, err error, killZero func(int) error, procAvailable func() bool) error {
+	if errors.Is(err, os.ErrNotExist) {
+		killErr := killZero(pid)
+		if errors.Is(killErr, unix.ESRCH) || errors.Is(killErr, unix.EPERM) || (killErr == nil && procAvailable()) {
+			return fmt.Errorf("process %d: %w", pid, errProcessNotFound)
+		}
+	}
+	return fmt.Errorf("query process %d stat: %w", pid, err)
+}
+
 func linuxProcessStart(pid int) (string, error) {
 	data, err := os.ReadFile(fmt.Sprintf("/proc/%d/stat", pid))
 	if err != nil {
-		if errors.Is(err, os.ErrNotExist) && errors.Is(unix.Kill(pid, 0), unix.ESRCH) {
-			return "", fmt.Errorf("process %d: %w", pid, errProcessNotFound)
-		}
-		return "", fmt.Errorf("query process %d stat: %w", pid, err)
+		return "", classifyLinuxStatError(
+			pid,
+			err,
+			func(p int) error { return unix.Kill(p, 0) },
+			func() bool {
+				_, statErr := os.Stat("/proc/self/stat")
+				return statErr == nil
+			},
+		)
 	}
 	started, dead, err := parseLinuxProcessStat(data)
 	if err != nil {

@@ -162,6 +162,13 @@ func TestNativeDarwinRelativeSiblingExecutable(t *testing.T) {
 	}
 }
 
+func TestNativeDarwinLegacyPIDReusedByPID1(t *testing.T) {
+	_, err := matchingProcess(instanceState{Version: 0, PID: 1, Port: 8080, Legacy: true})
+	if !errors.Is(err, errProcessNotFound) {
+		t.Fatalf("expected legacy PID 1 (launchd) to return errProcessNotFound, got %v", err)
+	}
+}
+
 func TestNativeDarwinWaitStdinHelper(t *testing.T) {
 	if os.Getenv("LLAMACTL_TEST_WAIT_STDIN") == "" {
 		return

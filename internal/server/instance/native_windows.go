@@ -99,13 +99,17 @@ func inspectProcessForMatch(pid int, expected processIdentity) (processIdentity,
 }
 
 func classifyWindowsOpenError(pid int, expected processIdentity, openErr error) error {
-	if errors.Is(openErr, windows.ERROR_ACCESS_DENIED) && expected.Executable != "" {
+	if errors.Is(openErr, windows.ERROR_ACCESS_DENIED) {
 		exeName, found, snapErr := windowsSnapshotExeName(pid)
 		if snapErr == nil {
 			if !found {
 				return fmt.Errorf("process %d: %w", pid, errProcessNotFound)
 			}
-			if !strings.EqualFold(exeName, filepath.Base(expected.Executable)) {
+			if expected.Executable != "" {
+				if !strings.EqualFold(exeName, filepath.Base(expected.Executable)) {
+					return fmt.Errorf("process %d reused by %s: %w", pid, exeName, errProcessNotFound)
+				}
+			} else if !isLlamaServerProcessName(exeName) {
 				return fmt.Errorf("process %d reused by %s: %w", pid, exeName, errProcessNotFound)
 			}
 		}

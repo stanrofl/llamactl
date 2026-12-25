@@ -19,7 +19,7 @@ func inspectProcessForMatch(pid int, expected processIdentity) (processIdentity,
 	if pid <= 0 {
 		return processIdentity{}, fmt.Errorf("invalid process ID %d", pid)
 	}
-	started, err := darwinProcessStart(pid)
+	started, comm, err := darwinProcessInfo(pid)
 	if err != nil {
 		return processIdentity{}, err
 	}
@@ -38,6 +38,11 @@ func inspectProcessForMatch(pid int, expected processIdentity) (processIdentity,
 	} else {
 		args, err := unix.SysctlRaw("kern.procargs2", pid)
 		if err != nil {
+			if expected.Started == "" && expected.Executable == "" &&
+				(errors.Is(err, unix.EPERM) || errors.Is(err, unix.EACCES) || errors.Is(err, unix.EINVAL) || errors.Is(err, os.ErrPermission)) &&
+				comm != "" && !isLlamaServerProcessName(comm) {
+				return processIdentity{}, fmt.Errorf("process %d reused by %s: %w", pid, comm, errProcessNotFound)
+			}
 			return processIdentity{}, processExecutableQueryError(pid, started, err, darwinProcessStart)
 		}
 		// KERN_PROCARGS2 starts with an int32 argc followed by the executable path.
@@ -102,29 +107,38 @@ func darwinRelativeExecMatchesExpected(relPath string, expected processIdentity)
 }
 
 func darwinProcessStart(pid int) (string, error) {
+	started, _, err := darwinProcessInfo(pid)
+	return started, err
+}
+
+func darwinProcessInfo(pid int) (started, comm string, err error) {
 	// The slice API distinguishes a missing PID (an empty result) from query errors.
 	procs, err := unix.SysctlKinfoProcSlice("kern.proc.pid", pid)
 	if err != nil {
 		if errors.Is(err, unix.ESRCH) {
-			return "", fmt.Errorf("process %d: %w", pid, errProcessNotFound)
+			return "", "", fmt.Errorf("process %d: %w", pid, errProcessNotFound)
 		}
-		return "", fmt.Errorf("query process %d: %w", pid, err)
+		return "", "", fmt.Errorf("query process %d: %w", pid, err)
 	}
 	if len(procs) == 0 {
-		return "", fmt.Errorf("process %d: %w", pid, errProcessNotFound)
+		return "", "", fmt.Errorf("process %d: %w", pid, errProcessNotFound)
 	}
 	if len(procs) != 1 || int(procs[0].Proc.P_pid) != pid {
-		return "", fmt.Errorf("unexpected process query result for %d", pid)
+		return "", "", fmt.Errorf("unexpected process query result for %d", pid)
 	}
 	const zombie = 5 // Darwin's SZOMB process state.
 	if procs[0].Proc.P_stat == zombie {
-		return "", fmt.Errorf("process %d is a zombie: %w", pid, errProcessNotFound)
+		return "", "", fmt.Errorf("process %d is a zombie: %w", pid, errProcessNotFound)
 	}
 	// P_WEXIT is set before SZOMB, when executable queries can already fail.
 	const exiting = 0x00002000
 	if procs[0].Proc.P_flag&exiting != 0 {
-		return "", fmt.Errorf("process %d is exiting: %w", pid, errProcessNotFound)
+		return "", "", fmt.Errorf("process %d is exiting: %w", pid, errProcessNotFound)
+	}
+	rawComm := procs[0].Proc.P_comm[:]
+	if nul := bytes.IndexByte(rawComm, 0); nul >= 0 {
+		rawComm = rawComm[:nul]
 	}
 	start := procs[0].Proc.P_starttime
-	return fmt.Sprintf("%d:%06d", start.Sec, start.Usec), nil
+	return fmt.Sprintf("%d:%06d", start.Sec, start.Usec), strings.TrimSpace(string(rawComm)), nil
 }

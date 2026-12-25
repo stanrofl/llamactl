@@ -1109,6 +1109,7 @@ impl App {
     }
 
     pub fn paste(&mut self, text: &str) {
+        self.selection.cancel();
         if self.approval.is_some() || self.focused_tool.is_some() || self.theme_picker.is_some() {
             return;
         }
@@ -2173,5 +2174,53 @@ mod tests {
         assert!(app.completions().is_empty());
         app.key(key(KeyCode::Tab));
         assert!(!app.completions().is_empty());
+    }
+
+    #[test]
+    fn paste_cancels_active_transcript_mouse_drag() {
+        use crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
+        use ratatui::backend::TestBackend;
+        use ratatui::layout::Rect;
+        use ratatui::Terminal;
+
+        let mut app = App::new("local".into(), "bash".into());
+        let area = Rect::new(0, 0, 20, 4);
+        let mut terminal = Terminal::new(TestBackend::new(20, 4)).unwrap();
+        terminal
+            .draw(|frame| {
+                app.selection.render(
+                    frame,
+                    area,
+                    vec![ratatui::text::Line::raw("first")],
+                    0,
+                    vec![],
+                    vec![crate::tui::selection::CopyRow::Plain],
+                );
+            })
+            .unwrap();
+        app.selection.mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: 0,
+            row: 0,
+            modifiers: KeyModifiers::NONE,
+        });
+        app.paste("/h");
+        // If drag had remained active, Selection::render would keep the frozen "first" frame.
+        terminal
+            .draw(|frame| {
+                app.selection.render(
+                    frame,
+                    area,
+                    vec![ratatui::text::Line::raw("updated")],
+                    0,
+                    vec![],
+                    vec![crate::tui::selection::CopyRow::Plain],
+                );
+            })
+            .unwrap();
+        let row: String = (0..7)
+            .map(|x| terminal.backend().buffer()[(x, 0)].symbol())
+            .collect();
+        assert_eq!(row, "updated");
     }
 }

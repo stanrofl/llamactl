@@ -211,8 +211,7 @@ func updateSplashWithState(paths splashPaths, goos, goarch, commit string, runne
 				return fmt.Errorf("cannot update splash to commit %q: %s", commit, missingReason)
 			}
 			if brewInstalled {
-				fmt.Printf("%s%s; updating Homebrew splash (%s)...%s\n", terminal.ColorYellow, missingReason, splashBrewFormula, terminal.ColorReset)
-				return updateSplashHomebrew(brewPaths, runner)
+				return fmt.Errorf("cannot rebuild active source splash installation at %s: %s (install the missing build tools or remove the source checkout to use Homebrew splash)", paths.repoDir, missingReason)
 			}
 			return fmt.Errorf("cannot rebuild splash from source: %s", missingReason)
 		}

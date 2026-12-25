@@ -1060,6 +1060,7 @@ impl App {
         self.history_cursor = Some(next_idx);
         let value = self.input_history[next_idx].clone();
         self.set_input_text(&value);
+        self.completions_dismissed = true;
     }
 
     fn history_next(&mut self) {
@@ -1070,11 +1071,13 @@ impl App {
             self.history_cursor = None;
             let draft = std::mem::take(&mut self.history_draft);
             self.set_input_text(&draft);
+            self.completions_dismissed = true;
         } else {
             let next_idx = idx + 1;
             self.history_cursor = Some(next_idx);
             let value = self.input_history[next_idx].clone();
             self.set_input_text(&value);
+            self.completions_dismissed = true;
         }
     }
 
@@ -2095,5 +2098,44 @@ mod tests {
         assert_eq!(app.effective_theme(), ThemeName::Light);
         assert_eq!(app.key(key(KeyCode::Enter)), Action::Submit);
         assert_eq!(app.input_text(), "/theme light");
+    }
+
+    #[test]
+    fn input_history_traverses_slash_commands_and_file_mentions_without_getting_trapped() {
+        let mut app = App::new("local".into(), "bash".into());
+        app.workspace_files = vec!["Cargo.toml".into()];
+        for entry in ["first", "/help", "check @Cargo.toml"] {
+            app.set_input_text(entry);
+            app.take_input();
+        }
+
+        app.key(key(KeyCode::Up));
+        assert_eq!(app.input_text(), "check @Cargo.toml");
+        assert!(app.completions().is_empty());
+
+        app.key(key(KeyCode::Up));
+        assert_eq!(app.input_text(), "/help");
+        assert!(app.completions().is_empty());
+
+        app.key(key(KeyCode::Up));
+        assert_eq!(app.input_text(), "first");
+
+        app.key(key(KeyCode::Down));
+        assert_eq!(app.input_text(), "/help");
+        assert!(app.completions().is_empty());
+
+        app.key(key(KeyCode::Down));
+        assert_eq!(app.input_text(), "check @Cargo.toml");
+
+        app.key(key(KeyCode::Down));
+        assert_eq!(app.input_text(), "");
+
+        // Tab re-opens completions on a recalled slash command.
+        app.key(key(KeyCode::Up));
+        app.key(key(KeyCode::Up));
+        assert_eq!(app.input_text(), "/help");
+        assert!(app.completions().is_empty());
+        app.key(key(KeyCode::Tab));
+        assert!(!app.completions().is_empty());
     }
 }

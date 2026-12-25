@@ -2666,6 +2666,53 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn tui_resume_arrow_selection_opens_chosen_session_instead_of_latest() {
+        let temp = crate::test_support::TempWorkspace::new();
+        let sessions_dir = temp.0.join("sessions");
+
+        let mut named = Session::new("sys", ToolRegistry::default()).with_mode(AgentMode::Chat);
+        named.push_message(Message::User("named session chat".into()));
+        named
+            .save_as(&sessions_dir, "target", Some(&temp.0), Some("local"), false)
+            .unwrap();
+
+        let mut rolling = Session::new("sys", ToolRegistry::default())
+            .with_mode(AgentMode::Chat)
+            .with_persistence(
+                sessions_dir.clone(),
+                Some(temp.0.clone()),
+                Some("local".into()),
+            );
+        rolling.push_message(Message::User("latest session chat".into()));
+
+        let session = Arc::new(Mutex::new(Session::new("sys", ToolRegistry::default())));
+        let (agent, _) = idle_agent();
+        let mut state = test_state();
+        state.workspace.root = temp.0.clone();
+        state.sessions_dir = Some(sessions_dir);
+
+        let (sender, driver) = spawn_driver_with_state(agent, session, no_approvals(), state);
+        for character in "/resume ".chars() {
+            send_key(&sender, KeyCode::Char(character));
+        }
+        send_key(&sender, KeyCode::Down);
+        send_key(&sender, KeyCode::Enter);
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        send_key(&sender, KeyCode::Esc);
+
+        let app = tokio::time::timeout(Duration::from_secs(3), driver)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_eq!(app.session_name.as_deref(), Some("target"));
+        assert!(app
+            .entries
+            .iter()
+            .any(|e| e.kind == EntryKind::Status && e.text.contains("Resumed target")));
+    }
+
+    #[tokio::test]
     async fn retry_reruns_cancelled_and_failed_turns_with_original_snapshots() {
         let temp = crate::test_support::TempWorkspace::new();
         let file = temp.0.join("fixed.txt");

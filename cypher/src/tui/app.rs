@@ -417,10 +417,22 @@ impl App {
     fn reset_completions(&mut self) {
         self.completions_dismissed = false;
         self.accepted_theme_preview = None;
-        self.completion_index = if self.input_text() == "/theme " {
+        let text = self.input_text();
+        self.completion_index = if text == "/theme " {
             ThemeName::ALL
                 .iter()
                 .position(|&t| t == self.theme)
+                .unwrap_or(0)
+        } else if text.starts_with("/resume ") {
+            let completions = self.completions();
+            completions
+                .iter()
+                .position(|item| item.insertion == text)
+                .or_else(|| {
+                    completions
+                        .iter()
+                        .position(|item| item.insertion.eq_ignore_ascii_case(&text))
+                })
                 .unwrap_or(0)
         } else {
             0
@@ -940,7 +952,8 @@ impl App {
                         if !completions.is_empty() {
                             let idx = self.completion_index.min(completions.len() - 1);
                             let insertion = &completions[idx].insertion;
-                            if insertion.starts_with("/theme ") {
+                            if insertion.starts_with("/theme ") || insertion.starts_with("/resume ")
+                            {
                                 self.input.set_text(insertion);
                             }
                         }
@@ -2066,6 +2079,83 @@ mod tests {
         app.key(key(KeyCode::Tab));
         assert_eq!(app.input_text(), "/resume auth-refactor");
         assert!(app.completions().is_empty());
+    }
+
+    #[test]
+    fn resume_completions_submit_highlighted_preserve_exact_and_respect_esc() {
+        use std::path::PathBuf;
+
+        use crate::agent::session::SessionSummary;
+
+        let make_summary = |id: &str, created_at: u64, is_latest: bool| SessionSummary {
+            id: id.into(),
+            path: PathBuf::from(format!("/tmp/{id}.jsonl")),
+            created_at,
+            workspace: None,
+            model: Some("local".into()),
+            mode: Some(AgentMode::Agent),
+            message_count: 2,
+            preview: format!("preview {id}"),
+            is_latest,
+        };
+
+        let mut app = App::new("local".into(), "bash".into());
+        app.saved_sessions = vec![
+            make_summary("latest", 2, true),
+            make_summary("auth-refactor", 1, false),
+        ];
+
+        // Typing "/resume ", pressing Down, then Enter submits the highlighted session.
+        app.paste("/resume ");
+        app.key(key(KeyCode::Down));
+        assert_eq!(app.key(key(KeyCode::Enter)), Action::Submit);
+        assert_eq!(app.input_text(), "/resume auth-refactor");
+
+        // Completing "/res" with Tab leaves completions open; Down + Enter submits selected.
+        app.clear_input();
+        app.paste("/res");
+        app.key(key(KeyCode::Tab));
+        assert_eq!(app.input_text(), "/resume ");
+        app.key(key(KeyCode::Down));
+        assert_eq!(app.key(key(KeyCode::Enter)), Action::Submit);
+        assert_eq!(app.input_text(), "/resume auth-refactor");
+
+        // Dismissing with Esc prevents Enter from applying the previously highlighted session.
+        app.clear_input();
+        app.paste("/resume ");
+        app.key(key(KeyCode::Down));
+        assert_eq!(app.key(key(KeyCode::Esc)), Action::None);
+        assert_eq!(app.key(key(KeyCode::Enter)), Action::Submit);
+        assert_eq!(app.input_text(), "/resume ");
+
+        // Exact typed name stays selected even when a newer session contains it as a substring.
+        app.saved_sessions = vec![
+            make_summary("auth-refactor", 3, false),
+            make_summary("auth", 2, false),
+        ];
+        app.clear_input();
+        app.paste("/resume auth");
+        assert_eq!(app.completion_index, 1);
+        assert_eq!(app.key(key(KeyCode::Enter)), Action::Submit);
+        assert_eq!(app.input_text(), "/resume auth");
+
+        // Pressing Up from exact match selects the sibling session and submits it.
+        app.clear_input();
+        app.paste("/resume auth");
+        app.key(key(KeyCode::Up));
+        assert_eq!(app.key(key(KeyCode::Enter)), Action::Submit);
+        assert_eq!(app.input_text(), "/resume auth-refactor");
+
+        // Case-insensitive exact match works for reserved "latest".
+        app.saved_sessions = vec![
+            make_summary("latest-backup", 3, false),
+            make_summary("latest", 2, true),
+        ];
+        app.clear_input();
+        app.paste("/resume LATEST");
+        assert_eq!(app.completion_index, 1);
+        assert_eq!(app.key(key(KeyCode::Enter)), Action::Submit);
+        assert_eq!(app.input_text(), "/resume latest");
     }
 
     #[test]

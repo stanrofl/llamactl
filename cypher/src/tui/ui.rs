@@ -775,6 +775,11 @@ fn draw_completions(
         .is_some_and(|item| item.insertion.starts_with("/theme "))
     {
         " Theme · ↑↓ preview · Enter apply · Esc revert "
+    } else if items
+        .first()
+        .is_some_and(|item| item.insertion.starts_with("/resume "))
+    {
+        " Resume · ↑↓ select · Enter open · Tab complete "
     } else {
         " ↑↓ select · Tab complete "
     };
@@ -3136,6 +3141,47 @@ mod tests {
         terminal.draw(|frame| draw(frame, &mut app)).unwrap();
         assert_eq!(terminal.backend().buffer()[(1, 0)].fg, Color::Cyan);
         assert!(!screen(&terminal).contains("Theme · ↑↓ preview"));
+    }
+
+    #[test]
+    fn resume_completion_popup_shows_enter_open_hint() {
+        use std::path::PathBuf;
+
+        use crate::agent::session::SessionSummary;
+
+        let mut app = App::new("local".into(), "bash".into());
+        app.saved_sessions = vec![
+            SessionSummary {
+                id: "latest".into(),
+                path: PathBuf::from("/tmp/latest.jsonl"),
+                created_at: 2,
+                workspace: None,
+                model: Some("local".into()),
+                mode: Some(AgentMode::Agent),
+                message_count: 2,
+                preview: "In progress".into(),
+                is_latest: true,
+            },
+            SessionSummary {
+                id: "target".into(),
+                path: PathBuf::from("/tmp/target.jsonl"),
+                created_at: 1,
+                workspace: None,
+                model: Some("local".into()),
+                mode: Some(AgentMode::Agent),
+                message_count: 2,
+                preview: "Saved work".into(),
+                is_latest: false,
+            },
+        ];
+        app.paste("/resume ");
+        let mut terminal = Terminal::new(TestBackend::new(80, 16)).unwrap();
+        terminal.draw(|frame| draw(frame, &mut app)).unwrap();
+        let rendered = screen(&terminal);
+        assert!(
+            rendered.contains("Resume · ↑↓ select · Enter open · Tab complete"),
+            "{rendered}"
+        );
     }
 
     #[test]

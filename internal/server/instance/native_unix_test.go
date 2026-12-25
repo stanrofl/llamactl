@@ -257,3 +257,86 @@ func TestNativeUnixForceTerminateKillsProcessGroup(t *testing.T) {
 		t.Fatal("non-leader process did not exit after force terminateProcess")
 	}
 }
+
+func TestLaunchForegroundForwardsSIGTERMToChild(t *testing.T) {
+	if scriptPath := os.Getenv("LLAMACTL_TEST_FOREGROUND_SIGTERM_SCRIPT"); scriptPath != "" {
+		if err := LaunchForegroundForEngine("llama.cpp", scriptPath, nil); err != nil {
+			fmt.Fprintf(os.Stderr, "LaunchForegroundForEngine failed: %v\n", err)
+			os.Exit(2)
+		}
+		os.Exit(0)
+	}
+
+	dir := t.TempDir()
+	pidFile := filepath.Join(dir, "child.pid")
+	scriptPath := filepath.Join(dir, "fake-server.sh")
+	script := fmt.Sprintf("#!/bin/sh\necho $$ > '%s'\ntrap 'exit 0' TERM\nprintf 'ready\\n'\nsleep 60 &\nchild=$!\ntrap 'kill $child 2>/dev/null || true; exit 0' TERM\nwait $child\n", pidFile)
+	if err := os.WriteFile(scriptPath, []byte(script), 0755); err != nil {
+		t.Fatal(err)
+	}
+
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	cmd := exec.Command(exe, "-test.run=^TestLaunchForegroundForwardsSIGTERMToChild$")
+	cmd.Env = append(os.Environ(), "LLAMACTL_TEST_FOREGROUND_SIGTERM_SCRIPT="+scriptPath)
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	exited := make(chan error, 1)
+	go func() { exited <- cmd.Wait() }()
+	t.Cleanup(func() {
+		if cmd.Process != nil {
+			_ = unix.Kill(-cmd.Process.Pid, unix.SIGKILL)
+		}
+	})
+
+	reader := bufio.NewReader(stdout)
+	for {
+		line, err := reader.ReadString('\n')
+		if err != nil {
+			t.Fatalf("failed reading ready line: %v", err)
+		}
+		if strings.TrimSpace(line) == "ready" {
+			break
+		}
+	}
+	rawPID, err := os.ReadFile(pidFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	childPID, err := strconv.Atoi(strings.TrimSpace(string(rawPID)))
+	if err != nil || childPID <= 0 {
+		t.Fatalf("invalid child PID %q: %v", string(rawPID), err)
+	}
+
+	if err := cmd.Process.Signal(syscall.SIGTERM); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case err := <-exited:
+		if err != nil {
+			t.Fatalf("foreground helper exited with error: %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("foreground helper did not exit after SIGTERM")
+	}
+
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		err := unix.Kill(childPID, 0)
+		if errors.Is(err, unix.ESRCH) {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("child PID %d survived SIGTERM forwarded by LaunchForegroundForEngine (kill 0 err=%v)", childPID, err)
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+}

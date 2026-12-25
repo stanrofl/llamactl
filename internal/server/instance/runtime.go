@@ -319,11 +319,32 @@ func LaunchForegroundForEngine(selectedEngine, binary string, args []string) err
 	cmd.Stdout = os.Stdout
 	cmd.Stderr = os.Stderr
 
-	sigCh := make(chan os.Signal, 1)
-	signal.Notify(sigCh, os.Interrupt)
-	defer signal.Stop(sigCh)
+	if err := cmd.Start(); err != nil {
+		return fmt.Errorf("failed to start %s: %w", label, err)
+	}
 
-	if err := cmd.Run(); err != nil {
+	sigCh := make(chan os.Signal, 1)
+	signal.Notify(sigCh, foregroundSignals()...)
+	done := make(chan struct{})
+	forwardDone := make(chan struct{})
+	go func() {
+		defer close(forwardDone)
+		for {
+			select {
+			case sig := <-sigCh:
+				forwardForegroundSignal(cmd.Process, sig)
+			case <-done:
+				return
+			}
+		}
+	}()
+
+	err := cmd.Wait()
+	signal.Stop(sigCh)
+	close(done)
+	<-forwardDone
+
+	if err != nil {
 		exitErr, ok := err.(*exec.ExitError)
 		if !ok {
 			return fmt.Errorf("failed to start %s: %w", label, err)

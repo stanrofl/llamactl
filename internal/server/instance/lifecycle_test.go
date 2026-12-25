@@ -363,6 +363,33 @@ func TestFailedBackgroundLaunchAndEarlyExitCleanupState(t *testing.T) {
 	}
 }
 
+func TestStartBackgroundDeferredWaitReapsEarlyExit(t *testing.T) {
+	useTempHome(t)
+	port := freeTestPort(t)
+	launch, err := startBackgroundForEngine(testBinary(t), helperArgs("exit", port, ""), LaunchOptions{Port: port})
+	if err != nil {
+		if ref := readTestInstance(t, port); ref != nil {
+			t.Fatalf("failed start left state after error %v", err)
+		}
+		return
+	}
+	select {
+	case waitErr := <-launch.exited:
+		if waitErr == nil {
+			t.Fatal("expected non-zero exit error from helper")
+		}
+	case <-time.After(5 * time.Second):
+		_ = terminateProcess(launch.state.PID, launch.state.Identity, true)
+		t.Fatal("timed out waiting for early-exit helper to be reaped")
+	}
+	if err := cleanupInstance(launch.ref()); err != nil {
+		t.Fatalf("cleanup failed: %v", err)
+	}
+	if ref := readTestInstance(t, port); ref != nil {
+		t.Fatal("early exit left state after cleanup")
+	}
+}
+
 func TestLegacyInstanceIsPortMatched(t *testing.T) {
 	for _, legacyPort := range []int{8888, freeTestPort(t)} {
 		t.Run(strconv.Itoa(legacyPort), func(t *testing.T) {

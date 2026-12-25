@@ -58,16 +58,15 @@ func startBackgroundForEngine(binary string, args []string, opts LaunchOptions) 
 		if err := cmd.Start(); err != nil {
 			return fmt.Errorf("launch %s: %w", label, err)
 		}
-		exited := make(chan error, 1)
-		go func() { exited <- cmd.Wait() }()
 		rollback := func(cause error) error {
 			if killErr := killLaunchedProcess(cmd); killErr != nil {
 				return errors.Join(cause, fmt.Errorf("could not terminate child PID %d; it may still be running: %w", cmd.Process.Pid, killErr))
 			}
-			// Wait reaps the child. Its exit status is expected after rollback.
-			<-exited
+			// Reap the child synchronously before returning so its PID is not leaked as a zombie.
+			_ = cmd.Wait()
 			return cause
 		}
+		// Keep the child unreaped until identity capture and state persistence finish so its PID cannot be reused.
 		identity, err := inspectProcess(cmd.Process.Pid)
 		if err != nil {
 			return rollback(fmt.Errorf("capture %s identity: %w", label, err))
@@ -77,7 +76,7 @@ func startBackgroundForEngine(binary string, args []string, opts LaunchOptions) 
 				Version: 1, Engine: normalizedEngine(opts.Engine), Port: opts.Port, Model: opts.Model, ContextSize: opts.CtxSize, PID: cmd.Process.Pid, Identity: identity,
 				Token: token, Status: "running",
 			},
-			path: path, exited: exited,
+			path: path,
 		}
 		if err := saveState(launch.ref()); err != nil {
 			rollbackErr := rollback(err)
@@ -90,6 +89,9 @@ func startBackgroundForEngine(binary string, args []string, opts LaunchOptions) 
 			}
 			return rollbackErr
 		}
+		exited := make(chan error, 1)
+		go func() { exited <- cmd.Wait() }()
+		launch.exited = exited
 		return nil
 	})
 	return launch, err

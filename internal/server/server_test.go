@@ -1,6 +1,7 @@
 package server
 
 import (
+	"errors"
 	"io"
 	"os"
 	"path/filepath"
@@ -768,5 +769,46 @@ func TestValidateLoraForEngineAllowsHFRefsWhenLocalPathComponentIsFile(t *testin
 	err = validateLoraForEngine(EngineLlamaCPP, "org/adapter")
 	if err == nil || !strings.Contains(err.Error(), "Hugging Face") {
 		t.Fatalf("expected llama.cpp HF error, got %v", err)
+	}
+}
+
+func TestUpdateEngineAllHandlesSingleAndDualEngineInstalls(t *testing.T) {
+	run := func(llamaInst, splashInst bool, backend string, llamaErr error) (calledLlama, calledSplash bool, err error) {
+		deps := updateDeps{
+			llamaInstalled: func() bool { return llamaInst },
+			updateLlama: func(string, string, *int) error {
+				calledLlama = true
+				return llamaErr
+			},
+			splashInstalled: func() bool { return splashInst },
+			updateSplash: func(string) error {
+				calledSplash = true
+				return nil
+			},
+		}
+		err = updateWithDeps("all", backend, "", nil, deps)
+		return calledLlama, calledSplash, err
+	}
+
+	// Splash-only succeeds and updates only Splash.
+	if cl, cs, err := run(false, true, "", nil); err != nil || cl || !cs {
+		t.Fatalf("splash-only: calledLlama=%t calledSplash=%t err=%v", cl, cs, err)
+	}
+	// llama.cpp-only succeeds and updates only llama.cpp.
+	if cl, cs, err := run(true, false, "", nil); err != nil || !cl || cs {
+		t.Fatalf("llama-only: calledLlama=%t calledSplash=%t err=%v", cl, cs, err)
+	}
+	// Dual install updates both.
+	if cl, cs, err := run(true, true, "", nil); err != nil || !cl || !cs {
+		t.Fatalf("dual: calledLlama=%t calledSplash=%t err=%v", cl, cs, err)
+	}
+	// Splash-only with --backend still invokes updateLlama and returns its error.
+	sentinel := errors.New("not installed")
+	if cl, cs, err := run(false, true, "metal", sentinel); !errors.Is(err, sentinel) || !cl || cs {
+		t.Fatalf("splash-only with backend: calledLlama=%t calledSplash=%t err=%v", cl, cs, err)
+	}
+	// Neither installed invokes updateLlama and returns its error.
+	if cl, cs, err := run(false, false, "", sentinel); !errors.Is(err, sentinel) || !cl || cs {
+		t.Fatalf("neither installed: calledLlama=%t calledSplash=%t err=%v", cl, cs, err)
 	}
 }

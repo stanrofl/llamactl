@@ -252,8 +252,24 @@ func Install(engine, backend string) error {
 	}
 }
 
+type updateDeps struct {
+	llamaInstalled  func() bool
+	updateLlama     func(backend, commit string, buildNumber *int) error
+	splashInstalled func() bool
+	updateSplash    func(commit string) error
+}
+
 // Update rebuilds the requested inference engine from its default branch or selected revision.
 func Update(engine, backend, commit string, buildNumber *int) error {
+	return updateWithDeps(engine, backend, commit, buildNumber, updateDeps{
+		llamaInstalled:  llamacpp.IsInstalled,
+		updateLlama:     llamacpp.Update,
+		splashInstalled: splash.IsInstalled,
+		updateSplash:    splash.Update,
+	})
+}
+
+func updateWithDeps(engine, backend, commit string, buildNumber *int, deps updateDeps) error {
 	engine = strings.TrimSpace(engine)
 	backend = strings.TrimSpace(backend)
 	commit = strings.TrimSpace(commit)
@@ -269,20 +285,20 @@ func Update(engine, backend, commit string, buildNumber *int) error {
 	switch engine {
 	case "":
 		if backend != "" || commit != "" || buildNumber != nil {
-			return llamacpp.Update(backend, commit, buildNumber)
+			return deps.updateLlama(backend, commit, buildNumber)
 		}
-		llamaInstalled := llamacpp.IsInstalled()
-		splashInstalled := splash.IsInstalled()
+		llamaInstalled := deps.llamaInstalled()
+		splashInstalled := deps.splashInstalled()
 		if !llamaInstalled && !splashInstalled {
-			return llamacpp.Update("", "", nil)
+			return deps.updateLlama("", "", nil)
 		}
 		if llamaInstalled {
-			if err := llamacpp.Update("", "", nil); err != nil {
+			if err := deps.updateLlama("", "", nil); err != nil {
 				return err
 			}
 		}
 		if splashInstalled {
-			if err := splash.Update(""); err != nil {
+			if err := deps.updateSplash(""); err != nil {
 				return err
 			}
 		}
@@ -291,20 +307,27 @@ func Update(engine, backend, commit string, buildNumber *int) error {
 		if commit != "" || buildNumber != nil {
 			return fmt.Errorf("--commit and --build require --engine %s or --engine %s", EngineLlamaCPP, EngineSplash)
 		}
-		if err := llamacpp.Update(backend, "", nil); err != nil {
-			return err
+		llamaInstalled := deps.llamaInstalled()
+		splashInstalled := deps.splashInstalled()
+		if !llamaInstalled && !splashInstalled {
+			return deps.updateLlama(backend, "", nil)
 		}
-		if splash.IsInstalled() {
-			return splash.Update("")
+		if llamaInstalled || backend != "" {
+			if err := deps.updateLlama(backend, "", nil); err != nil {
+				return err
+			}
+		}
+		if splashInstalled {
+			return deps.updateSplash("")
 		}
 		return nil
 	case EngineLlamaCPP:
-		return llamacpp.Update(backend, commit, buildNumber)
+		return deps.updateLlama(backend, commit, buildNumber)
 	case EngineSplash:
 		if buildNumber != nil {
 			return fmt.Errorf("--build is only supported when updating %s", EngineLlamaCPP)
 		}
-		return splash.Update(commit)
+		return deps.updateSplash(commit)
 	default:
 		return fmt.Errorf("invalid engine %q. Must be one of: %s, all", engine, strings.Join(SupportedEngines(), ", "))
 	}

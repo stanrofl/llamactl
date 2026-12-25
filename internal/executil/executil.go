@@ -23,7 +23,16 @@ func ExecuteCommand(name string, args ...string) error {
 }
 
 func ExecuteCommandOutput(name string, args ...string) (string, error) {
-	output, err := exec.Command(name, args...).CombinedOutput()
+	output, err := exec.Command(name, args...).Output()
+	if err != nil {
+		var exitErr *exec.ExitError
+		if errors.As(err, &exitErr) && len(exitErr.Stderr) > 0 {
+			if len(output) == 0 {
+				return string(exitErr.Stderr), err
+			}
+			return string(output) + "\n" + string(exitErr.Stderr), err
+		}
+	}
 	return string(output), err
 }
 

@@ -216,7 +216,7 @@ func readSplashVersion(inst splashInstallation) (string, error) {
 	switch inst.kind {
 	case installKindSource:
 		if inst.repoDir != "" {
-			if commitOut, gitErr := exec.Command("git", "-C", inst.repoDir, "rev-parse", "--short", "HEAD").CombinedOutput(); gitErr == nil {
+			if commitOut, gitErr := exec.Command("git", "-C", inst.repoDir, "rev-parse", "--short", "HEAD").Output(); gitErr == nil {
 				if commit := strings.TrimSpace(string(commitOut)); commit != "" {
 					version = fmt.Sprintf("%s (%s)", version, commit)
 				}

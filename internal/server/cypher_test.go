@@ -671,3 +671,31 @@ func TestResolveCypherBinaryMissingErrorHint(t *testing.T) {
 		t.Fatalf("error %q does not mention %q", msg, cypherBuildCommand())
 	}
 }
+
+func TestCypherFlagScannersSkipOptionValues(t *testing.T) {
+	if isCypherMetaCommand([]string{"--system-prompt", "-h", "task"}) {
+		t.Fatal("expected -h value for --system-prompt not to be treated as help flag")
+	}
+	if isCypherMetaCommand([]string{"--system-prompt", "--list-sessions", "task"}) {
+		t.Fatal("expected --list-sessions value for --system-prompt not to be treated as meta command")
+	}
+	if hasCypherFlag([]string{"--system-prompt", "--mode", "write"}, "--mode") {
+		t.Fatal("expected --mode value for --system-prompt not to be treated as --mode flag")
+	}
+	if !hasCypherFlag([]string{"--system-prompt=--mode", "--mode", "agent"}, "--mode") {
+		t.Fatal("expected explicit --mode flag after inline --system-prompt= to be detected")
+	}
+	args := buildCypherArgs(
+		CypherParams{
+			Server: CLIParams{Type: "writing", Port: 8888},
+			Args:   []string{"--system-prompt", "--mode", "write"},
+		},
+		"qwen",
+		"",
+		false,
+		0,
+	)
+	if !hasArgPair(args, "--mode", "chat") {
+		t.Fatalf("expected --mode chat to be injected for writing profile, got %v", args)
+	}
+}

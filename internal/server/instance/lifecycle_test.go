@@ -858,3 +858,47 @@ func TestWaitUntilInstanceReadyStates(t *testing.T) {
 		t.Fatalf("expected exited error, got %v", err)
 	}
 }
+
+func TestWaitUntilInstanceReadyDetectsReplacementWithEmptyToken(t *testing.T) {
+	home := useTempHome(t)
+	port := freeTestPort(t)
+	stateDirPath := filepath.Join(home, ".llamactl")
+	if err := os.MkdirAll(stateDirPath, 0700); err != nil {
+		t.Fatal(err)
+	}
+
+	// Copy the test binary as "llama-server" so legacy Version 0 matching recognizes it.
+	fakeBinary := filepath.Join(t.TempDir(), "llama-server")
+	copyTestBinary(t, fakeBinary)
+	loading := startTestServer(t, fakeBinary, "loading", port, "legacy-1")
+	t.Cleanup(func() {
+		_ = terminateProcess(loading.state.PID, loading.state.Identity, true)
+		<-loading.exited
+	})
+	// Replace the v1 state record with a legacy two-line PID file (Version 0, empty Token).
+	if err := removeState(loading.path); err != nil {
+		t.Fatal(err)
+	}
+	legacyPath := filepath.Join(stateDirPath, pidFileName)
+	if err := os.WriteFile(legacyPath, []byte(fmt.Sprintf("%d\n%d\n", loading.state.PID, port)), 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	// Start a separate replacement process and swap the legacy PID file while waiting.
+	replacement := startTestServer(t, fakeBinary, "loading", freeTestPort(t), "legacy-2")
+	t.Cleanup(func() {
+		_ = terminateProcess(replacement.state.PID, replacement.state.Identity, true)
+		<-replacement.exited
+	})
+	go func() {
+		time.Sleep(80 * time.Millisecond)
+		_ = withStateLock(func(string) error {
+			return os.WriteFile(legacyPath, []byte(fmt.Sprintf("%d\n%d\n", replacement.state.PID, port)), 0600)
+		})
+	}()
+
+	err := waitUntilInstanceReady(context.Background(), port, "", 25*time.Millisecond)
+	if err == nil || !strings.Contains(err.Error(), "stopped or replaced") {
+		t.Fatalf("expected stopped or replaced error for empty-token wait, got %v", err)
+	}
+}

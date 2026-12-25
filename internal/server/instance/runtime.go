@@ -165,6 +165,10 @@ func waitUntilInstanceReady(ctx context.Context, port int, expectedToken string,
 	if pollInterval <= 0 {
 		pollInterval = readyPollInterval
 	}
+	var hasInitial bool
+	var initialPID int
+	var initialToken string
+	var initialIdentity processIdentity
 	inspectWaitingInstance := func() (instanceState, error) {
 		var state instanceState
 		err := withStateLock(func(dir string) error {
@@ -178,11 +182,22 @@ func waitUntilInstanceReady(ctx context.Context, port int, expectedToken string,
 			if existing.state.Status == "stopping" {
 				return fmt.Errorf("instance on port %d is stopping", port)
 			}
-			if _, err := matchingProcess(existing.state); err != nil {
+			matchedIdentity, err := matchingProcess(existing.state)
+			if err != nil {
 				if errors.Is(err, errProcessNotFound) {
 					return fmt.Errorf("%s on port %d exited before becoming ready", serverLabel(existing.state.Engine), port)
 				}
 				return fmt.Errorf("inspect instance on port %d: %w", port, err)
+			}
+			if hasInitial {
+				if existing.state.PID != initialPID || existing.state.Token != initialToken || !sameProcessIdentity(initialIdentity, matchedIdentity) {
+					return fmt.Errorf("instance on port %d was stopped or replaced while waiting for readiness", port)
+				}
+			} else {
+				hasInitial = true
+				initialPID = existing.state.PID
+				initialToken = existing.state.Token
+				initialIdentity = matchedIdentity
 			}
 			state = existing.state
 			return nil

@@ -289,6 +289,8 @@ async fn run_with(args: Args) -> Result<u8> {
     }
 
     let explicit_mode = args.mode;
+    let explicit_preset = args.preset.clone();
+    let explicit_system_prompt = args.system_prompt.clone();
     let task = args.task;
     let config = Config::load(
         args.config.as_deref(),
@@ -315,10 +317,10 @@ async fn run_with(args: Args) -> Result<u8> {
     let model = config.llm.model.clone();
     let provider = Arc::new(ChatCompletionsProvider::new(
         &config.llm.base_url,
-        config.llm.api_key,
+        config.llm.api_key.clone(),
         Duration::from_secs(config.llm.idle_timeout),
     )?);
-    let mut agent = Agent::new(provider, config.llm.model, config.agent.max_iterations)
+    let mut agent = Agent::new(provider, model.clone(), config.agent.max_iterations)
         .with_context_window(config.llm.context_window);
     if let Some(budget) = config.agent.max_history_bytes {
         agent = agent.with_history_budget(budget);
@@ -335,10 +337,13 @@ async fn run_with(args: Args) -> Result<u8> {
             ToolRegistry::default(),
             Some(&config.agent.system_prompt),
         )?;
-        if let Some(mode) = explicit_mode {
-            loaded.set_mode(mode);
-            loaded.sync_default_system_prompt(mode);
-        }
+        apply_resume_overrides(
+            &mut loaded,
+            &config,
+            explicit_mode,
+            explicit_preset.as_deref(),
+            explicit_system_prompt.as_deref(),
+        );
         loaded
     } else {
         let session = Session::new(config.agent.system_prompt, ToolRegistry::default())
@@ -503,6 +508,32 @@ impl Approver for TerminalApprover {
             let _ = answer.send(decision);
         });
         reply.await.unwrap_or(ApprovalDecision::Deny)
+    }
+}
+
+fn apply_resume_overrides(
+    session: &mut Session,
+    config: &Config,
+    explicit_mode: Option<AgentMode>,
+    explicit_preset: Option<&str>,
+    explicit_system_prompt: Option<&str>,
+) {
+    if let Some(preset_name) = explicit_preset {
+        if let Some(preset) = config.resolve_preset(preset_name) {
+            if let Some(preset_mode) = preset.mode {
+                session.set_mode(preset_mode);
+            }
+            session.set_system_prompt(preset.system_prompt.clone());
+        }
+    }
+    if let Some(mode) = explicit_mode {
+        session.set_mode(mode);
+        if explicit_preset.is_none() && explicit_system_prompt.is_none() {
+            session.sync_default_system_prompt(mode);
+        }
+    }
+    if let Some(prompt) = explicit_system_prompt {
+        session.set_system_prompt(prompt.to_owned());
     }
 }
 
@@ -1182,5 +1213,65 @@ mod tests {
             String::from_utf8(stderr).unwrap(),
             "[warning] save failed\n"
         );
+    }
+
+    #[test]
+    fn apply_resume_overrides_respects_preset_mode_and_system_prompt() {
+        use super::{apply_resume_overrides, AgentMode, Overrides};
+
+        let config = Config::load(
+            None,
+            Overrides {
+                model: Some("local".into()),
+                ..Overrides::default()
+            },
+        )
+        .unwrap();
+        let writing_prompt = config
+            .resolve_preset("writing")
+            .unwrap()
+            .system_prompt
+            .clone();
+
+        // No overrides keep the resumed session's mode and prompt.
+        let mut s =
+            Session::new("saved prompt", ToolRegistry::default()).with_mode(AgentMode::Agent);
+        apply_resume_overrides(&mut s, &config, None, None, None);
+        assert_eq!(s.mode(), AgentMode::Agent);
+        assert_eq!(s.system_prompt(), Some("saved prompt"));
+
+        // --preset writing updates both mode and system prompt.
+        let mut s =
+            Session::new("saved prompt", ToolRegistry::default()).with_mode(AgentMode::Agent);
+        apply_resume_overrides(&mut s, &config, None, Some("writing"), None);
+        assert_eq!(s.mode(), AgentMode::Chat);
+        assert_eq!(s.system_prompt(), Some(writing_prompt.as_str()));
+
+        // --system-prompt overrides prompt while keeping saved mode.
+        let mut s =
+            Session::new("saved prompt", ToolRegistry::default()).with_mode(AgentMode::Chat);
+        apply_resume_overrides(&mut s, &config, None, None, Some("custom"));
+        assert_eq!(s.mode(), AgentMode::Chat);
+        assert_eq!(s.system_prompt(), Some("custom"));
+
+        // --mode chat --system-prompt "custom" does not overwrite "custom" with the default chat prompt.
+        let mut s =
+            Session::new("saved prompt", ToolRegistry::default()).with_mode(AgentMode::Agent);
+        apply_resume_overrides(&mut s, &config, Some(AgentMode::Chat), None, Some("custom"));
+        assert_eq!(s.mode(), AgentMode::Chat);
+        assert_eq!(s.system_prompt(), Some("custom"));
+
+        // --preset writing --mode agent applies writing's prompt and overrides mode to Agent.
+        let mut s =
+            Session::new("saved prompt", ToolRegistry::default()).with_mode(AgentMode::Chat);
+        apply_resume_overrides(
+            &mut s,
+            &config,
+            Some(AgentMode::Agent),
+            Some("writing"),
+            None,
+        );
+        assert_eq!(s.mode(), AgentMode::Agent);
+        assert_eq!(s.system_prompt(), Some(writing_prompt.as_str()));
     }
 }

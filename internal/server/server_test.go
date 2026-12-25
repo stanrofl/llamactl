@@ -301,23 +301,22 @@ func TestBuildArgsSupportsLlamaCPPKVCacheOverrides(t *testing.T) {
 }
 
 func TestBuildArgsScopesSpeculativeDecodingToProfiles(t *testing.T) {
-	mtpArgs := buildArgsForConfig(modelConfigs["voice"], 4096, 0.7, 9000, "", "", false, false, "")
-	if !hasArgPair(mtpArgs, "--spec-type", "draft-mtp") || !hasArgPair(mtpArgs, "--spec-draft-n-max", "2") {
-		t.Fatalf("expected MTP flags for voice profile: %v", mtpArgs)
+	for _, profile := range []string{"thinking", "voice"} {
+		mtpArgs := buildArgsForConfig(modelConfigs[profile], 4096, 0.7, 9000, "", "", false, false, "")
+		if !hasArgPair(mtpArgs, "--spec-type", "draft-mtp") || !hasArgPair(mtpArgs, "--spec-draft-n-max", "2") {
+			t.Fatalf("expected MTP flags for %s profile: %v", profile, mtpArgs)
+		}
+		if hasArg(mtpArgs, "--spec-draft-hf") {
+			t.Fatalf("did not expect --spec-draft-hf for %s profile: %v", profile, mtpArgs)
+		}
 	}
 
-	for _, profile := range []string{"agentic", "thinking"} {
-		dflash2Args := buildArgsForConfig(modelConfigs[profile], 4096, 1.0, 9000, "", "", false, false, "")
-		if !hasArgPair(dflash2Args, "--spec-type", "draft-dflash2") || !hasArgPair(dflash2Args, "--spec-draft-n-max", "15") {
-			t.Fatalf("expected DFlash2 flags for %s profile: %v", profile, dflash2Args)
-		}
-		if profile == "thinking" {
-			if !hasArgPair(dflash2Args, "--spec-draft-hf", modelConfigs["thinking"].SDModel) {
-				t.Fatalf("expected configured DFlash2 draft model for thinking profile: %v", dflash2Args)
-			}
-		} else if hasArg(dflash2Args, "--spec-draft-hf") {
-			t.Fatalf("did not expect --spec-draft-hf for %s profile: %v", profile, dflash2Args)
-		}
+	agenticArgs := buildArgsForConfig(modelConfigs["agentic"], 4096, 1.0, 9000, "", "", false, false, "")
+	if !hasArgPair(agenticArgs, "--spec-type", "draft-dflash2") || !hasArgPair(agenticArgs, "--spec-draft-n-max", "15") {
+		t.Fatalf("expected DFlash2 flags for agentic profile: %v", agenticArgs)
+	}
+	if hasArg(agenticArgs, "--spec-draft-hf") {
+		t.Fatalf("did not expect --spec-draft-hf for agentic profile: %v", agenticArgs)
 	}
 
 	writingArgs := buildArgsForConfig(modelConfigs["writing"], 4096, 1.0, 9000, "", "", false, false, "")
@@ -366,7 +365,7 @@ func TestPrintRuntimeInfoIncludesVersionAndFlags(t *testing.T) {
 func TestPresetEngineAssignments(t *testing.T) {
 	wantPreferSplash := map[string]bool{
 		"agentic":  true,
-		"thinking": true,
+		"thinking": false,
 		"voice":    false,
 		"writing":  false,
 	}
@@ -511,10 +510,10 @@ func TestBuildSplashArgsForConfig(t *testing.T) {
 		}
 	}
 
-	thinkingArgs := buildSplashArgsForConfig(modelConfigs["thinking"], 262144, 1.0, 8888, "", "", false, false)
+	defaultSplashArgs := buildSplashArgsForConfig(ModelConfig{Model: "org/model", Splash: &SplashConfig{}}, 262144, 1.0, 8888, "", "", false, false)
 	for _, splashFlag := range []string{"--kv-format", "--cached-states", "--activations", "--disable-ane"} {
-		if hasArg(thinkingArgs, splashFlag) {
-			t.Errorf("did not expect %s when Splash overrides are unset: %v", splashFlag, thinkingArgs)
+		if hasArg(defaultSplashArgs, splashFlag) {
+			t.Errorf("did not expect %s when Splash overrides are unset: %v", splashFlag, defaultSplashArgs)
 		}
 	}
 

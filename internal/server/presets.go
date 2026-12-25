@@ -66,17 +66,15 @@ var modelConfigs = map[string]ModelConfig{
 		},
 	},
 	"thinking": {
-		Model:       "spellbreak/Muse-Glimmer-1.5-30B-uncensored-GGUF:Q4_K_M",
+		Model:       "synthetic0x/NemoChonk-Nano-95B-A7B-Heretic-GGUF:MXFP4_MOE",
 		ContextSize: defaultContextSize,
 		Temperature: defaultTemperature,
-		TopK:        intPtr(64),
-		TopP:        floatPtr(0.95),
-		MinP:        floatPtr(0.0),
-		SpecDecode:  "DFlash2",
-		SDModel:     "meta-models/Muse-Glimmer-1.5-30B-GGUF:INT4-Q4_K",
+		TopK:        intPtr(0),
+		TopP:        floatPtr(1.0),
+		MinP:        floatPtr(0.005),
+		SpecDecode:  "MTP",
 		LoadMode:    "mlock",
 		LazyMode:    "off",
-		Splash:      &SplashConfig{}, // use Splash defaults on Apple Silicon
 	},
 	"writing": {
 		Model:          "llmfan46/gemma-4-Ortenzya-The-Creative-Wordsmith-31B-it-uncensored-heretic-GGUF:Q4_K_M",

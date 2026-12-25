@@ -477,3 +477,30 @@ func TestFindInstalledSplashRejectsArtifactsWithoutGitCheckout(t *testing.T) {
 		t.Fatalf("expected empty installation on error, got %+v", inst)
 	}
 }
+
+func TestSplashVersionArgsUsesDashBForHomebrew(t *testing.T) {
+	brewWithPrefix := splashInstallation{
+		kind:           installKindHomebrew,
+		launcherScript: "/opt/homebrew/opt/splash/launcher.py",
+		prefixArgs:     []string{"-B", "-u", "/opt/homebrew/opt/splash/launcher.py"},
+	}
+	if got, want := splashVersionArgs(brewWithPrefix), []string{"-B", "-u", "/opt/homebrew/opt/splash/launcher.py", "--version"}; !reflect.DeepEqual(got, want) {
+		t.Fatalf("splashVersionArgs(brewWithPrefix) = %v, want %v", got, want)
+	}
+
+	brewNoPrefix := splashInstallation{
+		kind:           installKindHomebrew,
+		launcherScript: "/opt/homebrew/opt/splash/launcher.py",
+	}
+	if got, want := splashVersionArgs(brewNoPrefix), []string{"-B", "/opt/homebrew/opt/splash/launcher.py", "--version"}; !reflect.DeepEqual(got, want) {
+		t.Fatalf("splashVersionArgs(brewNoPrefix) = %v, want %v", got, want)
+	}
+
+	source := splashInstallation{
+		kind:           installKindSource,
+		launcherScript: "/tmp/splash/launcher.py",
+	}
+	if got, want := splashVersionArgs(source), []string{"/tmp/splash/launcher.py", "--version"}; !reflect.DeepEqual(got, want) {
+		t.Fatalf("splashVersionArgs(source) = %v, want %v", got, want)
+	}
+}

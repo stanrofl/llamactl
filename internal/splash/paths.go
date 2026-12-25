@@ -206,8 +206,18 @@ func IsInstalled() bool {
 	return err == nil
 }
 
+func splashVersionArgs(inst splashInstallation) []string {
+	if len(inst.prefixArgs) > 0 {
+		return append(append([]string(nil), inst.prefixArgs...), "--version")
+	}
+	if inst.kind == installKindHomebrew {
+		return []string{"-B", inst.launcherScript, "--version"}
+	}
+	return []string{inst.launcherScript, "--version"}
+}
+
 func readSplashVersion(inst splashInstallation) (string, error) {
-	cmd := exec.Command(inst.pythonBinary, inst.launcherScript, "--version")
+	cmd := exec.Command(inst.pythonBinary, splashVersionArgs(inst)...)
 	output, err := cmd.CombinedOutput()
 	if err != nil {
 		return "", err

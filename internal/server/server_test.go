@@ -124,7 +124,7 @@ func TestBuildArgsUsesConfiguredLoadMode(t *testing.T) {
 	for modelType, want := range map[string]string{
 		"voice":    "mlock",
 		"agentic":  "mlock",
-		"thinking": "mlock",
+		"thinking": "mmap",
 		"writing":  "mlock",
 	} {
 		args := buildArgsForConfig(modelConfigs[modelType], 4096, 0.7, 9000, "", "", false, false, "")
@@ -138,7 +138,7 @@ func TestBuildArgsUsesConfiguredLazyMode(t *testing.T) {
 	for modelType, want := range map[string]string{
 		"voice":    "off",
 		"agentic":  "off",
-		"thinking": "off",
+		"thinking": "on",
 		"writing":  "off",
 	} {
 		args := buildArgsForConfig(modelConfigs[modelType], 4096, 0.7, 9000, "", "", false, false, "")
@@ -365,7 +365,7 @@ func TestPrintRuntimeInfoIncludesVersionAndFlags(t *testing.T) {
 func TestPresetEngineAssignments(t *testing.T) {
 	wantPreferSplash := map[string]bool{
 		"agentic":  true,
-		"thinking": false,
+		"thinking": true,
 		"voice":    false,
 		"writing":  false,
 	}
@@ -437,18 +437,7 @@ func TestResolveEngineFallbacksAndOverrides(t *testing.T) {
 }
 
 func TestBuildSplashArgsForConfig(t *testing.T) {
-	config := ModelConfig{
-		Model: "org/splash-model",
-		TopK:  intPtr(20),
-		TopP:  floatPtr(0.95),
-		MinP:  floatPtr(0.0),
-		Splash: &SplashConfig{
-			KVFormat:     "bf16",
-			CachedStates: "exact",
-			Activations:  "bf16",
-			DisableANE:   true,
-		},
-	}
+	config := modelConfigs["thinking"]
 	args := buildSplashArgsForConfig(config, 262144, 1.0, 8888, "chat.jinja", "", true, false)
 
 	if len(args) == 0 || args[0] != "serve" {

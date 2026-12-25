@@ -3,6 +3,7 @@ package instance
 import (
 	"bufio"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -85,6 +86,79 @@ func TestNativeDarwinRelativeSelfExecutable(t *testing.T) {
 	cmd.Env = append(os.Environ(), "LLAMACTL_TEST_RELATIVE_SELF=1")
 	if output, err := cmd.CombinedOutput(); err != nil {
 		t.Fatalf("inspect self when launched via relative path: %v\n%s", err, output)
+	}
+}
+
+func TestNativeDarwinRelativeSiblingHelper(t *testing.T) {
+	if os.Getenv("LLAMACTL_TEST_RELATIVE_SIBLING") == "" {
+		return
+	}
+	identity, err := inspectProcess(os.Getpid())
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(1)
+	}
+	if err := json.NewEncoder(os.Stdout).Encode(identity); err != nil {
+		os.Exit(1)
+	}
+	_, _ = io.Copy(io.Discard, os.Stdin)
+}
+
+func TestNativeDarwinRelativeSiblingExecutable(t *testing.T) {
+	dir, err := os.MkdirTemp(".", ".llamactl-relative-sibling-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer os.RemoveAll(dir)
+	executable, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	link := filepath.Join(dir, "llamactl")
+	if err := os.Symlink(executable, link); err != nil {
+		t.Fatal(err)
+	}
+
+	cmd := exec.Command("./"+filepath.Join(filepath.Base(dir), "llamactl"), "-test.run=^TestNativeDarwinRelativeSiblingHelper$")
+	cmd.Env = append(os.Environ(), "LLAMACTL_TEST_RELATIVE_SIBLING=1")
+	input, err := cmd.StdinPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	output, err := cmd.StdoutPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		_ = input.Close()
+		_ = cmd.Wait()
+	}()
+
+	line, err := bufio.NewReader(output).ReadBytes('\n')
+	if err != nil {
+		t.Fatal(err)
+	}
+	var childIdentity processIdentity
+	if err := json.Unmarshal(line, &childIdentity); err != nil {
+		t.Fatal(err)
+	}
+
+	matched, err := inspectProcessForMatch(cmd.Process.Pid, childIdentity)
+	if err != nil {
+		t.Fatalf("inspectProcessForMatch failed for relative sibling: %v", err)
+	}
+	if !sameProcessIdentity(childIdentity, matched) {
+		t.Fatalf("identity mismatch: got %+v, want %+v", matched, childIdentity)
+	}
+
+	wrong := childIdentity
+	wrong.Executable = "/usr/bin/unrelated"
+	wrong.ExecPath = "/usr/bin/unrelated"
+	if _, err := inspectProcessForMatch(cmd.Process.Pid, wrong); !errors.Is(err, errProcessNotFound) {
+		t.Fatalf("expected errProcessNotFound for mismatched executable, got %v", err)
 	}
 }
 

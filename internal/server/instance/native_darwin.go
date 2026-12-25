@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 
 	"golang.org/x/sys/unix"
 )
@@ -50,6 +51,19 @@ func inspectProcessForMatch(pid int, expected processIdentity) (processIdentity,
 		executable = string(args[4 : 4+end])
 	}
 	if !filepath.IsAbs(executable) {
+		if expected.Started != "" {
+			if !darwinRelativeExecMatchesExpected(executable, expected) {
+				return processIdentity{}, fmt.Errorf("process %d executable mismatch: %w", pid, errProcessNotFound)
+			}
+			after, err := darwinProcessStart(pid)
+			if err != nil {
+				return processIdentity{}, err
+			}
+			if started != after {
+				return processIdentity{}, fmt.Errorf("process %d was replaced: %w", pid, errProcessNotFound)
+			}
+			return processIdentity{Executable: expected.Executable, ExecPath: expected.ExecPath, Started: started}, nil
+		}
 		return processIdentity{}, fmt.Errorf("non-absolute executable for process %d: %q", pid, executable)
 	}
 	execPath := filepath.Clean(executable)
@@ -70,6 +84,21 @@ func inspectProcessForMatch(pid int, expected processIdentity) (processIdentity,
 		return processIdentity{}, fmt.Errorf("process %d was replaced: %w", pid, errProcessNotFound)
 	}
 	return processIdentity{Executable: filepath.Clean(resolved), ExecPath: execPath, Started: started}, nil
+}
+
+func darwinRelativeExecMatchesExpected(relPath string, expected processIdentity) bool {
+	cleaned := filepath.Clean(relPath)
+	parts := strings.Split(cleaned, string(filepath.Separator))
+	for len(parts) > 0 && parts[0] == ".." {
+		parts = parts[1:]
+	}
+	suffix := strings.Join(parts, string(filepath.Separator))
+	if suffix == "" || suffix == "." {
+		return false
+	}
+	tail := string(filepath.Separator) + suffix
+	return (expected.ExecPath != "" && strings.HasSuffix(expected.ExecPath, tail)) ||
+		(expected.Executable != "" && strings.HasSuffix(expected.Executable, tail))
 }
 
 func darwinProcessStart(pid int) (string, error) {

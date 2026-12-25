@@ -306,6 +306,7 @@ func isHealthyAt(client *http.Client, baseURL, healthPath string) bool {
 		return false
 	}
 	defer resp.Body.Close()
+	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 1<<16))
 	return resp.StatusCode == http.StatusOK
 }
 

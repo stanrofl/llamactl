@@ -208,3 +208,29 @@ func TestClientURLUsesIPv4Loopback(t *testing.T) {
 		t.Fatalf("expected clientURL(%d) to probe IPv4 loopback server", port)
 	}
 }
+
+func TestIsHealthyAtReusesKeepAliveConnection(t *testing.T) {
+	var newConns atomic.Int32
+	server := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusServiceUnavailable)
+		_, _ = w.Write([]byte(`{"error":{"message":"loading model"}}`))
+	}))
+	server.Config.ConnState = func(_ net.Conn, state http.ConnState) {
+		if state == http.StateNew {
+			newConns.Add(1)
+		}
+	}
+	server.Start()
+	defer server.Close()
+
+	client := &http.Client{Timeout: 2 * time.Second}
+	for i := 0; i < 3; i++ {
+		if isHealthyAt(client, server.URL, "/health") {
+			t.Fatal("expected 503 response to report unhealthy")
+		}
+	}
+	if got := newConns.Load(); got != 1 {
+		t.Fatalf("expected 1 reused TCP connection across 3 health probes, got %d", got)
+	}
+}

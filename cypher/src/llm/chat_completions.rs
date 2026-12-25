@@ -123,8 +123,7 @@ impl LlmProvider for ChatCompletionsProvider {
             let response = match builder.send().await {
                 Ok(response) => response,
                 Err(error)
-                    if (error.is_connect() || error.is_timeout() || error.is_request())
-                        && retries < MAX_RETRIES =>
+                    if (error.is_connect() || error.is_request()) && retries < MAX_RETRIES =>
                 {
                     let delay = backoff_delay(self.retry_base_delay, retries);
                     retries += 1;
@@ -185,17 +184,41 @@ impl LlmProvider for ChatCompletionsProvider {
                     ))?;
                 }
                 for choice in chunk.choices {
-                    if choice.index != 0 || finish.is_some() {
-                        Err::<(), _>(anyhow::anyhow!("unexpected Chat Completions choice after finish or with nonzero index"))?;
+                    if choice.index != 0 {
+                        Err::<(), _>(anyhow::anyhow!("unexpected Chat Completions choice with nonzero index"))?;
                     }
-                    let reasoning = choice.delta.reasoning_content.or_else(|| {
-                        choice.delta.reasoning.as_ref().and_then(Value::as_str).map(str::to_owned)
-                    });
-                    if let Some(text) = reasoning.filter(|text| !text.is_empty()) {
+                    let reasoning = choice
+                        .delta
+                        .reasoning_content
+                        .or_else(|| {
+                            choice
+                                .delta
+                                .reasoning
+                                .as_ref()
+                                .and_then(Value::as_str)
+                                .map(str::to_owned)
+                        })
+                        .filter(|text| !text.is_empty());
+                    let content = choice.delta.content.filter(|text| !text.is_empty());
+                    let finish_reason = choice
+                        .finish_reason
+                        .as_deref()
+                        .filter(|reason| !reason.is_empty());
+                    if finish.is_some() {
+                        if reasoning.is_some()
+                            || content.is_some()
+                            || !choice.delta.tool_calls.is_empty()
+                            || finish_reason.is_some()
+                        {
+                            Err::<(), _>(anyhow::anyhow!("unexpected Chat Completions choice after finish"))?;
+                        }
+                        continue;
+                    }
+                    if let Some(text) = reasoning {
                         yield CompletionDelta::Reasoning(text);
                     }
-                    if let Some(content) = choice.delta.content.filter(|text| !text.is_empty()) {
-                        yield CompletionDelta::AssistantText(content);
+                    if let Some(text) = content {
+                        yield CompletionDelta::AssistantText(text);
                     }
                     for call in choice.delta.tool_calls {
                         if call.kind.as_deref().is_some_and(|kind| kind != "function") {
@@ -209,8 +232,8 @@ impl LlmProvider for ChatCompletionsProvider {
                             arguments: function.arguments,
                         };
                     }
-                    if let Some(reason) = choice.finish_reason {
-                        finish = Some(match reason.as_str() {
+                    if let Some(reason) = finish_reason {
+                        finish = Some(match reason {
                             "stop" => FinishReason::Stop,
                             "tool_calls" => FinishReason::ToolCalls,
                             "length" => FinishReason::Length,
@@ -973,5 +996,96 @@ mod tests {
             .with_retry_base_delay(Duration::from_millis(1));
         assert!(provider.stream(request()).await.is_err());
         server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn allows_trailing_empty_choice_and_empty_finish_reason_but_rejects_post_finish_delta() {
+        let (url, server) = serve_once(
+            "200 OK",
+            vec![
+                frame(serde_json::json!({
+                    "choices": [{"index": 0, "delta": {"content": "hi"}, "finish_reason": ""}]
+                })),
+                frame(serde_json::json!({
+                    "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}]
+                })),
+                frame(serde_json::json!({
+                    "choices": [{"index": 0, "delta": {}, "finish_reason": null}],
+                    "usage": {"prompt_tokens": 12, "completion_tokens": 3}
+                })),
+            ],
+        )
+        .await;
+        let provider = ChatCompletionsProvider::new(&url, None, IDLE).unwrap();
+        let events: Vec<_> = provider
+            .stream(request())
+            .await
+            .unwrap()
+            .collect::<Vec<_>>()
+            .await
+            .into_iter()
+            .collect::<Result<_>>()
+            .unwrap();
+        assert_eq!(
+            events,
+            vec![
+                CompletionDelta::AssistantText("hi".into()),
+                CompletionDelta::Usage {
+                    prompt_tokens: 12,
+                    completion_tokens: Some(3),
+                },
+                CompletionDelta::Finished(FinishReason::Stop),
+            ]
+        );
+        server.await.unwrap();
+
+        let (url, server) = serve_once(
+            "200 OK",
+            vec![
+                frame(serde_json::json!({
+                    "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}]
+                })),
+                frame(serde_json::json!({
+                    "choices": [{"index": 0, "delta": {"content": "late"}, "finish_reason": null}]
+                })),
+            ],
+        )
+        .await;
+        let provider = ChatCompletionsProvider::new(&url, None, IDLE).unwrap();
+        let err = provider
+            .stream(request())
+            .await
+            .unwrap()
+            .collect::<Vec<_>>()
+            .await
+            .into_iter()
+            .collect::<Result<Vec<_>>>()
+            .unwrap_err();
+        assert!(err.to_string().contains("after finish"), "{err}");
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn does_not_retry_pre_header_read_timeout() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let attempts = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let attempts_server = attempts.clone();
+        let server = tokio::spawn(async move {
+            let (socket, _) = listener.accept().await.unwrap();
+            attempts_server.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            drop(socket);
+        });
+        let provider = ChatCompletionsProvider::new(
+            &format!("http://{address}/v1"),
+            None,
+            Duration::from_millis(100),
+        )
+        .unwrap()
+        .with_retry_base_delay(Duration::from_millis(1));
+        assert!(provider.stream(request()).await.is_err());
+        server.await.unwrap();
+        assert_eq!(attempts.load(std::sync::atomic::Ordering::SeqCst), 1);
     }
 }

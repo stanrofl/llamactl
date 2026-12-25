@@ -1510,9 +1510,24 @@ fn markdown_lines(
     let mut table_cell = String::new();
     let mut list_depth: usize = 0;
     let mut ordered_indices: Vec<Option<u64>> = Vec::new();
+    let mut blockquote_depth: usize = 0;
+    let mut blockquote_just_opened = false;
+    let mut pending_item_marker: Option<Span<'static>> = None;
 
     let flush = |lines: &mut Vec<Line<'static>>, current: &mut Vec<Span<'static>>| {
         lines.push(Line::from(std::mem::take(current)));
+    };
+    let prepare_line = |current: &mut Vec<Span<'static>>,
+                        blockquote_depth: usize,
+                        pending_item_marker: &mut Option<Span<'static>>| {
+        if current.is_empty() {
+            if blockquote_depth > 0 {
+                current.push(Span::styled("│ ".repeat(blockquote_depth), theme.chrome));
+            }
+            if let Some(marker) = pending_item_marker.take() {
+                current.push(marker);
+            }
+        }
     };
 
     while let Some(event) = parser.next() {
@@ -1536,8 +1551,18 @@ fn markdown_lines(
                     if !current.is_empty() {
                         flush(&mut lines, &mut current);
                     }
-                    if list_depth == 0 && !lines.is_empty() {
-                        lines.push(Line::raw(""));
+                    if blockquote_just_opened {
+                        blockquote_just_opened = false;
+                    } else if pending_item_marker.is_none() && list_depth == 0 && !lines.is_empty()
+                    {
+                        if blockquote_depth > 0 {
+                            lines.push(Line::from(Span::styled(
+                                "│ ".repeat(blockquote_depth),
+                                theme.chrome,
+                            )));
+                        } else {
+                            lines.push(Line::raw(""));
+                        }
                     }
                 }
                 Tag::Strong => {
@@ -1553,7 +1578,11 @@ fn markdown_lines(
                     if !current.is_empty() {
                         flush(&mut lines, &mut current);
                     }
-                    current.push(Span::styled("│ ", theme.chrome));
+                    if !lines.is_empty() && blockquote_depth == 0 && list_depth == 0 {
+                        lines.push(Line::raw(""));
+                    }
+                    blockquote_depth += 1;
+                    blockquote_just_opened = true;
                     style_stack.push(theme.blockquote);
                 }
                 Tag::CodeBlock(kind) => {
@@ -1613,7 +1642,7 @@ fn markdown_lines(
                         }
                         _ => format!("{indent}• "),
                     };
-                    current.push(Span::styled(marker, theme.success));
+                    pending_item_marker = Some(Span::styled(marker, theme.success));
                 }
                 _ => {}
             },
@@ -1630,6 +1659,10 @@ fn markdown_lines(
                         && !current.is_empty()
                     {
                         flush(&mut lines, &mut current);
+                    }
+                    if matches!(tag, TagEnd::BlockQuote(_)) {
+                        blockquote_depth = blockquote_depth.saturating_sub(1);
+                        blockquote_just_opened = false;
                     }
                 }
                 TagEnd::Table => {
@@ -1663,17 +1696,28 @@ fn markdown_lines(
                         flush(&mut lines, &mut current);
                     }
                 }
-                TagEnd::Paragraph | TagEnd::Item if !current.is_empty() => {
-                    flush(&mut lines, &mut current);
+                TagEnd::Paragraph => {
+                    if !current.is_empty() {
+                        flush(&mut lines, &mut current);
+                    }
+                }
+                TagEnd::Item => {
+                    if pending_item_marker.is_some() {
+                        prepare_line(&mut current, blockquote_depth, &mut pending_item_marker);
+                    }
+                    if !current.is_empty() {
+                        flush(&mut lines, &mut current);
+                    }
                 }
                 _ => {}
             },
             MdEvent::TaskListMarker(checked) => {
+                prepare_line(&mut current, blockquote_depth, &mut pending_item_marker);
                 let box_str = if checked { "[x] " } else { "[ ] " };
                 let style = if checked { theme.success } else { theme.chrome };
                 current.push(Span::styled(box_str, style));
             }
-            MdEvent::Text(text) => {
+            MdEvent::Text(text) | MdEvent::InlineHtml(text) => {
                 if in_table {
                     table_cell.push_str(&text);
                 } else {
@@ -1682,8 +1726,28 @@ fn markdown_lines(
                             flush(&mut lines, &mut current);
                         }
                         if !part.is_empty() {
+                            prepare_line(&mut current, blockquote_depth, &mut pending_item_marker);
                             current.push(Span::styled(part.to_owned(), base_style));
                         }
+                    }
+                }
+            }
+            MdEvent::Html(html) => {
+                let text = html.strip_suffix('\n').unwrap_or(&html);
+                if in_table {
+                    table_cell.push_str(text);
+                } else {
+                    for (idx, part) in text.split('\n').enumerate() {
+                        if idx > 0 {
+                            flush(&mut lines, &mut current);
+                        }
+                        if !part.is_empty() {
+                            prepare_line(&mut current, blockquote_depth, &mut pending_item_marker);
+                            current.push(Span::styled(part.to_owned(), base_style));
+                        }
+                    }
+                    if !current.is_empty() {
+                        flush(&mut lines, &mut current);
                     }
                 }
             }
@@ -1693,6 +1757,7 @@ fn markdown_lines(
                     table_cell.push_str(&code);
                     table_cell.push('`');
                 } else {
+                    prepare_line(&mut current, blockquote_depth, &mut pending_item_marker);
                     current.push(Span::styled(format!("`{code}`"), theme.inline_code));
                 }
             }
@@ -3071,5 +3136,35 @@ mod tests {
         terminal.draw(|frame| draw(frame, &mut app)).unwrap();
         assert_eq!(terminal.backend().buffer()[(1, 0)].fg, Color::Cyan);
         assert!(!screen(&terminal).contains("Theme · ↑↓ preview"));
+    }
+
+    #[test]
+    fn markdown_renders_blockquotes_loose_lists_and_inline_html() {
+        let theme = Theme::for_name(ThemeName::Default);
+        let render = |md: &str| -> Vec<String> {
+            let mut blocks = Vec::new();
+            markdown_lines(md, &mut blocks, &theme)
+                .into_iter()
+                .map(|line| {
+                    line.spans
+                        .into_iter()
+                        .map(|s| s.content.into_owned())
+                        .collect::<String>()
+                })
+                .collect()
+        };
+
+        assert_eq!(render("> quoted line"), vec!["│ quoted line"]);
+        assert_eq!(render("> line 1\n> line 2"), vec!["│ line 1", "│ line 2"]);
+        assert_eq!(render("- alpha\n\n- beta"), vec!["• alpha", "• beta"]);
+        assert_eq!(
+            render("1. first\n\n2. second"),
+            vec!["1. first", "2. second"]
+        );
+        assert_eq!(
+            render("Returns Option<String> or Result<Vec<u8>, Error>"),
+            vec!["Returns Option<String> or Result<Vec<u8>, Error>"]
+        );
+        assert_eq!(render("<div>hi</div>"), vec!["<div>hi</div>"]);
     }
 }

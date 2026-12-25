@@ -423,6 +423,8 @@ where
                 if turn.as_ref().is_some_and(|(_, handle)| handle.is_finished()) {
                     if let Some((_, handle)) = turn.take() {
                         if let Err(error) = handle.await {
+                            approval = None;
+                            while approvals.try_recv().is_ok() {}
                             app.apply(AgentEvent::Error(AgentError::Runtime(format!("agent task failed: {error}"))));
                             dirty = true;
                         }
@@ -450,6 +452,7 @@ where
                 app.apply(event);
                 if finished {
                     approval = None;
+                    while approvals.try_recv().is_ok() {}
                     if let Some((_, handle)) = turn.take() {
                         if let Err(error) = handle.await {
                             app.push(EntryKind::Error, format!("agent task failed: {error}"));
@@ -466,12 +469,17 @@ where
             }
             // After events, so the call being approved is already on screen.
             Some((prompt, answer)) = approvals.recv(), if approval.is_none() => {
-                app.request_approval(prompt);
-                approval = Some(answer);
-                dirty = true;
+                if app.active && !answer.is_closed() {
+                    app.request_approval(prompt);
+                    approval = Some(answer);
+                    dirty = true;
+                }
             }
         }
     };
+    drop(approval);
+    drop(approvals);
+    drop(events);
     if let Some((token, handle)) = turn {
         token.cancel();
         let _ = handle.await;
@@ -2743,5 +2751,70 @@ mod tests {
             serde_json::to_value(&requests[1].messages).unwrap(),
             json!([{"role":"user","content":expected}])
         );
+    }
+
+    #[tokio::test]
+    async fn ignores_stale_or_inactive_approval_requests() {
+        let provider = Arc::new(crate::test_support::ScriptedProvider::new(vec![]));
+        let agent = Arc::new(Agent::new(provider, "local", 4));
+        let session = Arc::new(Mutex::new(Session::new("", ToolRegistry::default())));
+        let (approver, approvals) = mpsc::unbounded_channel();
+        let (sender, driver) = spawn_driver(agent, session, approvals);
+
+        let make_prompt = || ApprovalPrompt {
+            call: crate::llm::ToolCall::new("c1".into(), "bash".into(), "{}".into()),
+            kind: crate::agent::runtime::ApprovalKind::PreCall,
+            summary: "echo hi".into(),
+            detail: None,
+            session_pattern: "bash:echo hi".into(),
+        };
+
+        // Pre-dropped oneshot receiver (cancelled turn) and open request while idle must both be ignored.
+        let (stale_tx, stale_rx) = oneshot::channel();
+        drop(stale_rx);
+        approver.send((make_prompt(), stale_tx)).unwrap();
+        let (idle_tx, _idle_rx) = oneshot::channel();
+        approver.send((make_prompt(), idle_tx)).unwrap();
+
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        // If a zombie modal had opened, Esc would only deny it instead of quitting immediately.
+        send_key(&sender, KeyCode::Esc);
+
+        let app = tokio::time::timeout(Duration::from_secs(3), driver)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert!(app.approval.is_none());
+    }
+
+    #[tokio::test]
+    async fn drive_exits_without_deadlock_when_events_channel_fills() {
+        let mut deltas = vec![CompletionDelta::AssistantText("x".into()); 128];
+        deltas.push(CompletionDelta::Finished(FinishReason::Stop));
+        let provider = Arc::new(crate::test_support::ScriptedProvider::new(vec![
+            crate::test_support::response(deltas),
+        ]));
+        let agent = Arc::new(Agent::new(provider.clone(), "local", 4));
+        let session = Arc::new(Mutex::new(Session::new("", ToolRegistry::default())));
+        let (sender, driver) = spawn_driver(agent, session, no_approvals());
+
+        submit(&sender, "flood");
+        let wait_start = tokio::time::Instant::now();
+        while provider.requests.lock().unwrap().is_empty() {
+            assert!(
+                wait_start.elapsed() < Duration::from_secs(3),
+                "timed out waiting for turn request"
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        // Closing input breaks out of drive() while the turn floods the 64-slot events channel.
+        drop(sender);
+
+        let result = tokio::time::timeout(Duration::from_secs(5), driver)
+            .await
+            .expect("drive deadlocked waiting on turn with full events channel")
+            .expect("driver task panicked");
+        assert!(result.is_err());
     }
 }
